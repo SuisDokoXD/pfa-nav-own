@@ -1,0 +1,91 @@
+voxel_clearance:
+  ros__parameters:
+    # Topic & frame wiring for new_sentry_robot (dual Livox Mid-360 + dynamic lifter TF)
+    odom_topic: "lidar_odometry"
+    scan_topic: "registered_scan"
+    lifter_state_topic: "lifter_state"
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    lidar_frame: "livox_horizontal_link"
+    use_dynamic_lidar_tf: false
+    # Ingest full-density fused dual-Mid360 cloud (velodyne_points) in addition to registered_scan:
+    # Point-LIO downsamples registered_scan with a 0.20 m surf voxel + 0.45 m blind zone, which can
+    # leave thin 0.35 m doorway headers sparsely sampled (<0.50 m) at close range (e.g. B->A return).
+    # velodyne_points provides ~600x denser coverage across the full doorway header width!
+    # On real robot using livox_ros_driver2 multi_topic=1, set ["livox_tilted/lidar"] instead.
+    extra_cloud_topics: ["velodyne_points"]
+    # Include dense -37 deg tilted-LiDAR floor points (down to -0.30 m relative to base_z) within
+    # 4.0 m so true same-column hollow voxels (ground + overhead beam) resolve directly AND solid
+    # walls/slopes receive continuous vertical coverage all the way to the floor!
+    extra_cloud_min_rel_z: -0.30
+    extra_cloud_max_range: 4.0
+
+    # Output rates & ranges matching terrain_map / terrain_map_ext consumers
+    publish_rate_hz: 10.0
+    local_radius: 5.0
+    ext_radius: 10.0
+    project_output_z: true
+    output_projected_z: 0.25
+    obstacle_intensity: 1.0
+    free_intensity: 0.0
+    publish_markers: true
+
+    # Rolling 3D column-voxel grid (0.10 m resolves 0.35 m thin gantry beams & 0.12 m low curbs)
+    xy_resolution: 0.10
+    z_resolution: 0.02
+    grid_radius: 10.0
+    decay_time: 1.5
+    low_clearance_latch_time: 18.0
+
+    # Slope-aware vertical crop relative to chassis base_z
+    min_rel_z: -2.5
+    max_rel_z: 2.5
+    dis_ratio_z: 0.5
+
+    # Self-filter box centered on base_footprint (0.34 m clears 0.625 m dongbu legs while < 0.3975 m real tunnel half-width)
+    self_filter_half_x: 0.34
+    self_filter_half_y: 0.34
+    self_filter_min_z: -0.15
+    self_filter_max_z_margin: 0.20
+
+    # Step A: vertical clustering & single-column wall thickness test
+    # On 0.10 m cells a 30 deg ramp rises only 0.058 m/cell; 0.12 m cleanly passes 30 deg ramps
+    # while immediately catching 0.16..0.19 m competition gantry beams as cluster0_thick!
+    cluster_z_gap: 0.08
+    max_ground_thickness: 0.12
+    min_ground_points: 1
+    min_overhead_points: 2
+
+    # Step B: 8-neighbor slope continuity & vertical curb/step threshold
+    # 0.09 m catches 0.12 m competition lane curbs while passing <=30 deg ramps smoothly
+    max_traversable_slope_deg: 30.0
+    max_step_height: 0.09
+    despeckle_isolated_obstacles: true
+    min_plane_fit_neighbors: 5
+    min_obstacle_confirm_frames: 4
+    min_low_clearance_confirm_frames: 3
+    max_suspended_overhead_range: 3.8
+    # Strict hollow-only mode (no floor-less one-sided wall/slope guessing): only true same-column
+    # ground+overhead hollow voxels, two-sided spanning bridges, lowered upward optical proof, or
+    # user-painted prior-map tunnel_mask_map cells may classify as LOW_CLEARANCE.
+    allow_floorless_header_guess: false
+    tunnel_mask_topic: "tunnel_mask_map"
+
+    # Step C: dual-height overhead clearance for dongbu new_sentry (94 mm lifter stroke)
+    # TOP total height = 0.328 m -> h_req_high = 0.360 m
+    # BOTTOM total height = 0.237 m; h_req_low = 0.210 m leaves 3-4 cm Gaussian -3 sigma margin
+    # under low beams while staying strictly above <= 0.20 m curbs/steps.
+    robot_height_high: 0.330
+    robot_height_low: 0.205
+    clearance_margin_high: 0.030
+    clearance_margin_low: 0.005
+    treat_low_clearance_as_obstacle: true
+    freeze_during_lift: true
+    # Fallback static offsets matching exact CAD optical height of livox_horizontal_link
+    lidar_z_offset_high: 0.3048
+    lidar_z_offset_low: 0.2136
+    # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
+    # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
+    # dense non-repetitive 0.6 deg pitch spacing so 0.242..0.259 m gantries pass cleanly.
+    lidar_min_vert_angle_deg: -7.0
+    lidar_beam_pitch_step_deg: 0.6

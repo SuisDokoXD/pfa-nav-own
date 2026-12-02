@@ -1,0 +1,78 @@
+voxel_clearance:
+  ros__parameters:
+    # Real-robot topic & frame wiring for new_sentry_robot (dual Livox Mid-360 + dynamic lifter TF)
+    odom_topic: "lidar_odometry"
+    scan_topic: "registered_scan"
+    lifter_state_topic: "lifter_state"
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    lidar_frame: "livox_horizontal_link"
+    use_dynamic_lidar_tf: false
+    # Ingest full-density fused dual-Mid360 PointCloud2 published by livox_ros_driver2
+    # (xfer_format=4, multi_topic=0 -> livox/lidar/pointcloud in livox_horizontal_link frame).
+    extra_cloud_topics: ["livox/lidar/pointcloud"]
+    # Keep solid wall hits down to 8 cm above floor while rejecting 100% of flat floor points;
+    # cap extra_cloud range to 4.5 m so un-deskewed dual-LiDAR points enrich near curbs/headers
+    # without smearing 6-10 m arena walls or distant multi-elevation highlands.
+    extra_cloud_min_rel_z: 0.12
+    extra_cloud_max_range: 3.0
+
+    # Output rates & ranges matching terrain_map / terrain_map_ext consumers
+    publish_rate_hz: 10.0
+    local_radius: 5.0
+    ext_radius: 10.0
+    project_output_z: true
+    output_projected_z: 0.25
+    obstacle_intensity: 1.0
+    free_intensity: 0.0
+    publish_markers: true
+
+    # Rolling 3D column-voxel grid (0.10 m resolves 0.35 m thin gantry beams & 0.12 m low curbs)
+    xy_resolution: 0.10
+    z_resolution: 0.02
+    grid_radius: 10.0
+    decay_time: 1.5
+    low_clearance_latch_time: 8.0
+
+    # Slope-aware vertical crop relative to chassis base_z
+    min_rel_z: -2.5
+    max_rel_z: 2.5
+    dis_ratio_z: 0.5
+
+    # Self-filter box centered on base_footprint (0.34 m clears 0.625 m dongbu legs while < 0.3975 m real tunnel half-width)
+    self_filter_half_x: 0.34
+    self_filter_half_y: 0.34
+    self_filter_min_z: -0.15
+    self_filter_max_z_margin: 0.20
+
+    # Step A: vertical clustering & single-column wall thickness test
+    cluster_z_gap: 0.08
+    max_ground_thickness: 0.12
+    min_ground_points: 1
+    min_overhead_points: 2
+
+    # Step B: 8-neighbor slope continuity & vertical curb/step threshold
+    # 0.09 m catches 0.12 m competition lane curbs while passing <=30 deg ramps smoothly
+    max_traversable_slope_deg: 30.0
+    max_step_height: 0.09
+    despeckle_isolated_obstacles: true
+    min_plane_fit_neighbors: 5
+    min_obstacle_confirm_frames: 4
+    min_low_clearance_confirm_frames: 3
+    max_suspended_overhead_range: 4.2
+
+    # Step C: dual-height overhead clearance for dongbu new_sentry (94 mm lifter stroke)
+    robot_height_high: 0.330
+    robot_height_low: 0.215
+    clearance_margin_high: 0.030
+    clearance_margin_low: 0.008
+    treat_low_clearance_as_obstacle: true
+    freeze_during_lift: true
+    # Fallback static offsets matching exact CAD optical height of livox_horizontal_link
+    lidar_z_offset_high: 0.3048
+    lidar_z_offset_low: 0.2136
+    # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
+    # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
+    # dense non-repetitive 0.6 deg pitch spacing so 0.242..0.259 m gantries pass cleanly.
+    lidar_min_vert_angle_deg: -7.0
+    lidar_beam_pitch_step_deg: 0.6

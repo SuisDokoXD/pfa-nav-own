@@ -3,8 +3,11 @@ voxel_clearance:
     # Topic & frame wiring (compatible with loam_interface / Nav2 / pointcloud_to_laserscan)
     odom_topic: "lidar_odometry"
     scan_topic: "registered_scan"
-    lifter_state_topic: "/lifter_state"
+    lifter_state_topic: "lifter_state"
     odom_frame: "odom"
+    base_frame: "base_footprint"
+    lidar_frame: ""
+    use_dynamic_lidar_tf: true
     # Optional secondary LiDAR cloud topics (e.g., 30-deg tilted gimbal LiDAR) to fuse in odom frame.
     # NOTE: Leave commented out when unused; ROS 2 Humble YAML parser rejects empty `[]` for string_array.
     # extra_cloud_topics: ["rear_lidar/points"]

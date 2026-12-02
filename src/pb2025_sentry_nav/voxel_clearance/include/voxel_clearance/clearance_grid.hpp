@@ -16,6 +16,7 @@
 #define VOXEL_CLEARANCE__CLEARANCE_GRID_HPP_
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace voxel_clearance
@@ -43,6 +44,7 @@ struct ClearanceParams
   double z_resolution = 0.02;
   double grid_radius = 10.0;
   double decay_time = 2.0;
+  double ground_memory_time = 60.0;
   double low_clearance_latch_time = 6.0;
 
   // Slope-aware Z crop relative to robot base_z
@@ -74,6 +76,24 @@ struct ClearanceParams
   double robot_height_low = 0.55;
   double clearance_margin_high = 0.05;
   double clearance_margin_low = 0.005;
+  // Minimum vertical FOV angle (deg, negative = downward) of the primary LiDAR for exact
+  // ray-horizon disambiguation of suspended headers vs solid walls in the floor blind spot.
+  double lidar_min_vert_angle_deg = -7.0;
+  // Maximum range (m) at which a floor-less thick vertical face may be classified as a
+  // suspended doorway header (beyond this range, sparse lower LiDAR rings on far solid outer
+  // walls can miss z < h_req_low). <= 0 disables the range cap.
+  double max_suspended_overhead_range = 4.2;
+  // Vertical angular spacing (deg) between adjacent primary LiDAR rings + floor-cut height (m)
+  // used to verify at least one ray aimed beneath cluster0_min_z without hitting a solid wall.
+  double lidar_beam_pitch_step_deg = 2.0;
+  double extra_cloud_floor_cut_m = 0.08;
+  // Consecutive frames required before confirming & latching a LOW_CLEARANCE cell.
+  int min_low_clearance_confirm_frames = 1;
+  // When false (strict hollow-only mode), disable floor-less one-sided ring/base_z guessing so
+  // solid slopes, highland curbs & solid walls without hollow space underneath NEVER trigger
+  // LOW_CLEARANCE; only same-column ground+overhead hollow voxels (Test C), two-sided spanning
+  // bridges, confirmed beams, lowered upward optical proof, or user tunnel masks may emit it.
+  bool allow_floorless_header_guess = true;
 };
 
 struct ClassifiedCell
@@ -85,6 +105,7 @@ struct ClassifiedCell
   double surface_z = 0.0;
   double slope_rad = 0.0;
   double clearance_m = -1.0;  // >= 0 when overhead cluster detected
+  bool is_live = false;       // true when updated within fresh live window
   CellClass classification = CellClass::UNKNOWN;
 };
 
@@ -101,14 +122,20 @@ public:
   void setFrozen(bool frozen) { frozen_ = frozen; }
   bool isFrozen() const { return frozen_; }
 
-  /// Update robot 3D ground-reference pose in odom frame.
-  void updateRobotPose(double robot_x, double robot_y, double base_z);
+  /// Update robot 3D ground-reference pose in odom frame (and optional current LiDAR Z offset).
+  void updateRobotPose(
+    double robot_x, double robot_y, double base_z, double lidar_z_offset = -1.0);
 
   /// Insert a 3D point cloud in odom frame at timestamp `stamp_sec`.
   void insertPoints(const std::vector<Point3D> & points, double stamp_sec);
 
   /// Decay stale voxels and classify all active cells in the rolling window.
-  void classify(double now_sec);
+  /// Optional `is_tunnel_mask_cell(x, y)` (in odom frame) marks user-annotated tunnel cells in
+  /// prior-map mode so overhead beams inside painted cells stay LOW_CLEARANCE while genuine
+  /// floor-band blockers (< h_req_low) still register as HARD_OBSTACLE.
+  void classify(
+    double now_sec,
+    const std::function<bool(double, double)> & is_tunnel_mask_cell = nullptr);
 
   /// Access classified cells from the most recent `classify()` call.
   const std::vector<ClassifiedCell> & classifiedCells() const { return classified_cells_; }
@@ -126,6 +153,8 @@ private:
   {
     int iz = 0;
     uint32_t count = 0;
+    double sum_x = 0.0;
+    double sum_y = 0.0;
     double min_z = 0.0;
     double max_z = 0.0;
     double last_stamp = 0.0;
@@ -139,12 +168,22 @@ private:
     std::vector<ZBin> bins;
     double low_clearance_latch_until = -1.0;
     double latched_clearance_m = -1.0;
+    bool confirmed_low_clearance = false;
+    double last_ground_z = 0.0;
+    double last_ground_stamp = -1e9;
     int consecutive_hard_frames = 0;
+    int consecutive_low_frames = 0;
 
     // Transient per-classification fields
     bool active = false;
     bool has_ground = false;
+    bool has_ground_memory = false;
+    bool is_traversable_ground = false;
+    bool is_step_obstacle = false;
     bool has_overhead = false;
+    bool overhead_thick = false;
+    bool cluster0_thick = false;
+    double cluster0_min_z = 0.0;
     double surface_z = 0.0;
     double overhead_min_z = 0.0;
     double slope_rad = 0.0;
@@ -168,6 +207,7 @@ private:
   double robot_x_ = 0.0;
   double robot_y_ = 0.0;
   double base_z_ = 0.0;
+  double lidar_z_offset_ = -1.0;
   int center_ix_ = 0;
   int center_iy_ = 0;
 };

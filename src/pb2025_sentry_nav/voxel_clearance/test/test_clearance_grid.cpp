@@ -279,3 +279,954 @@ TEST(ClearanceGridTest, TemporalConfirmationSuppressesOneFrameGlitch)
   grid.classify(1.1);
   EXPECT_EQ(grid.queryCell(2.25, 0.05), CellClass::HARD_OBSTACLE);
 }
+
+TEST(ClearanceGridTest, NarrowTunnelWallCentroidsPreserveClearWidth)
+{
+  // 0.533 m clear tunnel (walls at y = ±0.2665 m) on coarse 0.15 m voxels:
+  // Cell centers would be at y = ±0.225 m (0.45 m gap, 8.3 cm narrower!).
+  // Exact elevated-point centroid export must keep exported wall y near ±0.2665 m!
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.min_obstacle_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.5, 2.5, -0.25, 0.25, 0.0, 0.05);
+  for (double x = 0.6; x <= 2.4; x += 0.05) {
+    for (double z = 0.0; z <= 0.54; z += 0.04) {
+      pts.push_back({x, +0.2665, z});
+      pts.push_back({x, -0.2665, z});
+    }
+  }
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  double min_pos_y = 10.0;
+  double max_neg_y = -10.0;
+  for (const auto & c : grid.classifiedCells()) {
+    if (c.classification == CellClass::HARD_OBSTACLE && c.x >= 0.8 && c.x <= 2.2) {
+      if (c.y > 0.0) {
+        min_pos_y = std::min(min_pos_y, c.y);
+      } else {
+        max_neg_y = std::max(max_neg_y, c.y);
+      }
+    }
+  }
+  EXPECT_NEAR(min_pos_y, +0.2665, 0.015);
+  EXPECT_NEAR(max_neg_y, -0.2665, 0.015);
+  EXPECT_GE(min_pos_y - max_neg_y, 0.51);
+}
+
+TEST(ClearanceGridTest, SuspendedDoorwayHeaderWithoutFloorPointsIsLowClearanceNotWall)
+{
+  // Regression for dumbbell_world doorway headers (a_east_header / b_west_header: z in [0.544, 2.50])
+  // and tunnel ceiling (c_roof: z = 0.50..0.54) when floor points in that exact 0.15m cell are missing:
+  // must classify as LOW_CLEARANCE (empty air underneath!), NEVER HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.55;
+  params.robot_height_low = 0.44;
+  params.clearance_margin_high = 0.05;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0);
+
+  std::vector<Point3D> pts;
+  // Floor on both sides of doorway x = 1.50 (leave gap at x in [1.43, 1.57] with ZERO floor points!)
+  appendFlatSurface(pts, 0.50, 1.40, -0.40, 0.40, 0.0, 0.05);
+  appendFlatSurface(pts, 1.60, 2.50, -0.40, 0.40, 0.0, 0.05);
+  // 1) Thick vertical doorway header at x = 1.50, y = 0.0, z in [0.50, 2.00] (NO floor points in cell!)
+  for (double z = 0.50; z <= 2.00; z += 0.05) {
+    pts.push_back({1.50, 0.00, z});
+    pts.push_back({1.50, 0.05, z});
+  }
+  // 2) Thin ceiling slab at x = 1.80, y = 0.0, z = 0.51 (remove floor points at x=1.80 cell -> only ceiling)
+  pts.erase(
+    std::remove_if(
+      pts.begin(), pts.end(),
+      [](const Point3D & p) { return p.x >= 1.72 && p.x <= 1.88 && std::abs(p.y) <= 0.12; }),
+    pts.end());
+  pts.push_back({1.80, 0.00, 0.51});
+  pts.push_back({1.80, 0.02, 0.52});
+  // 2b) Sparse-ring split doorway header at x = 2.10, y = 0.0 (gap 0.15m > cluster_z_gap 0.08m
+  // between bottom ring z=0.57 and upper rings z=0.72..1.20, with NO floor points in cell):
+  // Pass 1 splits into clusters[0]={0.57} and clusters[1]={0.72..1.20}; must NOT become HARD_OBSTACLE!
+  pts.erase(
+    std::remove_if(
+      pts.begin(), pts.end(),
+      [](const Point3D & p) { return p.x >= 2.02 && p.x <= 2.18 && std::abs(p.y) <= 0.12; }),
+    pts.end());
+  pts.push_back({2.10, 0.00, 0.57});
+  pts.push_back({2.10, 0.00, 0.72});
+  pts.push_back({2.10, 0.00, 0.88});
+  pts.push_back({2.10, 0.00, 1.05});
+  // 3) Real doorway jamb at x = 1.50, y = 0.2665 (connected to room wall at y = 0.40, z in [0, 2.0])
+  // sharing cell y in [0.15, 0.30] with overhead doorway header points at y = 0.17 (z in [0.54, 2.0]):
+  // MUST remain HARD_OBSTACLE AND export centroid near y = 0.2665 (not pulled inward by header!)
+  for (double z = 0.00; z <= 2.00; z += 0.05) {
+    pts.push_back({1.50, 0.2665, z});
+    pts.push_back({1.50, 0.40, z});
+    if (z >= 0.54) {
+      pts.push_back({1.50, 0.17, z});
+      pts.push_back({1.50, 0.20, z});
+    }
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.80, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(2.10, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.50, 0.2665), CellClass::HARD_OBSTACLE);
+  bool found_jamb = false;
+  for (const auto & c : grid.classifiedCells()) {
+    if (c.classification == CellClass::HARD_OBSTACLE &&
+        std::abs(c.x - 1.50) < 0.08 && c.y > 0.14 && c.y < 0.31)
+    {
+      found_jamb = true;
+      EXPECT_NEAR(c.y, 0.2665, 0.015);
+    }
+  }
+  EXPECT_TRUE(found_jamb);
+}
+
+TEST(ClearanceGridTest, NewSentryDualHeightClassifiesLowTunnelAndImpassableBar)
+{
+  // New lifting sentry: TOP=0.468m (+0.032 margin -> 0.50m), BOTTOM=0.276m (+0.024 -> 0.30m)
+  // 0.35m tunnel ceiling must classify as LOW_CLEARANCE; 0.25m bar must be HARD_OBSTACLE;
+  // 0.886m side walls must preserve >= 0.85m clear width.
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.276;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.024;
+  params.min_obstacle_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.5, 3.0, -0.42, 0.42, 0.0, 0.05);
+  // 0.886 m side walls at y = +-0.443 m
+  for (double x = 0.8; x <= 2.6; x += 0.05) {
+    for (double z = 0.0; z <= 1.2; z += 0.04) {
+      pts.push_back({x, +0.443, z});
+      pts.push_back({x, -0.443, z});
+    }
+  }
+  // 0.35 m tunnel ceiling at x in [1.0, 2.0] -> LOW_CLEARANCE
+  for (double x = 1.0; x <= 2.0; x += 0.05) {
+    for (double y = -0.35; y <= 0.35; y += 0.05) {
+      pts.push_back({x, y, 0.35});
+      pts.push_back({x, y, 0.42});
+    }
+  }
+  // 0.25 m impassable bar at x = 2.40 -> HARD_OBSTACLE
+  for (double y = -0.35; y <= 0.35; y += 0.05) {
+    pts.push_back({2.40, y, 0.25});
+    pts.push_back({2.40, y, 0.29});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(2.40, 0.00), CellClass::HARD_OBSTACLE);
+  double min_pos_y = 10.0;
+  double max_neg_y = -10.0;
+  for (const auto & c : grid.classifiedCells()) {
+    if (c.classification == CellClass::HARD_OBSTACLE && c.x >= 1.0 && c.x <= 2.0) {
+      if (c.y > 0.0) {
+        min_pos_y = std::min(min_pos_y, c.y);
+      } else {
+        max_neg_y = std::max(max_neg_y, c.y);
+      }
+    }
+  }
+  EXPECT_GE(min_pos_y - max_neg_y, 0.85);
+}
+
+TEST(ClearanceGridTest, HorizontalMid360RayHorizonDistinguishesHeaderFromSolidWallInBlindSpot)
+{
+  // Horizontal Mid-360 at z=0.403m (-7 deg bottom ring) has floor blind spot up to 3.28 m ahead.
+  // At d=1.50 m, z_ray_min = 0.403 - 1.50*tan(7 deg) = 0.219 m:
+  // - Suspended 0.35 m doorway header (z in [0.35, 2.50]) has empty air underneath (> 0.219 + 0.05)
+  //   -> must classify as LOW_CLEARANCE even with zero floor points nearby!
+  // - Solid floor-standing wall at d=1.50 m hits down to z=0.22 m -> must remain HARD_OBSTACLE!
+  // - Solid floor-standing wall at d=0.50 m (z_ray_min=0.342 m, hits z=[0.34, 1.50]) -> HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.250;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.020;
+  params.min_obstacle_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.40322);
+
+  std::vector<Point3D> pts;
+  // Suspended doorway header at x=1.50, y=0.0 (no nearby floor points!)
+  for (double z = 0.35; z <= 2.20; z += 0.05) {
+    pts.push_back({1.50, 0.00, z});
+  }
+  // Solid wall at x=1.50, y=+0.60 (horizontal -7 deg ray reaches down to z=0.22 m)
+  for (double z = 0.22; z <= 2.20; z += 0.05) {
+    pts.push_back({1.50, 0.60, z});
+  }
+  // Very close solid wall at x=-0.50, y=0.0 (FOV bottom clips it at z=0.34 m)
+  for (double z = 0.34; z <= 1.80; z += 0.05) {
+    pts.push_back({-0.50, 0.00, z});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.50, 0.60), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-0.50, 0.00), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, FarOuterWallAndCloseFovClippedWallNeverBecomeLowClearance)
+{
+  // Regression for false LOW_CLEARANCE cells on dumbbell_world outer room walls:
+  // 1) Far solid wall at d = 5.5 m whose lowest surviving ring is z = 0.29 m (nearby floor at z=0)
+  // 2) Close solid wall at d = 0.50 m clipped by -7 deg FOV at z = 0.34 m (WITH nearby floor!)
+  // Both MUST remain HARD_OBSTACLE, while a genuine 0.35 m doorway header at d = 3.3 m is LOW_CLEARANCE.
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.250;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.020;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.max_suspended_overhead_range = 4.2;
+  params.despeckle_isolated_obstacles = false;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.40322);
+
+  std::vector<Point3D> pts;
+  // Floor near all three test faces
+  appendFlatSurface(pts, -0.35, 3.15, -0.4, 0.4, 0.0, 0.05);
+  appendFlatSurface(pts, 4.80, 5.35, -0.4, 0.4, 0.0, 0.05);
+  // 1) Far solid outer wall at x = 5.50 m (missing rings below 0.29 m)
+  for (double z = 0.29; z <= 2.20; z += 0.05) {
+    pts.push_back({5.50, 0.00, z});
+  }
+  // 2) Close solid wall at x = -0.50 m clipped by -7 deg FOV at z = 0.34 m (floor exists at -0.35!)
+  for (double z = 0.34; z <= 2.00; z += 0.05) {
+    pts.push_back({-0.50, 0.00, z});
+  }
+  // 3) Genuine suspended 0.35 m doorway header at x = 3.30 m
+  for (double z = 0.35; z <= 2.20; z += 0.05) {
+    pts.push_back({3.30, 0.00, z});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(5.50, 0.00), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-0.50, 0.00), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(3.30, 0.00), CellClass::LOW_CLEARANCE);
+}
+
+TEST(ClearanceGridTest, LowClearanceTemporalConfirmationAndHardObstacleClearsLatch)
+{
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.250;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.020;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 2;
+  params.low_clearance_latch_time = 3.0;
+  params.despeckle_isolated_obstacles = false;
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.40322);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.8, 2.2, -0.4, 0.4, 0.0, 0.05);
+  pts.push_back({1.50, 0.00, 0.35});
+  pts.push_back({1.50, 0.00, 0.40});
+  grid.insertPoints(pts, 1.0);
+
+  // Frame 1: not yet confirmed -> must NOT latch LOW_CLEARANCE on 1-frame glitch
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::FREE);
+
+  // Frame 2: confirmed -> LOW_CLEARANCE and latched
+  grid.classify(1.1);
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::LOW_CLEARANCE);
+
+  // Later solid wall hit (z = 0.12 m) -> confirmed HARD_OBSTACLE clears the stale latch
+  grid.insertPoints({{1.50, 0.00, 0.12}, {1.50, 0.00, 0.18}, {1.50, 0.00, 0.24}}, 1.5);
+  grid.classify(1.5);
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::HARD_OBSTACLE);
+  // After all bins decay (t = 3.5 > 1.5 + decay_time=2.0), cleared latch must NOT resurrect LOW_CLEARANCE
+  grid.classify(3.6);
+  EXPECT_EQ(grid.queryCell(1.50, 0.00), CellClass::UNKNOWN);
+}
+
+TEST(ClearanceGridTest, CloseTopHeightApproachPreservesLatchedDoorwayHeaderAndFarGroundPlusWallStaysHard)
+{
+  // 1) Approach 0.35 m doorway header at x = 3.30 from x = 0.0 (TOP height, lidar_z = 0.403 m)
+  //    then stop at x = 2.63 (d = 0.67 m, where z_ray_min = 0.321 m -> within 5 cm of 0.35 m):
+  //    already-latched doorway header must STAY LOW_CLEARANCE (never seal /map with HARD_OBSTACLE!).
+  // 2) Far solid outer wall at x = 5.50 WITH ground point at z=0 and tall wall face z=[0.30, 2.20]
+  //    must stay HARD_OBSTACLE (never pass Test C as LOW_CLEARANCE!).
+  ClearanceParams params;
+  params.xy_resolution = 0.15;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.250;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.020;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.max_suspended_overhead_range = 4.2;
+  params.low_clearance_latch_time = 3.0;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.40322);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.50, 3.10, -0.4, 0.4, 0.0, 0.05);
+  appendFlatSurface(pts, 5.00, 5.60, -0.4, 0.4, 0.0, 0.05);
+  // Genuine 0.35 m doorway header at x = 3.30
+  for (double z = 0.35; z <= 2.20; z += 0.05) {
+    pts.push_back({3.30, 0.00, z});
+  }
+  // Far solid outer wall at x = 5.50 (with ground points already in the same cell!)
+  for (double z = 0.30; z <= 2.20; z += 0.05) {
+    pts.push_back({5.50, 0.00, z});
+  }
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(3.30, 0.00), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(5.50, 0.00), CellClass::HARD_OBSTACLE);
+
+  // Move robot to x = 2.63 (d = 0.67 m from header) at TOP height and re-observe header at z >= 0.35
+  grid.updateRobotPose(2.63, 0.0, 0.0, 0.40322);
+  std::vector<Point3D> close_pts;
+  for (double z = 0.35; z <= 2.20; z += 0.05) {
+    close_pts.push_back({3.30, 0.00, z});
+  }
+  grid.insertPoints(close_pts, 2.0);
+  grid.classify(2.0);
+  EXPECT_EQ(grid.queryCell(3.30, 0.00), CellClass::LOW_CLEARANCE);
+
+  // Move robot to far west side of Room A (x = -2.20, d = 5.50 m > max_suspended_overhead_range = 4.2 m):
+  // already-confirmed doorway header at x = 3.30 must NOT revert to HARD_OBSTACLE and seal /map!
+  grid.updateRobotPose(-2.20, 0.0, 0.0, 0.40322);
+  std::vector<Point3D> far_pts;
+  for (double z = 0.35; z <= 2.20; z += 0.05) {
+    far_pts.push_back({3.30, 0.00, z});
+  }
+  grid.insertPoints(far_pts, 6.0);
+  grid.classify(6.0);
+  EXPECT_NE(grid.queryCell(3.30, 0.00), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, CompetitionHighlandCurbAndLowGantryAndElevenDegRamp)
+{
+  // Models RMUC 2027 exact tunnel geometry:
+  //  - Inner trench lane (y in [5.60, 6.35]): floor z = 0.141 m, inner gantry beam at x=-0.95 (z=0.40..0.56, gap=0.259 m)
+  //  - Dividing highland curb (y in [6.40, 6.50]): top z = 0.461 m (only 0.12 m above outer floor, 0.32 m above inner floor!)
+  //  - Outer highland lane (y in [6.55, 7.30]): floor z = 0.318 m, outer gantry beam at x=+0.05 (z=0.56..0.58, gap=0.242 m)
+  //  - Inner east ramp (x in [-0.20, +0.80], y in [5.60, 6.35]): 11.8 deg ramp z = 0.141 -> 0.341 m
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.max_ground_thickness = 0.22;
+  params.max_traversable_slope_deg = 30.0;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.220;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.008;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(-2.8, 5.9, 0.141, 0.40322);
+
+  std::vector<Point3D> pts;
+  // West open inner floor x in [-2.5, -1.45], y in [5.60, 6.48], z = 0.141 (up to 0.20 m ledge at y=6.50)
+  appendFlatSurface(pts, -2.5, -1.45, 5.60, 6.48, 0.141, 0.04);
+  // Inner lane floor between curbs x in [-1.45, -0.2], y in [5.60, 6.37], z = 0.141
+  appendFlatSurface(pts, -1.45, -0.2, 5.60, 6.37, 0.141, 0.04);
+  // Inner east 11.8 deg ramp x in [-0.2, 0.8], y in [5.60, 6.35], z = 0.141 + 0.20 * (x + 0.2)
+  for (double x = -0.2; x <= 0.8; x += 0.04) {
+    const double z = 0.141 + 0.20 * (x + 0.2);
+    for (double y = 5.60; y <= 6.35; y += 0.04) {
+      pts.push_back({x, y, z});
+    }
+  }
+  // Outer highland floor x in [-2.5, 1.5], y in [6.55, 7.30], z = 0.318
+  appendFlatSurface(pts, -2.5, 1.5, 6.55, 7.30, 0.318, 0.04);
+  // Dividing highland curb x in [-1.4, 1.2], y in [6.42, 6.48], z = 0.461 (top only, simulating sparse side)
+  appendFlatSurface(pts, -1.4, 1.2, 6.42, 6.48, 0.461, 0.03);
+  // Inner gantry beam x in [-1.10, -0.80], y in [5.65, 6.30], z in [0.400, 0.560] (gap = 0.259 m)
+  for (double x = -1.10; x <= -0.80; x += 0.05) {
+    for (double y = 5.65; y <= 6.30; y += 0.05) {
+      pts.push_back({x, y, 0.400});
+      pts.push_back({x, y, 0.560});
+    }
+  }
+  // Outer gantry beam x in [-0.10, +0.20], y in [6.60, 7.25], z in [0.560, 0.581] (gap = 0.242 m)
+  for (double x = -0.10; x <= 0.20; x += 0.05) {
+    for (double y = 6.60; y <= 7.25; y += 0.05) {
+      pts.push_back({x, y, 0.560});
+      pts.push_back({x, y, 0.581});
+    }
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  // 1) Dividing highland curb MUST stay HARD_OBSTACLE (must NOT borrow inner trench z=0.141!)
+  EXPECT_EQ(grid.queryCell(-0.50, 6.45), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(0.50, 6.45), CellClass::HARD_OBSTACLE);
+  // 2) Both 0.259 m inner beam and 0.242 m outer beam MUST be LOW_CLEARANCE
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(0.05, 6.95), CellClass::LOW_CLEARANCE);
+  // 3) 11.8 deg ramp inside inner lane MUST be FREE
+  EXPECT_EQ(grid.queryCell(0.10, 5.95), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(0.40, 5.95), CellClass::FREE);
+
+  // 4) One-sided 0.20 m highland ledge (0.141 -> 0.341) AND 0.36 m solid south retaining wall
+  //    (z = 0.501 top only, no floor underneath) MUST stay HARD_OBSTACLE, never LOW_CLEARANCE!
+  std::vector<Point3D> ledge_pts;
+  // South retaining wall top (y in [5.42, 5.54], z = 0.501) backed by highland slope (y in [5.0, 5.38], z = 0.38)
+  appendFlatSurface(ledge_pts, -1.5, 0.5, 5.42, 5.54, 0.501, 0.03);
+  appendFlatSurface(ledge_pts, -1.5, 0.5, 5.00, 5.38, 0.380, 0.04);
+  grid.insertPoints(ledge_pts, 1.1);
+  grid.classify(1.1);
+  EXPECT_EQ(grid.queryCell(-0.50, 5.48), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-2.00, 6.55), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, GroundMemoryPreservesCurbsAndOuterBeamAfterFloorEntersBlindSpot)
+{
+  // Simulates horizontal Mid-360 3.28 m floor blind spot:
+  // t=1.0: robot far away sees floor z=0.318 across outer lane x in [0.0, 3.0], y in [0.6, 1.5].
+  // t=4.0 (> decay_time=1.5s): floor bins decay, robot approaches at x=-0.5; only 0.14 m curb
+  // (z=0.46) and 0.242 m outer beam (z=0.56..0.58) are observed.
+  // 15 s static ground memory must keep curb HARD_OBSTACLE and beam LOW_CLEARANCE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.ground_memory_time = 15.0;
+  params.max_ground_thickness = 0.22;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.468;
+  params.robot_height_low = 0.220;
+  params.clearance_margin_high = 0.032;
+  params.clearance_margin_low = 0.008;
+  params.lidar_min_vert_angle_deg = -25.0;
+  params.lidar_beam_pitch_step_deg = 0.6;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(-2.5, 1.0, 0.318, 0.40322);
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 0.0, 3.0, 0.60, 1.50, 0.318, 0.04);
+  grid.insertPoints(floor_pts, 1.0);
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(1.05, 1.05), CellClass::FREE);
+
+  // Move closer; floor points are now in blind spot (t=4.0 > 1.0 + 1.5s)
+  grid.updateRobotPose(-0.3, 1.0, 0.318, 0.40322);
+  std::vector<Point3D> near_pts;
+  // South curb at y=0.55, z=0.46 (0.142 m above remembered floor)
+  appendFlatSurface(near_pts, 0.2, 2.0, 0.52, 0.58, 0.460, 0.03);
+  // Outer gantry beam at x in [0.95, 1.25], y in [0.65, 1.45], z in [0.560, 0.581] (gap=0.242 m)
+  for (double x = 0.95; x <= 1.25; x += 0.05) {
+    for (double y = 0.65; y <= 1.45; y += 0.05) {
+      near_pts.push_back({x, y, 0.560});
+      near_pts.push_back({x, y, 0.581});
+    }
+  }
+  grid.insertPoints(near_pts, 4.0);
+  grid.classify(4.0);
+  EXPECT_EQ(grid.queryCell(1.05, 0.55), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.10, 1.05), CellClass::LOW_CLEARANCE);
+}
+
+TEST(ClearanceGridTest, LoweredRobotDoesNotMarkHighlandCurbAsLowClearance)
+{
+  // Regression for RMUC 2027 east ramp north curb (x in [1.0, 1.3], y in [6.31, 6.45], z = 0.461)
+  // resting on the east highland terrace (z = 0.341, curb height = 0.120 m) viewed from a lowered
+  // robot (BOTTOM, lidar_z = 0.2136 m) on the inner tunnel floor (base_z = 0.141 m):
+  // the highland curb MUST remain HARD_OBSTACLE while the real inner gantry beam (z = 0.400..0.560
+  // over z = 0.141 floor) MUST classify as LOW_CLEARANCE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.215;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.008;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(-0.20, 5.98, 0.141, 0.2136);
+
+  std::vector<Point3D> pts;
+  // Inner flat floor z = 0.141 around beam
+  appendFlatSurface(pts, -1.40, -0.25, 5.65, 6.30, 0.141, 0.04);
+  // East highland terrace floor z = 0.341 adjacent to east curb
+  appendFlatSurface(pts, 0.75, 1.50, 5.65, 6.29, 0.341, 0.04);
+  // Solid 0.12 m north dividing curb sitting on top of the z = 0.341 highland (top z = 0.461)
+  appendFlatSurface(pts, 0.85, 1.40, 6.32, 6.45, 0.461, 0.03);
+  // Real inner gantry beam x in [-1.10, -0.80], z in [0.400, 0.560]
+  for (double x = -1.10; x <= -0.80; x += 0.05) {
+    for (double y = 5.65; y <= 6.25; y += 0.05) {
+      pts.push_back({x, y, 0.400});
+      pts.push_back({x, y, 0.560});
+    }
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.05, 6.35), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.15, 6.35), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.25, 6.35), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+}
+
+TEST(ClearanceGridTest, DownhillRampViewDetectsThickGantryBeamViaSpanningBridge)
+{
+  // Regression for first-time E->W descent on the 11.8 deg east ramp (base_z = 0.30 m, TOP
+  // lidar_z = 0.3048 m): looking downhill at the thick inner gantry beam (x in [-1.10, -0.80],
+  // z in [0.400, 0.560] over z = 0.141 inner floor) with live traversable floor on BOTH front
+  // and back sides along the viewing ray MUST classify the beam center as LOW_CLEARANCE!
+  // Meanwhile a close floor-standing solid wall at x = +0.90 (no floor behind it) stays HARD_OBSTACLE.
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.215;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.008;
+  params.lidar_min_vert_angle_deg = -7.0;
+  params.lidar_beam_pitch_step_deg = 0.6;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.40, 5.98, 0.300, 0.3048);
+
+  std::vector<Point3D> pts;
+  // Live inner floor on BOTH sides of the gantry beam (x in [-1.60, -1.20] and [-0.70, -0.25])
+  appendFlatSurface(pts, -1.60, -1.20, 5.65, 6.30, 0.141, 0.04);
+  appendFlatSurface(pts, -0.70, -0.25, 5.65, 6.30, 0.141, 0.04);
+  // Thick inner gantry beam (cluster0_thick = true, thickness 0.16 m > 0.12 m, no floor points inside)
+  for (double x = -1.05; x <= -0.85; x += 0.05) {
+    for (double y = 5.70; y <= 6.25; y += 0.05) {
+      for (double z = 0.400; z <= 0.560; z += 0.04) {
+        pts.push_back({x, y, z});
+      }
+    }
+  }
+  // Close FOV-clipped solid wall behind robot at x = +0.90 (no floor behind x > 0.90!)
+  appendFlatSurface(pts, 0.55, 0.80, 5.65, 6.30, 0.341, 0.04);
+  for (double z = 0.55; z <= 0.95; z += 0.05) {
+    pts.push_back({0.95, 5.98, z});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.85), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(-0.95, 6.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(0.95, 5.95), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, ConfirmedBeamSurvivesCloseRangeTopViewAndClearsOnRealBlocker)
+{
+  // 1) Confirm inner beam at (-0.95, 5.95) with floor z = 0.141 and beam bottom z = 0.400.
+  // 2) After latch expires (t = 25.0 > 18.0), view it closely at TOP from (-0.50, 5.98) (d = 0.45 m)
+  //    AND from east highland (+1.00, 5.98, base_z = 0.341) with only thin beam points (z = 0.40..0.44):
+  //    confirmed beam MUST STAY LOW_CLEARANCE and never be wiped out by flat -7 deg ray horizon!
+  // 3) Place a real solid blocker (z = 0.18..0.34) directly under the beam -> MUST flip to HARD_OBSTACLE
+  //    and clear the confirmation latch!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.ground_memory_time = 60.0;
+  params.low_clearance_latch_time = 18.0;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.215;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.008;
+  params.lidar_min_vert_angle_deg = -7.0;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(-2.0, 5.98, 0.141, 0.3048);
+  std::vector<Point3D> init_pts;
+  appendFlatSurface(init_pts, -1.40, -0.50, 5.65, 6.30, 0.141, 0.04);
+  for (double z = 0.400; z <= 0.560; z += 0.04) {
+    init_pts.push_back({-0.95, 5.95, z});
+  }
+  grid.insertPoints(init_pts, 1.0);
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+
+  // t = 25.0 (> latch 18.0): robot on east highland (base_z = 0.341), thin beam hits only (0.40..0.44)
+  grid.updateRobotPose(1.00, 5.98, 0.341, 0.3048);
+  grid.insertPoints({{-0.95, 5.95, 0.400}, {-0.95, 5.95, 0.440}}, 25.0);
+  grid.classify(25.0);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+
+  // t = 27.0: robot close at TOP (-0.50, 5.98, d = 0.45 m, z_ray_min + 0.05 > 0.400)
+  grid.updateRobotPose(-0.50, 5.98, 0.141, 0.3048);
+  grid.insertPoints({{-0.95, 5.95, 0.400}, {-0.95, 5.95, 0.440}}, 27.0);
+  grid.classify(27.0);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::LOW_CLEARANCE);
+
+  // t = 29.0: real floor-standing blocker inserted under the beam -> HARD_OBSTACLE & latch cleared!
+  grid.insertPoints({{-0.95, 5.95, 0.180}, {-0.95, 5.95, 0.260}, {-0.95, 5.95, 0.340}}, 29.0);
+  grid.classify(29.0);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::HARD_OBSTACLE);
+  // After bins decay, cleared latch must NOT resurrect LOW_CLEARANCE
+  grid.classify(32.0);
+  EXPECT_EQ(grid.queryCell(-0.95, 5.95), CellClass::UNKNOWN);
+}
+
+TEST(ClearanceGridTest, SparseSolidWallSingleMidPointAndCliffEdgeNeverBecomeLowClearance)
+{
+  // Regression for false LOW_CLEARANCE on solid arena walls & highland step edges:
+  // 1) Solid wall at 3.5 m with floor z=0.0, single 1-pt wall ring at z=0.12 (below min_overhead_points=2),
+  //    and 2-pt wall ring at z=0.24 -> MUST NOT skip z=0.12 to classify as LOW_CLEARANCE!
+  // 2) 10 cm cliff-edge cell straddling lower floor z=0.141 and dividing curb top z=0.461 next to
+  //    adjacent highland floor z=0.318 -> MUST classify as HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.cluster_z_gap = 0.08;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.min_ground_points = 1;
+  params.min_overhead_points = 2;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.215;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.008;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(-2.5, 5.95, 0.141, 0.3048);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, -2.0, -0.5, 5.60, 6.35, 0.141, 0.04);
+  appendFlatSurface(pts, -2.0, -0.5, 6.55, 7.20, 0.318, 0.04);
+  // 1) Sparse solid wall at (-0.85, 5.85) with floor 0.141, SINGLE mid-wall point 0.261 (+0.12 m),
+  //    and 2 upper wall points at 0.381 (+0.24 m)
+  pts.push_back({-0.85, 5.85, 0.261});
+  pts.push_back({-0.85, 5.85, 0.381});
+  pts.push_back({-0.85, 5.85, 0.391});
+  // 2) Cliff-edge cell (-1.35, 6.45) straddling lower floor 0.141 and curb top 0.461 next to highland 0.318
+  pts.push_back({-1.35, 6.45, 0.141});
+  pts.push_back({-1.35, 6.45, 0.461});
+  pts.push_back({-1.35, 6.45, 0.465});
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(-0.85, 5.85), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-1.35, 6.45), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, OdometryZDriftOverFlatGroundMemoryNeverCreatesFalseLowClearance)
+{
+  // Map-agnostic regression: when odometry Z drifts upward by +0.22 m over a few seconds after
+  // flat floor cells were stored in ground_memory, re-observing the same flat floor at the new
+  // drifted Z must NEVER mark open floor cells as step obstacles or false LOW_CLEARANCE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.ground_memory_time = 60.0;
+  params.low_clearance_latch_time = 18.0;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(params);
+  // t = 1.0: robot observes flat road at odom z = -0.15 m
+  grid.updateRobotPose(0.0, 0.0, -0.15, 0.3048);
+  std::vector<Point3D> pts_t1;
+  appendFlatSurface(pts_t1, -2.0, 2.0, -2.0, 2.0, -0.15, 0.05);
+  grid.insertPoints(pts_t1, 1.0);
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::FREE);
+
+  // t = 5.0 (bins from t=1.0 decayed > 1.5s, but ground_memory at -0.15 is still alive!):
+  // odometry Z drifted upward by +0.22 m so robot base_z and live floor are now at z = +0.07 m!
+  grid.updateRobotPose(0.5, 0.0, 0.07, 0.3048);
+  std::vector<Point3D> pts_t5;
+  appendFlatSurface(pts_t5, 0.5, 2.0, -1.0, 1.0, 0.07, 0.05);
+  grid.insertPoints(pts_t5, 5.0);
+  grid.classify(5.0);
+
+  int false_lc = 0;
+  for (const auto & c : grid.classifiedCells()) {
+    if (c.classification == CellClass::LOW_CLEARANCE) {
+      false_lc++;
+    }
+  }
+  EXPECT_EQ(false_lc, 0);
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::FREE);
+}
+
+TEST(ClearanceGridTest, StrictHollowOnlyRejectsSolidSlopeKeepsMultiRowBeamAndHonorsMask)
+{
+  // Map-agnostic regression for strict hollow-only mode + painted tunnel mask:
+  // 1) With allow_floorless_header_guess=false:
+  //    - Floor-less solid slope/wall at (2.05, 2.05) with NO ground behind it MUST be HARD_OBSTACLE.
+  //    - Multi-row thick gantry beam at x in {1.05, 1.15}, y=0.05 with live floor on BOTH front
+  //      and back along viewing ray MUST classify BOTH rows as LOW_CLEARANCE (front beam row must
+  //      NOT occlude 2nd beam row into HARD_OBSTACLE!).
+  // 2) With a painted tunnel mask covering (1.55, 0.05):
+  //    - Overhead beam cluster (>= base_z + h_req_low) inside painted mask stays LOW_CLEARANCE.
+  //    - Real floor-band blocker (< base_z + h_req_low) inside painted mask stays HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  params.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.05, 0.141, 0.3048);
+
+  std::vector<Point3D> pts;
+  // Live floor on BOTH front (x=0.3..0.95) and back (x=1.25..1.90) of multi-row beam
+  appendFlatSurface(pts, 0.30, 0.95, -0.30, 0.40, 0.141, 0.04);
+  appendFlatSurface(pts, 1.25, 1.90, -0.30, 0.40, 0.141, 0.04);
+  // 2-row thick hanging beam (x=1.05 and x=1.15, z=0.39..0.55)
+  for (double x : {1.05, 1.15}) {
+    for (double y = -0.15; y <= 0.25; y += 0.10) {
+      for (double z = 0.395; z <= 0.555; z += 0.04) {
+        pts.push_back({x, y, z});
+      }
+    }
+  }
+  // Floor-less solid elevated ramp/wall at (2.05, 2.05) with NO ground under or behind it
+  for (double z = 0.395; z <= 0.555; z += 0.04) {
+    pts.push_back({2.05, 2.05, z});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(2.05, 2.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.15, 0.05), CellClass::LOW_CLEARANCE);
+
+  // Now test user-painted tunnel mask at x in [2.30, 2.70], y in [-0.20, 0.30]
+  auto mask_fn = [](double x, double y) {
+    return x >= 2.30 && x <= 2.70 && y >= -0.20 && y <= 0.30;
+  };
+  std::vector<Point3D> mask_pts;
+  // Pure overhead cluster at (2.45, 0.05) with z=0.395..0.555 (no floor points at all) -> LOW_CLEARANCE
+  for (double z = 0.395; z <= 0.555; z += 0.04) {
+    mask_pts.push_back({2.45, 0.05, z});
+  }
+  // Real floor-band blocker at (2.55, 0.05) with z=0.18..0.34 (< 0.141 + 0.210) -> HARD_OBSTACLE!
+  for (double z = 0.18; z <= 0.34; z += 0.04) {
+    mask_pts.push_back({2.55, 0.05, z});
+  }
+  grid.insertPoints(mask_pts, 1.1);
+  grid.classify(1.1, mask_fn);
+
+  EXPECT_EQ(grid.queryCell(2.45, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(2.55, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, OpticalRayPassThroughDetectsBlindSpotBeamAndRejectsSolidWall)
+{
+  // Map-agnostic 3D ray-pass-through proof inside a -7 deg horizontal LiDAR forward blind spot:
+  // Robot at (0, 0.05), base_z = 0.141, lidar_z = 0.3048 (z_lidar = 0.4458).
+  // ZERO floor points exist within 2.4 m of the robot!
+  // 1) Hanging 2-row beam at x in {1.05, 1.15}, y=0.05, z=0.395..0.555 WITH fresh floor hits
+  //    behind it at x=2.65..3.05, z=0.141 -> ray passes at z=0.326 <= 0.395-0.025 -> BOTH rows LOW_CLEARANCE!
+  // 2) Close solid wall at (0.55, 1.05) clipped by -7 deg FOV at z=0.395..0.555 with NO fresh
+  //    lower points behind it -> MUST stay HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  params.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.05, 0.141, 0.3048);
+
+  std::vector<Point3D> pts;
+  // Floor ONLY at x >= 2.55 (simulating -7 deg 2.48 m forward blind spot!)
+  appendFlatSurface(pts, 2.55, 3.50, -0.40, 0.50, 0.141, 0.04);
+  // 2-row thick hanging beam + 3rd thin underside row inside blind spot (no floor within 1.3 m!)
+  for (double x : {1.05, 1.15}) {
+    for (double z = 0.395; z <= 0.555; z += 0.04) {
+      pts.push_back({x, 0.05, z});
+    }
+  }
+  for (double z : {0.395, 0.415}) {
+    pts.push_back({1.25, 0.05, z});
+  }
+  // Solid wall with no fresh ray passing underneath it
+  for (double z = 0.395; z <= 0.555; z += 0.04) {
+    pts.push_back({0.55, 1.05, z});
+  }
+  // Close solid wall clipped right at -7 deg bottom ring (dis=0.70, z_ray_min=0.360) even with
+  // distant floor points further along the ray (must stay HARD_OBSTACLE!)
+  for (double z = 0.365; z <= 0.555; z += 0.04) {
+    pts.push_back({0.65, -0.25, z});
+  }
+
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.15, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.25, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(0.55, 1.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(0.65, -0.25), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, StaleZDriftTailUnderFreshBeamHitsDoesNotDestroyLowClearance)
+{
+  // Reproduces stationary lifter-stroke Point-LIO Z rebound (+4.5 cm within decay_time=1.5s):
+  // t=1.0: lowered robot at base_z=-0.239 (lidar_z_offset=0.214 -> lo_z=-0.025) sees beam at z=[+0.02,+0.18].
+  // t=2.0: Point-LIO lo_z rebounds to +0.025 (base_z=-0.189), beam now measured freshly at z=[+0.07,+0.23].
+  // Stale t=1.0 bin at z=+0.02 (0.209 m above rebounded base_z < h_req_low=0.210) MUST be pruned
+  // as a Z-drift ghost tail beneath active fresh hits, keeping the beam LOW_CLEARANCE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  params.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.05, -0.239, 0.2136);
+  std::vector<Point3D> pts_t1;
+  for (double z = 0.020; z <= 0.180; z += 0.03) {
+    pts_t1.push_back({0.85, 0.05, z});
+  }
+  grid.insertPoints(pts_t1, 1.0);
+  grid.classify(1.0);
+  EXPECT_EQ(grid.queryCell(0.85, 0.05), CellClass::LOW_CLEARANCE);
+
+  // t=2.0: Point-LIO lo_z rebounds +5.0 cm -> base_z=-0.189, beam fresh hits at z=[+0.070, +0.230]
+  grid.updateRobotPose(0.0, 0.05, -0.189, 0.2136);
+  std::vector<Point3D> pts_t2;
+  for (double z = 0.070; z <= 0.230; z += 0.03) {
+    pts_t2.push_back({0.85, 0.05, z});
+  }
+  grid.insertPoints(pts_t2, 2.0);
+  grid.classify(2.0);
+  EXPECT_EQ(grid.queryCell(0.85, 0.05), CellClass::LOW_CLEARANCE);
+}
+
+TEST(ClearanceGridTest, DownwardOdometryZDriftAgainstStaleFloorMemoryKeepsLoweredBeamLowClearance)
+{
+  // Exact regression for Point-LIO downward Z drift (-6.5 cm) after lowering to BOTTOM:
+  // t=1.0: robot sees tunnel floor at z=-0.176 (written into 15s ground memory).
+  // t=5.0: robot lowers to BOTTOM and Point-LIO base_z drifts down to -0.241 (lo_z=-0.027);
+  //        beam sits at z=[0.000, 0.200] (true clearance = 0.241 m >= 0.210 m).
+  // Stale floor memory (-0.176, within max_step_height=0.09 m of base_z=-0.241) MUST NOT pull
+  // local_ground_z up to -0.176 (fake 0.176 m clearance) and turn the beam into HARD_OBSTACLE!
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.ground_memory_time = 15.0;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  params.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.05, -0.176, 0.3048);
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 0.40, 1.30, -0.25, 0.35, -0.176, 0.04);
+  grid.insertPoints(floor_pts, 1.0);
+  grid.classify(1.0);
+
+  // t=5.0 (> decay_time, < ground_memory_time): lowered at base_z=-0.241, beam at z=[0.00, 0.20]
+  grid.updateRobotPose(0.0, 0.05, -0.241, 0.2136);
+  std::vector<Point3D> beam_pts;
+  for (double z = 0.000; z <= 0.200; z += 0.03) {
+    beam_pts.push_back({0.85, 0.05, z});
+    beam_pts.push_back({0.95, 0.05, z});
+  }
+  grid.insertPoints(beam_pts, 5.0);
+  grid.classify(5.0);
+  EXPECT_EQ(grid.queryCell(0.85, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(0.95, 0.05), CellClass::LOW_CLEARANCE);
+}

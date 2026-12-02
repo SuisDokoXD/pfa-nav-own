@@ -53,13 +53,22 @@ ament_target_dependencies(voxel_clearance_node
   pcl_conversions
 )
 
+add_executable(lifter_pose_tf_node
+  src/lifter_pose_tf_node.cpp
+)
+ament_target_dependencies(lifter_pose_tf_node
+  rclcpp
+  sensor_msgs
+  std_msgs
+)
+
 install(TARGETS voxel_clearance_core
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
 
-install(TARGETS voxel_clearance_node
+install(TARGETS voxel_clearance_node lifter_pose_tf_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
