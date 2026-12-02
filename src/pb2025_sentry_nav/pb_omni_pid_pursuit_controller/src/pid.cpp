@@ -27,18 +27,17 @@ double PID::calculate(double set_point, double pv)
   // Proportional term
   double p_out = kp_ * error;
 
-  // Integral term
+  // Integral term (clamp accumulator before applying gain to avoid 1-tick windup overshoot)
   integral_ += error * dt_;
+  if (integral_ > 1.0) {
+    integral_ = 1.0;
+  } else if (integral_ < -1.0) {
+    integral_ = -1.0;
+  }
   double i_out = ki_ * integral_;
 
-  if (integral_ > 1) {
-    integral_ = 1;
-  } else if (integral_ < -1) {
-    integral_ = -1;
-  }
-
   // Derivative term
-  double derivative = (error - pre_error_) / dt_;
+  double derivative = (dt_ > 1e-9) ? ((error - pre_error_) / dt_) : 0.0;
   double d_out = kd_ * derivative;
 
   // Calculate total output

@@ -5,23 +5,40 @@ set -Eeuo pipefail
 # this repository so an older pfa-nav workspace can never be sourced silently.
 WORKSPACE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SETUP_FILE="${SETUP_FILE:-$WORKSPACE/install/setup.bash}"
-MAP_FILE="${MAP_FILE:-$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/game.yaml}"
-PCD_FILE="${PCD_FILE:-$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/pcd/reality/game.pcd}"
+WORLD="${WORLD:-game}"
+MAP_FILE="${MAP_FILE:-$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/${WORLD}.yaml}"
+PCD_FILE="${PCD_FILE:-$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/pcd/reality/${WORLD}.pcd}"
 NAMESPACE="${NAMESPACE:-}"
+ROBOT_MODEL="${ROBOT_MODEL:-pfa_sentry_robot}"
+SLAM_MODE="${SLAM_MODE:-False}"
 USE_RVIZ="${USE_RVIZ:-False}"
 USE_ROBOT_STATE_PUB="${USE_ROBOT_STATE_PUB:-True}"
+USE_LIVOX_DRIVER="${USE_LIVOX_DRIVER:-True}"
+USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-False}"
+USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-False}"
+USE_GIMBAL_BRIDGE="${USE_GIMBAL_BRIDGE:-False}"
+GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
+AUTO_SAVE_MAP="${AUTO_SAVE_MAP:-False}"
+AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-False}"
 ROS_LOG_DIR="${ROS_LOG_DIR:-$WORKSPACE/log/ros}"
 
 # Keep Python bytecode caches out of the repository tree.
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${HOME:-/home/pfa}/.cache/pfa-pycache}"
 
-for required in "$SETUP_FILE" "$MAP_FILE" "$PCD_FILE"; do
-  if [[ ! -f "$required" || ! -s "$required" ]]; then
-    echo "ERROR: required navigation file is missing or empty: $required" >&2
-    echo "After SLAM, install the matching grid/PCD set with: bash tools/map/prepare_reality_map.sh game --copy" >&2
-    exit 1
-  fi
-done
+if [[ ! -f "$SETUP_FILE" || ! -s "$SETUP_FILE" ]]; then
+  echo "ERROR: required workspace setup file is missing or empty: $SETUP_FILE" >&2
+  exit 1
+fi
+
+if [[ "${SLAM_MODE,,}" != "true" ]]; then
+  for required in "$MAP_FILE" "$PCD_FILE"; do
+    if [[ ! -f "$required" || ! -s "$required" ]]; then
+      echo "ERROR: required navigation file is missing or empty: $required" >&2
+      echo "After SLAM, install the matching grid/PCD set with: bash tools/map/prepare_reality_map.sh $WORLD --copy" >&2
+      exit 1
+    fi
+  done
+fi
 
 mkdir -p "$ROS_LOG_DIR"
 export ROS_LOG_DIR
@@ -35,22 +52,28 @@ set -u
 
 cd "$WORKSPACE"
 echo "[pfa_navigation] workspace: $WORKSPACE"
+echo "[pfa_navigation] robot_model: $ROBOT_MODEL (slam=$SLAM_MODE, voxel_clearance=$USE_VOXEL_CLEARANCE, tunnel_align=$USE_TUNNEL_ALIGN, gimbal_bridge=$USE_GIMBAL_BRIDGE)"
 echo "[pfa_navigation] map: $MAP_FILE"
 echo "[pfa_navigation] point cloud: $PCD_FILE"
 echo "[pfa_navigation] namespace: ${NAMESPACE:-<empty>}"
 echo "[pfa_navigation] RViz: $USE_RVIZ"
 
 launch_args=(
-  world:=game \
+  world:="$WORLD" \
+  robot_model:="$ROBOT_MODEL" \
   map:="$MAP_FILE" \
   prior_pcd_file:="$PCD_FILE" \
-  slam:=False \
+  slam:="$SLAM_MODE" \
   use_sim_time:=False \
   use_robot_state_pub:="$USE_ROBOT_STATE_PUB" \
-  use_livox_driver:=True \
+  use_livox_driver:="$USE_LIVOX_DRIVER" \
+  use_voxel_clearance:="$USE_VOXEL_CLEARANCE" \
+  use_tunnel_align:="$USE_TUNNEL_ALIGN" \
+  use_gimbal_bridge:="$USE_GIMBAL_BRIDGE" \
+  gimbal_port:="$GIMBAL_PORT" \
   use_rviz:="$USE_RVIZ" \
-  auto_save_map:=False \
-  auto_save_pcd:=False
+  auto_save_map:="$AUTO_SAVE_MAP" \
+  auto_save_pcd:="$AUTO_SAVE_PCD"
 )
 
 # ROS 2 rejects an empty CLI value (namespace:=). The launch defaults to "".
@@ -58,4 +81,4 @@ if [[ -n "$NAMESPACE" ]]; then
   launch_args+=("namespace:=$NAMESPACE")
 fi
 
-exec ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${launch_args[@]}"
+exec ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${launch_args[@]}" "$@"

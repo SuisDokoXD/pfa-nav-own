@@ -240,3 +240,19 @@ TEST(PursuitGeometryTest, LookaheadFilterTracksSustainedAcceleration)
   }
   EXPECT_NEAR(dist, 0.9, 1e-2);
 }
+
+TEST(PursuitGeometryTest, ArcLengthCurvatureIsTranslationInvariantAtLargeCoordinates)
+{
+  // Circular arc of exact radius R = 2.0 m (curvature = 0.5 1/m) shifted far from origin.
+  const double R = 2.0;
+  const double cx = 50000.0;
+  const double cy = -30000.0;
+  std::vector<Point2D> arc;
+  for (int i = 0; i <= 40; ++i) {
+    const double theta = static_cast<double>(i) * 0.025;  // 0.05 m arc step
+    arc.push_back({cx + R * std::cos(theta), cy + R * std::sin(theta)});
+  }
+  const auto cumulative = computeCumulativeArcLengths(arc);
+  const auto curv = computeArcLengthCurvature(arc, cumulative, 1.0, 0.3, 0.7);
+  EXPECT_NEAR(curv.curvature, 1.0 / R, 1e-3);
+}

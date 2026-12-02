@@ -14,6 +14,8 @@
 
 #include "sensor_scan_generation/sensor_scan_generation.hpp"
 
+#include <cmath>
+
 #include "pcl_ros/transforms.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -101,8 +103,22 @@ tf2::Transform SensorScanGenerationNode::getTransform(
     tf2::fromMsg(transform_stamped.transform, transform);
     return transform;
   } catch (tf2::TransformException & ex) {
-    RCLCPP_WARN(this->get_logger(), "TF lookup failed: %s. Returning identity.", ex.what());
-    return tf2::Transform::getIdentity();
+    try {
+      auto latest = tf_buffer_->lookupTransform(
+        target_frame, source_frame, tf2::TimePointZero, tf2::durationFromSec(0.05));
+      tf2::Transform transform;
+      tf2::fromMsg(latest.transform, transform);
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Exact TF lookup (%s->%s) failed (%s); falling back to latest TF.",
+        target_frame.c_str(), source_frame.c_str(), ex.what());
+      return transform;
+    } catch (tf2::TransformException &) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "TF lookup failed: %s. Returning identity.", ex.what());
+      return tf2::Transform::getIdentity();
+    }
   }
 }
 
@@ -154,31 +170,41 @@ void SensorScanGenerationNode::publishOdometry(
   out.pose.pose.position.z = origin.z();
   out.pose.pose.orientation = tf2::toMsg(tf_out.getRotation());
 
-  static tf2::Transform previous_transform;
-  static auto previous_time = std::chrono::steady_clock::now();
-  const auto current_time = std::chrono::steady_clock::now();
+  if (has_prev_odom_) {
+    const double dt = (stamp - prev_odom_stamp_).seconds();
+    if (dt > 1e-4 && dt < 1.0) {
+      // ROS nav_msgs/Odometry (REP-105) specifies twist in child_frame_id (body) frame.
+      const tf2::Vector3 world_linear_vel =
+        (tf_out.getOrigin() - prev_odom_tf_.getOrigin()) / dt;
+      const tf2::Quaternion q_curr = tf_out.getRotation().normalized();
+      const tf2::Quaternion q_prev = prev_odom_tf_.getRotation().normalized();
+      const tf2::Vector3 body_linear_vel = tf2::quatRotate(q_curr.inverse(), world_linear_vel);
 
-  const double dt =
-    std::chrono::duration_cast<std::chrono::nanoseconds>(current_time - previous_time).count() *
-    1e-9;
+      // Body-frame shortest-arc angular velocity: R_prev^T * R_curr = exp([w_body]_x * dt).
+      tf2::Quaternion q_rel = (q_prev.inverse() * q_curr).normalized();
+      if (q_rel.w() < 0.0) {
+        q_rel.setValue(-q_rel.x(), -q_rel.y(), -q_rel.z(), -q_rel.w());
+      }
+      const double sin_half = std::hypot(q_rel.x(), std::hypot(q_rel.y(), q_rel.z()));
+      tf2::Vector3 body_angular_vel(0.0, 0.0, 0.0);
+      if (sin_half > 1e-9) {
+        const double angle = 2.0 * std::atan2(sin_half, q_rel.w());
+        const double scale = angle / (sin_half * dt);
+        body_angular_vel = tf2::Vector3(q_rel.x() * scale, q_rel.y() * scale, q_rel.z() * scale);
+      }
 
-  if (dt > 0) {
-    const auto linear_velocity = (tf_out.getOrigin() - previous_transform.getOrigin()) / dt;
-
-    const tf2::Quaternion q_diff =
-      tf_out.getRotation() * previous_transform.getRotation().inverse();
-    const auto angular_velocity = q_diff.getAxis() * q_diff.getAngle() / dt;
-
-    out.twist.twist.linear.x = linear_velocity.x();
-    out.twist.twist.linear.y = linear_velocity.y();
-    out.twist.twist.linear.z = linear_velocity.z();
-    out.twist.twist.angular.x = angular_velocity.x();
-    out.twist.twist.angular.y = angular_velocity.y();
-    out.twist.twist.angular.z = angular_velocity.z();
+      out.twist.twist.linear.x = body_linear_vel.x();
+      out.twist.twist.linear.y = body_linear_vel.y();
+      out.twist.twist.linear.z = body_linear_vel.z();
+      out.twist.twist.angular.x = body_angular_vel.x();
+      out.twist.twist.angular.y = body_angular_vel.y();
+      out.twist.twist.angular.z = body_angular_vel.z();
+    }
   }
 
-  previous_transform = tf_out;
-  previous_time = current_time;
+  prev_odom_tf_ = tf_out;
+  prev_odom_stamp_ = stamp;
+  has_prev_odom_ = true;
 
   pub_chassis_odometry_->publish(out);
 }

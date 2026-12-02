@@ -73,6 +73,11 @@ def generate_launch_description():
                     "namespace": namespace,
                     "use_sim_time": use_sim_time,
                     "robot_name": robot_name,
+                    "params_file": os.path.join(
+                        pkg_pb2025_robot_description_dir,
+                        "params",
+                        "robot_description.yaml",
+                    ),
                     "use_rviz": "False",
                 }.items(),
             ),

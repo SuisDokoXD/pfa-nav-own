@@ -69,9 +69,15 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
+    use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
+    lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
+    tunnel_align_nav2_override_file = LaunchConfiguration(
+        "tunnel_align_nav2_override_file"
+    )
+    tunnel_mask_yaml = LaunchConfiguration("tunnel_mask_yaml")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
     use_respawn = LaunchConfiguration("use_respawn")
@@ -106,6 +112,28 @@ def generate_launch_description():
             source_file=params_file,
             root_key=namespace,
             param_rewrites=param_substitutions,
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
+
+    active_nav2_tunnel_override_file = PythonExpression(
+        [
+            "'",
+            tunnel_align_nav2_override_file,
+            "' if '",
+            use_tunnel_align,
+            "'.lower() == 'true' else '",
+            os.path.join(tunnel_align_dir, "config", "empty_override.yaml"),
+            "'",
+        ]
+    )
+
+    configured_nav2_tunnel_override = ParameterFile(
+        RewrittenYaml(
+            source_file=active_nav2_tunnel_override_file,
+            root_key=namespace,
+            param_rewrites={},
             convert_types=True,
         ),
         allow_substs=True,
@@ -229,6 +257,18 @@ def generate_launch_description():
         description="Full path to the voxel_clearance parameters YAML file.",
     )
 
+    declare_use_lifter_pose_tf_cmd = DeclareLaunchArgument(
+        "use_lifter_pose_tf",
+        default_value="False",
+        description="Launch lifter_pose_tf_node on real robot to publish dynamic lifter_joint state from /lifter_state.",
+    )
+
+    declare_lifter_joint_states_topic_cmd = DeclareLaunchArgument(
+        "lifter_joint_states_topic",
+        default_value="lifter_joint_state",
+        description="JointState output topic for lifter_pose_tf_node.",
+    )
+
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
         "use_tunnel_align",
         default_value="False",
@@ -249,6 +289,20 @@ def generate_launch_description():
         description="Full path to the tunnel_align parameters YAML file.",
     )
 
+    declare_tunnel_align_nav2_override_file_cmd = DeclareLaunchArgument(
+        "tunnel_align_nav2_override_file",
+        default_value=os.path.join(
+            tunnel_align_dir, "config", "nav2_tunnel_override_params.yaml"
+        ),
+        description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
+    )
+
+    declare_tunnel_mask_yaml_cmd = DeclareLaunchArgument(
+        "tunnel_mask_yaml",
+        default_value="",
+        description="Optional painted tunnel mask YAML for prior-map mode (auto-discovers <map_stem>_tunnel_mask.yaml if empty).",
+    )
+
     # Specify the actions
     bringup_cmd_group = GroupAction(
         [
@@ -260,7 +314,11 @@ def generate_launch_description():
                 name="nav2_container",
                 package="rclcpp_components",
                 executable="component_container_isolated",
-                parameters=[configured_params, {"autostart": autostart}],
+                parameters=[
+                    configured_params,
+                    configured_nav2_tunnel_override,
+                    {"autostart": autostart},
+                ],
                 arguments=["--ros-args", "--log-level", log_level],
                 output="screen",
             ),
@@ -301,6 +359,24 @@ def generate_launch_description():
                     "log_level": log_level,
                 }.items(),
             ),
+            Node(
+                package="tunnel_align",
+                executable="tunnel_mask_publisher_node",
+                name="tunnel_mask_publisher",
+                output="screen",
+                condition=IfCondition(
+                    PythonExpression(["(not ", slam, ") and ", use_tunnel_align])
+                ),
+                parameters=[
+                    {
+                        "use_sim_time": use_sim_time,
+                        "map_yaml": map_yaml_file,
+                        "mask_yaml": tunnel_mask_yaml,
+                        "topic": "tunnel_mask_map",
+                        "frame_id": "map",
+                    }
+                ],
+            ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     os.path.join(launch_dir, "navigation_launch.py")
@@ -313,9 +389,12 @@ def generate_launch_description():
                     "params_file": params_file,
                     "use_voxel_clearance": use_voxel_clearance,
                     "voxel_clearance_params_file": voxel_clearance_params_file,
+                    "use_lifter_pose_tf": use_lifter_pose_tf,
+                    "lifter_joint_states_topic": lifter_joint_states_topic,
                     "use_tunnel_align": use_tunnel_align,
                     "use_sim_cboard_emulator": use_sim_cboard_emulator,
                     "tunnel_align_params_file": tunnel_align_params_file,
+                    "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
                     "use_composition": use_composition,
                     "use_respawn": use_respawn,
                     "container_name": "nav2_container",
@@ -352,9 +431,13 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_pcd_interval_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
+    ld.add_action(declare_use_lifter_pose_tf_cmd)
+    ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
+    ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_tunnel_mask_yaml_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(bringup_cmd_group)

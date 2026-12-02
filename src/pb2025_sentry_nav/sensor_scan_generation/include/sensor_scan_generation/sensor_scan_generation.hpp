@@ -75,6 +75,10 @@ private:
   std::unique_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
 
   tf2::Transform tf_lidar_to_robot_base_;
+
+  bool has_prev_odom_{false};
+  tf2::Transform prev_odom_tf_{tf2::Transform::getIdentity()};
+  rclcpp::Time prev_odom_stamp_{0, 0, RCL_ROS_TIME};
 };
 
 }  // namespace sensor_scan_generation

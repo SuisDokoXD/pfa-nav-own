@@ -86,12 +86,34 @@ void PubHandler::AddLidarsExtParam(LidarExtParameter & lidar_param)
   uint32_t id = 0;
   GetLidarId(lidar_param.lidar_type, lidar_param.handle, id);
   lidar_extrinsics_[id] = lidar_param;
+
+  ExtParameterDetailed ext = {{0, 0, 0}, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  ext.trans[0] = lidar_param.param.x;
+  ext.trans[1] = lidar_param.param.y;
+  ext.trans[2] = lidar_param.param.z;
+  const double cos_roll = cos(static_cast<double>(lidar_param.param.roll * PI / 180.0));
+  const double cos_pitch = cos(static_cast<double>(lidar_param.param.pitch * PI / 180.0));
+  const double cos_yaw = cos(static_cast<double>(lidar_param.param.yaw * PI / 180.0));
+  const double sin_roll = sin(static_cast<double>(lidar_param.param.roll * PI / 180.0));
+  const double sin_pitch = sin(static_cast<double>(lidar_param.param.pitch * PI / 180.0));
+  const double sin_yaw = sin(static_cast<double>(lidar_param.param.yaw * PI / 180.0));
+  ext.rotation[0][0] = cos_pitch * cos_yaw;
+  ext.rotation[0][1] = sin_roll * sin_pitch * cos_yaw - cos_roll * sin_yaw;
+  ext.rotation[0][2] = cos_roll * sin_pitch * cos_yaw + sin_roll * sin_yaw;
+  ext.rotation[1][0] = cos_pitch * sin_yaw;
+  ext.rotation[1][1] = sin_roll * sin_pitch * sin_yaw + cos_roll * cos_yaw;
+  ext.rotation[1][2] = cos_roll * sin_pitch * sin_yaw - sin_roll * cos_yaw;
+  ext.rotation[2][0] = -sin_pitch;
+  ext.rotation[2][1] = sin_roll * cos_pitch;
+  ext.rotation[2][2] = cos_roll * cos_pitch;
+  lidar_ext_detailed_[id] = ext;
 }
 
 void PubHandler::ClearAllLidarsExtrinsicParams()
 {
   std::unique_lock<std::mutex> lock(packet_mutex_);
   lidar_extrinsics_.clear();
+  lidar_ext_detailed_.clear();
 }
 
 void PubHandler::SetPointCloudsCallback(PointCloudsCallback cb, void * client_data)
@@ -123,26 +145,36 @@ void PubHandler::OnLivoxLidarPointCloudCallback(
       imu_data.handle = handle;
       imu_data.time_stamp =
         GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
-      imu_data.gyro_x = imu->gyro_x * extrinsic_global.rotation[0][0] +
-                        imu->gyro_y * extrinsic_global.rotation[0][1] +
-                        imu->gyro_z * extrinsic_global.rotation[0][2];
-      //  * this->extrinsic_.rotation[0][0] + imu->gyro_x *
-      //  extrinsic_.rotation[0][1] + imu->gyro_x * extrinsic_.rotation[0][2];
-      imu_data.gyro_y = imu->gyro_x * extrinsic_global.rotation[1][0] +
-                        imu->gyro_y * extrinsic_global.rotation[1][1] +
-                        imu->gyro_z * extrinsic_global.rotation[1][2];
-      imu_data.gyro_z = imu->gyro_x * extrinsic_global.rotation[2][0] +
-                        imu->gyro_y * extrinsic_global.rotation[2][1] +
-                        imu->gyro_z * extrinsic_global.rotation[2][2];
-      imu_data.acc_x = imu->acc_x * extrinsic_global.rotation[0][0] +
-                       imu->acc_y * extrinsic_global.rotation[0][1] +
-                       imu->acc_z * extrinsic_global.rotation[0][2];
-      imu_data.acc_y = imu->acc_x * extrinsic_global.rotation[1][0] +
-                       imu->acc_y * extrinsic_global.rotation[1][1] +
-                       imu->acc_z * extrinsic_global.rotation[1][2];
-      imu_data.acc_z = imu->acc_x * extrinsic_global.rotation[2][0] +
-                       imu->acc_y * extrinsic_global.rotation[2][1] +
-                       imu->acc_z * extrinsic_global.rotation[2][2];
+      // Rotate each LiDAR's IMU with its own per-LiDAR extrinsic rotation (instead of the
+      // overwritten single global extrinsic_global) so dual-Mid360 setups remain exact.
+      ExtParameterDetailed ext = {{0, 0, 0}, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+      uint32_t id = 0;
+      GetLidarId(LidarProtoType::kLivoxLidarType, handle, id);
+      {
+        std::unique_lock<std::mutex> lock(self->packet_mutex_);
+        auto it = self->lidar_ext_detailed_.find(id);
+        if (it != self->lidar_ext_detailed_.end()) {
+          ext = it->second;
+        }
+      }
+      imu_data.gyro_x = imu->gyro_x * ext.rotation[0][0] +
+                        imu->gyro_y * ext.rotation[0][1] +
+                        imu->gyro_z * ext.rotation[0][2];
+      imu_data.gyro_y = imu->gyro_x * ext.rotation[1][0] +
+                        imu->gyro_y * ext.rotation[1][1] +
+                        imu->gyro_z * ext.rotation[1][2];
+      imu_data.gyro_z = imu->gyro_x * ext.rotation[2][0] +
+                        imu->gyro_y * ext.rotation[2][1] +
+                        imu->gyro_z * ext.rotation[2][2];
+      imu_data.acc_x = imu->acc_x * ext.rotation[0][0] +
+                       imu->acc_y * ext.rotation[0][1] +
+                       imu->acc_z * ext.rotation[0][2];
+      imu_data.acc_y = imu->acc_x * ext.rotation[1][0] +
+                       imu->acc_y * ext.rotation[1][1] +
+                       imu->acc_z * ext.rotation[1][2];
+      imu_data.acc_z = imu->acc_x * ext.rotation[2][0] +
+                       imu->acc_y * ext.rotation[2][1] +
+                       imu->acc_z * ext.rotation[2][2];
       self->imu_callback_(&imu_data, self->imu_client_data_);
     }
     return;

@@ -38,17 +38,20 @@ Point2D lerp2D(const Point2D & a, const Point2D & b, double t)
 
 double circumcircleRadius(const Point2D & p1, const Point2D & p2, const Point2D & p3)
 {
-  const double denom = 2.0 * (p1.x * (p2.y - p3.y) + p2.x * (p3.y - p1.y) + p3.x * (p1.y - p2.y));
-  if (std::abs(denom) < kEps) {
+  // Translation-invariant formulation anchored at p2 avoids catastrophic cancellation
+  // when coordinates are far from the origin: R = |a| * |b| * |a - b| / (2 * |a x b|).
+  const double ax = p1.x - p2.x;
+  const double ay = p1.y - p2.y;
+  const double bx = p3.x - p2.x;
+  const double by = p3.y - p2.y;
+  const double twice_area = std::abs(ax * by - ay * bx);
+  if (twice_area < kEps) {
     return 1e9;
   }
-  const double p1_sq = p1.x * p1.x + p1.y * p1.y;
-  const double p2_sq = p2.x * p2.x + p2.y * p2.y;
-  const double p3_sq = p3.x * p3.x + p3.y * p3.y;
-
-  const double cx = (p1_sq * (p2.y - p3.y) + p2_sq * (p3.y - p1.y) + p3_sq * (p1.y - p2.y)) / denom;
-  const double cy = (p1_sq * (p3.x - p2.x) + p2_sq * (p1.x - p3.x) + p3_sq * (p2.x - p1.x)) / denom;
-  const double radius = std::hypot(p2.x - cx, p2.y - cy);
+  const double a = std::hypot(ax, ay);
+  const double b = std::hypot(bx, by);
+  const double c = std::hypot(ax - bx, ay - by);
+  const double radius = (a * b * c) / (2.0 * twice_area);
   if (!std::isfinite(radius) || radius < kEps) {
     return 1e9;
   }

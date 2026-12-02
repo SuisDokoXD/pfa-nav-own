@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 GAZEBO_WORLD="${GAZEBO_WORLD:-rmuc_2027}"
 NAV_WORLD="${NAV_WORLD:-game}"
 NAMESPACE="${NAMESPACE:-red_standard_robot1}"
+ROBOT_MODEL="${ROBOT_MODEL:-simulation_robot}"
 SLAM_MODE="${SLAM_MODE:-False}"
 GAZEBO_STARTUP_SECONDS="${GAZEBO_STARTUP_SECONDS:-8}"
 ROS_LOG_DIR="${ROS_LOG_DIR:-$SCRIPT_DIR/log/ros}"
@@ -84,11 +85,13 @@ export ROS_LOG_DIR
 gazebo_cmd=(
   ros2 launch rmu_gazebo_simulator bringup_sim.launch.py
   world:="$GAZEBO_WORLD"
+  robot_model:="$ROBOT_MODEL"
 )
 
 nav_cmd=(
   ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py
   world:="$NAV_WORLD"
+  robot_model:="$ROBOT_MODEL"
   slam:="$SLAM_MODE"
   namespace:="$NAMESPACE"
   "${nav_args[@]}"

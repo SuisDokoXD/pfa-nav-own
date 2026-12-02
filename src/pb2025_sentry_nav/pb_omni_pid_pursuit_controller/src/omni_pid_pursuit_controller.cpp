@@ -747,17 +747,18 @@ double OmniPidPursuitController::calculateCurvatureRadius(
   const geometry_msgs::msg::Point & near_point, const geometry_msgs::msg::Point & current_point,
   const geometry_msgs::msg::Point & far_point) const
 {
-  double x1 = near_point.x, y1 = near_point.y;
-  double x2 = current_point.x, y2 = current_point.y;
-  double x3 = far_point.x, y3 = far_point.y;
-
-  double center_x = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) +
-                     (x3 * x3 + y3 * y3) * (y1 - y2)) /
-                    (2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2)));
-  double center_y = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) +
-                     (x3 * x3 + y3 * y3) * (x2 - x1)) /
-                    (2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2)));
-  double radius = std::hypot(x2 - center_x, y2 - center_y);
+  const double ax = near_point.x - current_point.x;
+  const double ay = near_point.y - current_point.y;
+  const double bx = far_point.x - current_point.x;
+  const double by = far_point.y - current_point.y;
+  const double twice_area = std::abs(ax * by - ay * bx);
+  if (twice_area < 1e-9) {
+    return 1e9;
+  }
+  const double a = std::hypot(ax, ay);
+  const double b = std::hypot(bx, by);
+  const double c = std::hypot(ax - bx, ay - by);
+  const double radius = (a * b * c) / (2.0 * twice_area);
   if (std::isnan(radius) || std::isinf(radius) || radius < 1e-9) {
     return 1e9;
   }

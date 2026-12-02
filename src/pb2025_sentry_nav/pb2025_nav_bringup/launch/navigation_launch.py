@@ -37,9 +37,14 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
+    use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
+    lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
+    tunnel_align_nav2_override_file = LaunchConfiguration(
+        "tunnel_align_nav2_override_file"
+    )
     use_composition = LaunchConfiguration("use_composition")
     container_name = LaunchConfiguration("container_name")
     container_name_full = (namespace, "/", container_name)
@@ -84,6 +89,28 @@ def generate_launch_description():
             source_file=tunnel_align_params_file,
             root_key=namespace,
             param_rewrites={"use_sim_time": use_sim_time},
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
+
+    active_nav2_tunnel_override_file = PythonExpression(
+        [
+            "'",
+            tunnel_align_nav2_override_file,
+            "' if '",
+            use_tunnel_align,
+            "'.lower() == 'true' else '",
+            os.path.join(tunnel_align_dir, "config", "empty_override.yaml"),
+            "'",
+        ]
+    )
+
+    configured_nav2_tunnel_override = ParameterFile(
+        RewrittenYaml(
+            source_file=active_nav2_tunnel_override_file,
+            root_key=namespace,
+            param_rewrites={},
             convert_types=True,
         ),
         allow_substs=True,
@@ -155,6 +182,18 @@ def generate_launch_description():
         description="Full path to the voxel_clearance parameters YAML file.",
     )
 
+    declare_use_lifter_pose_tf_cmd = DeclareLaunchArgument(
+        "use_lifter_pose_tf",
+        default_value="False",
+        description="Launch lifter_pose_tf_node to publish dynamic lifter_joint state from /lifter_state (real robot only).",
+    )
+
+    declare_lifter_joint_states_topic_cmd = DeclareLaunchArgument(
+        "lifter_joint_states_topic",
+        default_value="lifter_joint_state",
+        description="JointState output topic for lifter_pose_tf_node (use 'lifter_joint_state' with joint_state_publisher source_list, or 'joint_states' if standalone RSP).",
+    )
+
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
         "use_tunnel_align",
         default_value="False",
@@ -173,6 +212,14 @@ def generate_launch_description():
             tunnel_align_dir, "config", "tunnel_align_params.yaml"
         ),
         description="Full path to the tunnel_align parameters YAML file.",
+    )
+
+    declare_tunnel_align_nav2_override_file_cmd = DeclareLaunchArgument(
+        "tunnel_align_nav2_override_file",
+        default_value=os.path.join(
+            tunnel_align_dir, "config", "nav2_tunnel_override_params.yaml"
+        ),
+        description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
     )
 
     start_terrain_analysis_cmd = Node(
@@ -208,7 +255,28 @@ def generate_launch_description():
         respawn=use_respawn,
         respawn_delay=2.0,
         arguments=["--ros-args", "--log-level", log_level],
-        parameters=[configured_voxel_params, {"use_sim_time": use_sim_time}],
+        parameters=[
+            configured_voxel_params,
+            configured_nav2_tunnel_override,
+            {"use_sim_time": use_sim_time},
+        ],
+    )
+
+    start_lifter_pose_tf_cmd = Node(
+        condition=IfCondition(use_lifter_pose_tf),
+        package="voxel_clearance",
+        executable="lifter_pose_tf_node",
+        name="lifter_pose_tf",
+        output="screen",
+        respawn=use_respawn,
+        respawn_delay=2.0,
+        arguments=["--ros-args", "--log-level", log_level],
+        parameters=[
+            {
+                "use_sim_time": use_sim_time,
+                "joint_states_topic": lifter_joint_states_topic,
+            }
+        ],
     )
 
     start_tunnel_align_supervisor_cmd = Node(
@@ -257,7 +325,7 @@ def generate_launch_description():
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 arguments=["--ros-args", "--log-level", log_level],
                 remappings=[("cmd_vel", "cmd_vel_controller")],
             ),
@@ -278,7 +346,7 @@ def generate_launch_description():
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 arguments=["--ros-args", "--log-level", log_level],
             ),
             Node(
@@ -298,7 +366,7 @@ def generate_launch_description():
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 arguments=["--ros-args", "--log-level", log_level],
                 remappings=[
                     ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
@@ -357,7 +425,7 @@ def generate_launch_description():
                 package="nav2_controller",
                 plugin="nav2_controller::ControllerServer",
                 name="controller_server",
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 remappings=[("cmd_vel", "cmd_vel_controller")],
             ),
             ComposableNode(
@@ -370,7 +438,7 @@ def generate_launch_description():
                 package="nav2_planner",
                 plugin="nav2_planner::PlannerServer",
                 name="planner_server",
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
             ),
             ComposableNode(
                 package="nav2_behaviors",
@@ -385,7 +453,7 @@ def generate_launch_description():
                 package="nav2_bt_navigator",
                 plugin="nav2_bt_navigator::BtNavigator",
                 name="bt_navigator",
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
             ),
             ComposableNode(
                 package="nav2_waypoint_follower",
@@ -436,13 +504,17 @@ def generate_launch_description():
     ld.add_action(declare_log_level_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
+    ld.add_action(declare_use_lifter_pose_tf_cmd)
+    ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
+    ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_terrain_analysis_cmd)
     ld.add_action(start_terrain_analysis_ext_cmd)
     ld.add_action(start_voxel_clearance_cmd)
+    ld.add_action(start_lifter_pose_tf_cmd)
     ld.add_action(start_tunnel_align_supervisor_cmd)
     ld.add_action(start_sim_cboard_emulator_cmd)
     ld.add_action(load_nodes)

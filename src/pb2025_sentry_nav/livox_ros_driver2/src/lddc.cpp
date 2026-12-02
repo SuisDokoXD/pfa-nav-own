@@ -416,6 +416,13 @@ void Lddc::PublishImuData(LidarImuDataQueue & imu_data_queue, const uint8_t inde
     return;
   }
 
+  // In single-topic multi-LiDAR fusion mode (multi_topic=0), only publish the primary LiDAR's
+  // IMU (lidar_configs[0]) on shared `livox/imu` so Point-LIO receives a clean single-sensor
+  // 200 Hz IMU stream without interleaved dual-IMU lever-arm/bias conflicts.
+  if (!use_multi_topic_ && index != 0) {
+    return;
+  }
+
   ImuMsg imu_msg;
   uint64_t timestamp;
   InitImuMsg(imu_data, imu_msg, timestamp);

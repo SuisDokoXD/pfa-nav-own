@@ -64,6 +64,7 @@ def generate_launch_description():
 
     # Create the launch configuration variables
     namespace = LaunchConfiguration("namespace")
+    robot_model = LaunchConfiguration("robot_model")
     slam = LaunchConfiguration("slam")
     enable_nav = LaunchConfiguration("enable_nav")
     world = LaunchConfiguration("world")
@@ -76,6 +77,10 @@ def generate_launch_description():
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
+    tunnel_align_nav2_override_file = LaunchConfiguration(
+        "tunnel_align_nav2_override_file"
+    )
+    tunnel_mask_yaml = LaunchConfiguration("tunnel_mask_yaml")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
     use_respawn = LaunchConfiguration("use_respawn")
@@ -108,6 +113,12 @@ def generate_launch_description():
         "namespace",
         default_value="red_standard_robot1",
         description="Top-level namespace",
+    )
+
+    declare_robot_model_cmd = DeclareLaunchArgument(
+        "robot_model",
+        default_value="simulation_robot",
+        description="Robot model profile: 'simulation_robot' (legacy) or 'new_sentry_robot' (lifting dual-LiDAR sentry)",
     )
 
     declare_slam_cmd = DeclareLaunchArgument(
@@ -152,8 +163,16 @@ def generate_launch_description():
 
     declare_params_file_cmd = DeclareLaunchArgument(
         "params_file",
-        default_value=os.path.join(
-            bringup_dir, "config", "simulation", "nav2_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(bringup_dir, "config", "simulation", "nav2_params_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(bringup_dir, "config", "simulation", "nav2_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the ROS2 parameters file to use for all launched nodes",
     )
@@ -236,8 +255,16 @@ def generate_launch_description():
 
     declare_voxel_clearance_params_file_cmd = DeclareLaunchArgument(
         "voxel_clearance_params_file",
-        default_value=os.path.join(
-            voxel_clearance_dir, "config", "voxel_clearance_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(voxel_clearance_dir, "config", "voxel_clearance_params_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(voxel_clearance_dir, "config", "voxel_clearance_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the voxel_clearance parameters YAML file.",
     )
@@ -256,10 +283,40 @@ def generate_launch_description():
 
     declare_tunnel_align_params_file_cmd = DeclareLaunchArgument(
         "tunnel_align_params_file",
-        default_value=os.path.join(
-            tunnel_align_dir, "config", "tunnel_align_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(tunnel_align_dir, "config", "tunnel_align_params_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(tunnel_align_dir, "config", "tunnel_align_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the tunnel_align parameters YAML file.",
+    )
+
+    declare_tunnel_align_nav2_override_file_cmd = DeclareLaunchArgument(
+        "tunnel_align_nav2_override_file",
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_params.yaml"),
+                "'",
+            ]
+        ),
+        description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
+    )
+
+    declare_tunnel_mask_yaml_cmd = DeclareLaunchArgument(
+        "tunnel_mask_yaml",
+        default_value="",
+        description="Optional painted tunnel mask YAML for prior-map mode (auto-discovers <map_stem>_tunnel_mask.yaml if empty).",
     )
 
     start_velodyne_convert_tool = Node(
@@ -297,6 +354,8 @@ def generate_launch_description():
             "use_tunnel_align": use_tunnel_align,
             "use_sim_cboard_emulator": use_sim_cboard_emulator,
             "tunnel_align_params_file": tunnel_align_params_file,
+            "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
+            "tunnel_mask_yaml": tunnel_mask_yaml,
             "autostart": autostart,
             "use_composition": use_composition,
             "use_respawn": use_respawn,
@@ -325,6 +384,7 @@ def generate_launch_description():
 
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
+    ld.add_action(declare_robot_model_cmd)
     ld.add_action(declare_slam_cmd)
     ld.add_action(declare_enable_nav_cmd)
     ld.add_action(declare_world_cmd)
@@ -349,6 +409,8 @@ def generate_launch_description():
     ld.add_action(declare_use_tunnel_align_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
+    ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_tunnel_mask_yaml_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_velodyne_convert_tool)

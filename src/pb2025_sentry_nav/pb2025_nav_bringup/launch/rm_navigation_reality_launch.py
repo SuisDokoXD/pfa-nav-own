@@ -102,6 +102,7 @@ def generate_launch_description():
     bringup_dir = get_package_share_directory("pb2025_nav_bringup")
     voxel_clearance_dir = get_package_share_directory("voxel_clearance")
     tunnel_align_dir = get_package_share_directory("tunnel_align")
+    gimbal_bridge_dir = get_package_share_directory("gimbal_bridge")
     launch_dir = os.path.join(bringup_dir, "launch")
     src_bringup_dir = _src_bringup_dir(bringup_dir)
     src_map_reality_dir = os.path.join(src_bringup_dir, "map", "reality")
@@ -109,6 +110,7 @@ def generate_launch_description():
 
     # Create the launch configuration variables
     namespace = LaunchConfiguration("namespace")
+    robot_model = LaunchConfiguration("robot_model")
     slam = LaunchConfiguration("slam")
     world = LaunchConfiguration("world")
     map_yaml_file = LaunchConfiguration("map")
@@ -117,8 +119,15 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
+    use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
+    lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
+    tunnel_align_nav2_override_file = LaunchConfiguration(
+        "tunnel_align_nav2_override_file"
+    )
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
+    use_gimbal_bridge = LaunchConfiguration("use_gimbal_bridge")
+    gimbal_port = LaunchConfiguration("gimbal_port")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
     use_respawn = LaunchConfiguration("use_respawn")
@@ -180,8 +189,16 @@ def generate_launch_description():
 
     declare_params_file_cmd = DeclareLaunchArgument(
         "params_file",
-        default_value=os.path.join(
-            bringup_dir, "config", "reality", "nav2_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(bringup_dir, "config", "reality", "nav2_params_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(bringup_dir, "config", "reality", "nav2_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the ROS2 parameters file to use for all launched nodes",
     )
@@ -275,10 +292,40 @@ def generate_launch_description():
 
     declare_voxel_clearance_params_file_cmd = DeclareLaunchArgument(
         "voxel_clearance_params_file",
-        default_value=os.path.join(
-            voxel_clearance_dir, "config", "voxel_clearance_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(voxel_clearance_dir, "config", "voxel_clearance_params_new_sentry_reality.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(voxel_clearance_dir, "config", "voxel_clearance_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the voxel_clearance parameters YAML file.",
+    )
+
+    declare_robot_model_cmd = DeclareLaunchArgument(
+        "robot_model",
+        default_value="pfa_sentry_robot",
+        description="Robot model profile: 'pfa_sentry_robot' or 'new_sentry_robot' (lifting dual-LiDAR sentry).",
+    )
+
+    declare_use_lifter_pose_tf_cmd = DeclareLaunchArgument(
+        "use_lifter_pose_tf",
+        default_value=PythonExpression(
+            ["'True' if '", robot_model, "' == 'new_sentry_robot' else 'False'"]
+        ),
+        description="Publish dynamic lifter_joint state from C-board /lifter_state for real lifting sentry.",
+    )
+
+    declare_lifter_joint_states_topic_cmd = DeclareLaunchArgument(
+        "lifter_joint_states_topic",
+        default_value=PythonExpression(
+            ["'lifter_joint_state' if '", use_robot_state_pub, "'.lower() == 'true' else 'joint_states'"]
+        ),
+        description="JointState output topic for lifter_pose_tf_node (merges cleanly into joint_state_publisher when use_robot_state_pub:=True).",
     )
 
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
@@ -289,10 +336,46 @@ def generate_launch_description():
 
     declare_tunnel_align_params_file_cmd = DeclareLaunchArgument(
         "tunnel_align_params_file",
-        default_value=os.path.join(
-            tunnel_align_dir, "config", "tunnel_align_params.yaml"
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(tunnel_align_dir, "config", "tunnel_align_params_new_sentry_reality.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(tunnel_align_dir, "config", "tunnel_align_params.yaml"),
+                "'",
+            ]
         ),
         description="Full path to the tunnel_align parameters YAML file.",
+    )
+
+    declare_tunnel_align_nav2_override_file_cmd = DeclareLaunchArgument(
+        "tunnel_align_nav2_override_file",
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_new_sentry.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_params.yaml"),
+                "'",
+            ]
+        ),
+        description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
+    )
+
+    declare_use_gimbal_bridge_cmd = DeclareLaunchArgument(
+        "use_gimbal_bridge",
+        default_value="False",
+        description="Launch gimbal_bridge serial interface to C-board (/cmd_vel, /lifter_cmd, /tunnel_align <-> /gimbal_state, /lifter_state).",
+    )
+
+    declare_gimbal_port_cmd = DeclareLaunchArgument(
+        "gimbal_port",
+        default_value="/dev/ttyACM0",
+        description="Serial device path for gimbal_bridge.",
     )
 
     # Create our own temporary YAML files that include substitutions
@@ -320,6 +403,7 @@ def generate_launch_description():
         launch_arguments={
             "namespace": namespace,
             "use_sim_time": use_sim_time,
+            "robot_name": robot_model,
         }.items(),
     )
 
@@ -355,9 +439,12 @@ def generate_launch_description():
             "params_file": params_file,
             "use_voxel_clearance": use_voxel_clearance,
             "voxel_clearance_params_file": voxel_clearance_params_file,
+            "use_lifter_pose_tf": use_lifter_pose_tf,
+            "lifter_joint_states_topic": lifter_joint_states_topic,
             "use_tunnel_align": use_tunnel_align,
             "use_sim_cboard_emulator": "False",
             "tunnel_align_params_file": tunnel_align_params_file,
+            "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
             "autostart": autostart,
             "use_composition": use_composition,
             "use_respawn": use_respawn,
@@ -366,6 +453,16 @@ def generate_launch_description():
             "auto_save_map_intervals": auto_save_map_intervals,
             "auto_save_pcd": auto_save_pcd,
             "auto_save_pcd_interval": auto_save_pcd_interval,
+        }.items(),
+    )
+
+    start_gimbal_bridge_cmd = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(gimbal_bridge_dir, "launch", "gimbal_bridge.launch.py")
+        ),
+        condition=IfCondition(use_gimbal_bridge),
+        launch_arguments={
+            "port": gimbal_port,
         }.items(),
     )
 
@@ -385,6 +482,7 @@ def generate_launch_description():
 
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
+    ld.add_action(declare_robot_model_cmd)
     ld.add_action(declare_slam_cmd)
     ld.add_action(declare_world_cmd)
     ld.add_action(declare_map_yaml_cmd)
@@ -406,13 +504,19 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_pcd_interval_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
+    ld.add_action(declare_use_lifter_pose_tf_cmd)
+    ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
+    ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_use_gimbal_bridge_cmd)
+    ld.add_action(declare_gimbal_port_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(OpaqueFunction(function=_check_navigation_inputs))
     ld.add_action(start_robot_state_publisher_cmd)
     ld.add_action(start_livox_ros_driver2_node)
+    ld.add_action(start_gimbal_bridge_cmd)
     ld.add_action(bringup_cmd)
     ld.add_action(joy_teleop_cmd)
     ld.add_action(rviz_cmd)
