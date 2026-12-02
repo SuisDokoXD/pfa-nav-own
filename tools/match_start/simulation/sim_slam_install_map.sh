@@ -158,6 +158,15 @@ install_outputs() {
   install_file "$src_pgm" "$SIM_MAP_DIR/$INSTALL_NAME.pgm"
   rewrite_yaml_image "$SIM_MAP_DIR/$INSTALL_NAME.yaml" "$INSTALL_NAME.pgm"
 
+  local stale_mask_yaml="$SIM_MAP_DIR/${INSTALL_NAME}_tunnel_mask.yaml"
+  local stale_mask_pgm="$SIM_MAP_DIR/${INSTALL_NAME}_tunnel_mask.pgm"
+  if [[ -e "$stale_mask_yaml" || -e "$stale_mask_pgm" ]]; then
+    backup_if_exists "$stale_mask_yaml"
+    backup_if_exists "$stale_mask_pgm"
+    log "Moved stale tunnel mask for '$INSTALL_NAME' to $BACKUP_DIR to prevent misalignment with the new map."
+    log "Re-paint tunnel zones on the new map with: python3 tools/map/paint_tunnel_mask.py --map $SIM_MAP_DIR/$INSTALL_NAME.yaml"
+  fi
+
   # rm_navigation_simulation_launch.py defaults prior_pcd_file to pcd/simulation/scans.pcd.
   install_file "$src_pcd" "$SIM_PCD_DIR/scans.pcd"
   install_file "$src_pcd" "$SIM_PCD_DIR/$INSTALL_NAME.pcd"
@@ -186,6 +195,10 @@ Installed:
   $SIM_MAP_DIR/$INSTALL_NAME.pgm
   $SIM_PCD_DIR/scans.pcd
   $SIM_PCD_DIR/$INSTALL_NAME.pcd
+
+Next (optional offline map edit & tunnel mask before waypoint annotation):
+  python3 tools/map/paint_tunnel_mask.py --map $SIM_MAP_DIR/$INSTALL_NAME.yaml
+  tools/map/annotate_map.sh --map $SIM_MAP_DIR/$INSTALL_NAME.yaml --rviz
 EOF
 }
 

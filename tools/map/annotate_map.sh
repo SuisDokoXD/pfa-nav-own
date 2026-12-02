@@ -28,7 +28,10 @@ usage() {
 说明：
   - 本脚本只把地图变成 /map(OccupancyGrid) 并提供一条 map→base 的静态 TF，
     使 RViz 的 Publish Point 能给出 map 帧坐标。
-  - 标点必须在“最终版地图”上做：地图一旦调平/改 origin/替换，map_id 会变，
+  - 若同目录存在 <地图名>_tunnel_mask.yaml，本脚本会自动并发启动
+    tunnel_mask_publisher_node 发布 tunnel_mask_map，方便在 RViz 中叠加预览
+    已涂抹的隧道区域（不会改动 /map 与 map_id）。
+  - 标点必须在“最终版地图”上做：地图一旦调平/修像素/改 origin/替换，map_id 会变，
     旧点位会失效（GUI 会拒绝加载，这是预期行为）。
 EOF
 }
@@ -118,6 +121,32 @@ activate_map_server || {
     echo "错误：map_server 未能进入 active 状态，请检查上面的日志。" >&2
     exit 3
 }
+
+MAP_DIR="$(dirname -- "$MAP_YAML")"
+MAP_BASENAME="$(basename -- "$MAP_YAML")"
+MAP_STEM="${MAP_BASENAME%.*}"
+MASK_YAML="${MAP_DIR}/${MAP_STEM}_tunnel_mask.yaml"
+if [[ "$MAP_TOPIC" == */* ]]; then
+    MASK_TOPIC="${MAP_TOPIC%/*}/tunnel_mask_map"
+else
+    MASK_TOPIC="tunnel_mask_map"
+fi
+MASK_ACTIVE=0
+if [[ -f "$MASK_YAML" ]]; then
+    if ros2 pkg prefix tunnel_align >/dev/null 2>&1; then
+        echo "[annotate] 检测到同目录隧道掩码: $MASK_YAML -> 话题: $MASK_TOPIC"
+        ros2 run tunnel_align tunnel_mask_publisher_node --ros-args \
+            -p map_yaml:="$MAP_YAML" \
+            -p mask_yaml:="$MASK_YAML" \
+            -p topic:="$MASK_TOPIC" \
+            -p frame_id:=map &
+        PIDS+=("$!")
+        MASK_ACTIVE=1
+    else
+        echo "[annotate] 警告：检测到 $MASK_YAML，但未找到 tunnel_align 包，跳过掩码预览。" >&2
+    fi
+fi
+
 cat <<EOF
 
 ==================== 现在可以标点了 ====================
@@ -128,7 +157,12 @@ cat <<EOF
      source /opt/ros/humble/setup.bash && source $ROOT/install/setup.bash
      python3 auto_nav/online_slam_goal_gui.py --record-frame map${GOAL_DIR:+ --goal-dir $GOAL_DIR}
 4) 点保存后，JSON 会带 map_id；先验导航时若地图不是这张，GUI 会拒绝加载。
-Ctrl-C 结束本脚本（会一并关闭 map_server 与静态 TF）。
+EOF
+if [[ "$MASK_ACTIVE" -eq 1 ]]; then
+    echo "5) 隧道掩码预览已发布到 $MASK_TOPIC：在 RViz 添加 Map (Durability=Transient Local) 即可叠加查看。"
+fi
+cat <<EOF
+Ctrl-C 结束本脚本（会一并关闭 map_server、静态 TF 与掩码发布节点）。
 =======================================================
 EOF
 
