@@ -1,0 +1,194 @@
+tunnel_align_supervisor:
+  ros__parameters:
+    # Topic names (relative so robot namespaces like red_standard_robot1 work automatically)
+    trigger_topic: "tunnel_align_trigger"
+    align_only_trigger_topic: "tunnel_align_only"
+    # Consume 3D terrain-aware wall/curb cloud directly from voxel_clearance (clearance_wall_cloud):
+    # excludes flat floors, ramps, multi-elevation highlands & LOW_CLEARANCE beams while retaining
+    # exact millimeter-accurate wall/curb centroids in odom frame!
+    wall_cloud_topic: "clearance_wall_cloud"
+    wall_cloud_pre_filtered: true
+    extra_wall_cloud_topic: ""
+    terrain_map_topic: "terrain_map"
+    plan_topic: "plan"
+    odom_topic: "odometry"
+    lidar_odom_topic: "lidar_odometry"
+    lifter_state_topic: "lifter_state"
+    lifter_cmd_topic: "lifter_cmd"
+    gimbal_state_topic: "gimbal_state"
+    cmd_spin_topic: "cmd_spin"
+    override_active_topic: "cmd_vel_override_active"
+    override_cmd_vel_topic: "cmd_vel_override"
+    tunnel_align_topic: "tunnel_align"
+    status_topic: "tunnel_align_status"
+    marker_topic: "tunnel_align_markers"
+    low_clearance_map_topic: "low_clearance_map"
+    tunnel_mask_topic: "tunnel_mask_map"
+    tunnel_ahead_hint_topic: "tunnel_ahead_hint"
+    cross_tunnel_action_name: "cross_tunnel"
+
+    # TF frames & ground-referenced LiDAR height tracking via /lifter_state across 4-bar lift stroke
+    odom_frame: "odom"
+    gimbal_frame: "gimbal_yaw"
+    chassis_frame: "base_footprint"
+    lidar_frame: "livox_horizontal_link"
+    use_dynamic_lidar_tf: false
+
+    # Firmware contract
+    align_angle_mode: "relative_gimbal"
+    align_angle_sign: 1.0
+    # Square 0.786x0.786m chassis + 360-deg dual Mid-360s -> 90-deg symmetry (max turn <= 45 deg!)
+    chassis_symmetry_fold: 4
+
+    # Phase 2 adaptive dual-mode lifter control (Option A):
+    # Lowers to BOTTOM (-0.19179 m) only when low_clearance_map detects overhead < 0.50 m;
+    # keeps TOP on tall narrow passages; raises back to TOP only after clearing overhead + spin box.
+    enable_lifter_control: true
+    lifter_lower_only_on_low_clearance: true
+    stop_for_mid_traverse_raise: true
+    enable_tunnel_memory: false
+    trigger_only_on_tunnel_mask: true
+    lifter_timeout_sec: 4.5
+    raise_clearance_radius_m: 0.32
+
+    # Spin & motion timing
+    control_rate_hz: 20.0
+    resume_spin_speed: 3.14
+    align_gimbal_first: true
+    stop_linear_vel_threshold: 0.15
+    min_stage_settle_sec: 0.08
+    align_timeout_sec: 4.0
+    restore_settle_sec: 0.08
+
+    # High-efficiency centered straight traversal
+    traverse_speed: 1.25
+    traverse_accel_time_sec: 0.25
+    lateral_kp: 3.6
+    lateral_kd: 0.30
+    lateral_max_decel: 1.8
+    max_lateral_speed: 0.60
+    min_entry_lateral_speed: 0.12
+    entry_centering_timeout_sec: 0.85
+    lateral_ema_alpha: 0.55
+    lateral_deadband_m: 0.002
+    lateral_entry_tol_m: 0.028
+    lateral_cruise_slow_m: 0.045
+    max_traverse_distance: 6.5
+    exit_on_corridor_open: true
+    exit_clear_distance: 0.50
+    require_wall_fit_to_traverse: true
+    wall_obstacle_min_intensity: 0.1
+
+    # 3D Z-band wall slicing strictly below 0.241 m low tunnel ceiling (base_z tracked dynamically via TF)
+    wall_cloud_use_z_band: true
+    wall_z_min_rel: 0.08
+    wall_z_max_rel: 0.23
+    lidar_z_offset: 0.3048
+    lidar_z_offset_high: 0.3048
+    lidar_z_offset_low: 0.2136
+    wall_cloud_decay_sec: 3.0
+    front_obstacle_decay_sec: 0.5
+    wall_voxel_size: 0.02
+    wall_self_filter_radius: 0.32
+    wall_max_range: 5.5
+    plan_timeout_sec: 8.0
+
+    # Layer 2 doorway-gap + depth approach (stage >= 0.65 m ahead of doorway, strictly outside 0.36 m spin radius)
+    enable_doorway_approach: true
+    doorway_stage_dist_m: 0.65
+    approach_speed: 1.00
+    approach_kp: 3.0
+    approach_kd: 0.32
+    approach_max_decel: 1.6
+    approach_timeout_sec: 8.0
+    approach_settle_wait_sec: 0.08
+    discovery_roi_max_x: 5.0
+
+    # Nav2 BT auto-trigger along /plan: conservative thresholds so open ramps & wide corridors
+    # NEVER stop chassis spin, while genuine 0.795 m / low-beam tunnels trigger reliably!
+    auto_trigger_min_lookahead_m: 0.25
+    auto_trigger_max_lookahead_m: 2.10
+    auto_trigger_sample_step_m: 0.12
+    auto_trigger_min_remaining_m: 0.55
+    auto_trigger_max_width_m: 0.86
+    auto_trigger_min_lc_hits: 3
+    auto_trigger_confirm_ticks: 4
+    post_crossing_cooldown_sec: 1.2
+    blocked_abort_sec: 2.5
+    blocked_clear_resume_sec: 0.40
+    back_out_speed: 0.45
+    enable_blocked_back_out: true
+
+    # Parallel-wall corridor estimator sized for 0.795 m competition tunnels & 0.886 m dumbbell tunnels
+    roi_min_x: -0.7
+    roi_max_x: 3.5
+    min_half_width: 0.05
+    max_half_width: 1.25
+    min_corridor_width: 0.68
+    max_corridor_width: 1.55
+    slice_length: 0.18
+    wall_inlier_band: 0.25
+    min_slices_per_side: 3
+    max_heading_correction_deg: 40.0
+    min_elongation_ratio: 2.8
+    min_wall_length: 0.42
+    min_bilateral_overlap: 0.35
+    max_side_rms: 0.08
+    max_side_angle_diff_deg: 16.0
+    interior_margin_m: 0.10
+    max_interior_block_points: 5
+    doorway_min_wall_dist: 0.45
+    doorway_max_wall_dist: 5.20
+    doorway_wall_band_m: 0.14
+    doorway_min_flank_length: 0.35
+    doorway_min_flank_points: 4
+    doorway_depth_min_behind: 0.25
+    doorway_depth_max_behind: 3.00
+    doorway_min_depth_span: 0.35
+    doorway_min_depth_points: 4
+    # Front obstacle safety box clearing 0.3125 m front half-length & 0.26 m half-width (dongbu 0.625 m chassis)
+    front_obstacle_min_x: 0.34
+    front_obstacle_check_dist: 0.65
+    front_obstacle_half_width: 0.21
+    front_obstacle_min_points: 3
+    # Spin-clearance envelope clearing 0.360 m circumscribed radius + safety margin
+    spin_clear_half_length: 0.42
+    spin_clear_half_width: 0.40
+    spin_clear_min_points: 3
+
+sim_cboard_emulator:
+  ros__parameters:
+    tunnel_align_topic: "tunnel_align"
+    lifter_cmd_topic: "lifter_cmd"
+    joint_states_topic: "joint_states"
+    lifter_joint_cmd_topic: "lifter_joint_cmd_pos"
+    lifter_carrier_cmd_topic: "lifter_carrier_cmd_pos"
+    align_wz_active_topic: "cmd_align_wz_active"
+    align_wz_topic: "cmd_align_wz"
+    lifter_state_topic: "lifter_state"
+    gimbal_state_topic: "gimbal_state"
+
+    odom_frame: "odom"
+    gimbal_frame: "gimbal_yaw"
+    chassis_frame: "base_footprint"
+    gimbal_yaw_joint_name: "gimbal_yaw_joint"
+    lifter_joint_name: "fl_lift_joint"
+    lifter_pos_top_m: 1.234
+    lifter_pos_bottom_m: 0.04
+    lifter_pos_middle_m: 0.55
+    lifter_pos_tol_m: 0.06
+    lifter_vel_tol_m_s: 0.25
+
+    align_angle_mode: "relative_gimbal"
+    align_angle_sign: 1.0
+    imu_yaw_offset_deg: 0.0
+
+    control_rate_hz: 50.0
+    yaw_kp: 6.0
+    yaw_kd: 0.65
+    max_wz: 5.0
+    min_align_wz: 0.25
+    aligned_angle_tol_deg: 3.5
+    aligned_vel_tol_rad_s: 0.28
+    aligned_hold_sec: 0.06
+    lifter_stroke_duration_sec: 0.75

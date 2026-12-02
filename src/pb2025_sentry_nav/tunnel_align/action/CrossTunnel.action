@@ -1,0 +1,14 @@
+# Goal
+nav_msgs/Path path
+float32 expected_heading_rad
+bool use_expected_heading
+---
+# Result
+bool success
+float32 traveled_distance_m
+string message
+---
+# Feedback
+string state
+float32 traveled_distance_m
+float32 lateral_error_m

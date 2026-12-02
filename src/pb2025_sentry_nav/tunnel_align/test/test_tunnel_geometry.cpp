@@ -430,4 +430,387 @@ TEST(TunnelGeometryTest, DetectDoorwayOpeningRejectsSolidWallCornerAndShadowGap)
   EXPECT_FALSE(dw.valid);
 }
 
+TEST(TunnelGeometryTest, PathTriggerFiresRightBeforeNarrowTunnelAndIgnoresFarOrWideOrRoom)
+{
+  // Build a straight path from x = -4.5 to x = +4.5 through a 0.533 m narrow tunnel at x in [-1.6, +1.6]
+  std::vector<Point2D> path;
+  for (double x = -4.5; x <= 4.5; x += 0.10) {
+    path.push_back({x, 0.0});
+  }
+  std::vector<Point2D> narrow_walls;
+  for (double x = -1.6; x <= 1.6; x += 0.05) {
+    narrow_walls.push_back({x, +0.2665});
+    narrow_walls.push_back({x, -0.2665});
+  }
+
+  TunnelEstimatorParams ep;
+  ep.min_half_width = 0.04;
+  ep.max_half_width = 1.00;
+  ep.min_corridor_width = 0.40;
+  ep.max_corridor_width = 1.25;
+  ep.slice_length = 0.16;
+  PathTriggerParams tp;
+
+  // 1) Far away in Room A (x = -4.0, 2.4m before doorway): MUST NOT trigger yet!
+  const PathTunnelTrigger far_trig = detectTunnelAlongPath(path, {-4.0, 0.0}, narrow_walls, ep, tp);
+  EXPECT_FALSE(far_trig.triggered);
+
+  // 2) Approaching doorway (x = -2.7, 1.1m before doorway): MUST trigger along 0 deg!
+  const PathTunnelTrigger near_trig = detectTunnelAlongPath(path, {-2.7, 0.0}, narrow_walls, ep, tp);
+  ASSERT_TRUE(near_trig.triggered);
+  EXPECT_TRUE(near_trig.by_narrow_walls);
+  EXPECT_NEAR(rad2deg(near_trig.tunnel_heading_rad), 0.0, 2.0);
+  EXPECT_NEAR(near_trig.corridor_width_m, 0.533, 0.04);
+
+  // 3) Exited into Room B heading away from tunnel (x = +2.3): MUST NOT re-trigger!
+  const PathTunnelTrigger exit_trig = detectTunnelAlongPath(path, {+2.3, 0.0}, narrow_walls, ep, tp);
+  EXPECT_FALSE(exit_trig.triggered);
+
+  // 4) Wide 1.00 m normal corridor (safe for spinning): MUST NOT trigger!
+  std::vector<Point2D> wide_walls;
+  for (double x = -1.6; x <= 1.6; x += 0.05) {
+    wide_walls.push_back({x, +0.50});
+    wide_walls.push_back({x, -0.50});
+  }
+  const PathTunnelTrigger wide_trig = detectTunnelAlongPath(path, {-2.5, 0.0}, wide_walls, ep, tp);
+  EXPECT_FALSE(wide_trig.triggered);
+
+  // 5) Goal ends right in front of doorway (short path ending at x = -1.7): MUST NOT trigger!
+  std::vector<Point2D> short_path;
+  for (double x = -3.0; x <= -1.7; x += 0.10) {
+    short_path.push_back({x, 0.0});
+  }
+  const PathTunnelTrigger short_trig =
+    detectTunnelAlongPath(short_path, {-2.5, 0.0}, narrow_walls, ep, tp);
+  EXPECT_FALSE(short_trig.triggered);
+
+  // 6) Low-clearance overhead bar along wide path (future lifting robot): MUST trigger by_low_clearance!
+  auto lc_bar = [](const Point2D & pt) { return pt.x >= -1.6 && pt.x <= -1.0; };
+  const PathTunnelTrigger lc_trig =
+    detectTunnelAlongPath(path, {-2.5, 0.0}, wide_walls, ep, tp, lc_bar);
+  ASSERT_TRUE(lc_trig.triggered);
+  EXPECT_TRUE(lc_trig.by_low_clearance);
+  EXPECT_NEAR(rad2deg(lc_trig.tunnel_heading_rad), 0.0, 2.0);
+}
+
+TEST(TunnelGeometryTest, NewSentryWideTunnelAndFourFoldSymmetry)
+{
+  // New lifting sentry: 0.786 m square chassis, 0.886 m clear tunnel (y = +-0.443 m),
+  // 4-fold symmetry chooses nearest 90-deg heading within +-45 deg.
+  std::vector<Point2D> path;
+  for (double x = -5.0; x <= 5.0; x += 0.10) {
+    path.push_back({x, 0.0});
+  }
+  std::vector<Point2D> walls;
+  for (double x = -1.6; x <= 1.6; x += 0.05) {
+    walls.push_back({x, +0.443});
+    walls.push_back({x, -0.443});
+  }
+
+  TunnelEstimatorParams ep;
+  ep.min_half_width = 0.05;
+  ep.max_half_width = 1.25;
+  ep.min_corridor_width = 0.78;
+  ep.max_corridor_width = 1.55;
+  ep.slice_length = 0.18;
+  ep.spin_clear_half_length = 0.56;
+  ep.spin_clear_half_width = 0.54;
+
+  PathTriggerParams tp;
+  tp.min_lookahead_m = 0.30;
+  tp.max_lookahead_m = 1.50;
+  tp.max_narrow_corridor_width_m = 1.05;
+
+  const PathTunnelTrigger trig = detectTunnelAlongPath(path, {-2.7, 0.0}, walls, ep, tp);
+  ASSERT_TRUE(trig.triggered);
+  EXPECT_NEAR(trig.corridor_width_m, 0.886, 0.04);
+
+  // Inside tunnel: spin envelope (0.54 m half-width > 0.443 m wall) MUST report spin_zone_blocked!
+  const TunnelEstimate inside = evaluateTunnelAtLockedHeading(walls, {0.0, 0.0}, 0.0, ep);
+  EXPECT_TRUE(inside.valid);
+  EXPECT_TRUE(inside.spin_zone_blocked);
+
+  // 4-fold symmetry from 70 deg chassis angle to 0 deg tunnel picks +90 deg (only 20 deg turn!)
+  const double sym_target = selectNearestSymmetricHeading(0.0, deg2rad(70.0), 4);
+  EXPECT_NEAR(rad2deg(sym_target), 90.0, 1e-6);
+}
+
+TEST(TunnelGeometryTest, TrimUnsafeGoalTailBacksOffDoorwayMouthAndWallGoals)
+{
+  // Path from x = 0.00 to x = 2.97 (0.05 m spacing); local_costmap inscribed (>=253) starts at x >= 2.88.
+  std::vector<Point2D> path;
+  for (double x = 0.0; x <= 2.95 + 1e-6; x += 0.05) {
+    path.push_back({x, 0.0});
+  }
+  path.push_back({2.97, 0.0});
+
+  auto doorway_cost = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 2.88) {
+      return static_cast<uint8_t>(253);
+    }
+    return static_cast<uint8_t>(120);
+  };
+
+  GoalTrimParams params;
+  params.unsafe_cost_threshold = 253;
+  params.end_check_window_m = 0.10;
+  params.max_trim_distance_m = 0.70;
+  params.safety_margin_m = 0.08;
+
+  const GoalTrimResult r = trimUnsafeGoalTail(path, doorway_cost, params);
+  ASSERT_TRUE(r.trimmed);
+  ASSERT_GE(r.new_size, 2u);
+  ASSERT_LT(r.new_size, path.size());
+  // Last safe pose is x=2.85; with 0.08 m safety margin, endpoint backs off to <= 2.77 (x=2.75)
+  EXPECT_LE(path[r.new_size - 1].x, 2.77);
+  EXPECT_GE(path[r.new_size - 1].x, 2.70);
+
+  // 1) Open-room goal (cost < 253 or unknown 255 / out-of-bounds) -> untouched
+  auto open_cost = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x > 2.5) {
+      return std::nullopt;
+    }
+    return static_cast<uint8_t>(0);
+  };
+  const GoalTrimResult r_open = trimUnsafeGoalTail(path, open_cost, params);
+  EXPECT_FALSE(r_open.trimmed);
+  EXPECT_EQ(r_open.new_size, path.size());
+
+  // 2) Deep corridor goal (> max_trim_distance_m = 0.70 m inside inscribed) -> untouched
+  auto deep_corridor_cost = [](const Point2D & p) -> std::optional<uint8_t> {
+    return static_cast<uint8_t>(p.x >= 1.80 ? 253 : 0);
+  };
+  const GoalTrimResult r_deep = trimUnsafeGoalTail(path, deep_corridor_cost, params);
+  EXPECT_FALSE(r_deep.trimmed);
+  EXPECT_EQ(r_deep.new_size, path.size());
+
+  // 3) Entire path unsafe (robot already inside inscribed) -> refuse to falsely claim reached
+  auto all_unsafe = [](const Point2D &) -> std::optional<uint8_t> {
+    return static_cast<uint8_t>(254);
+  };
+  const GoalTrimResult r_stuck = trimUnsafeGoalTail(path, all_unsafe, params);
+  EXPECT_FALSE(r_stuck.trimmed);
+  EXPECT_EQ(r_stuck.new_size, path.size());
+
+  // 4) Unknown cells (255) at goal -> treated as non-blocking (untouched)
+  auto unknown_goal = [](const Point2D &) -> std::optional<uint8_t> {
+    return static_cast<uint8_t>(255);
+  };
+  const GoalTrimResult r_unk = trimUnsafeGoalTail(path, unknown_goal, params);
+  EXPECT_FALSE(r_unk.trimmed);
+}
+
+TEST(TunnelGeometryTest, ObliqueDoorwayOpeningRecoversExactWidthAndNormal)
+{
+  // Oblique wall whose true normal is 22 deg (12 deg away from nearest 10-deg grid bin, 2 deg from 5-deg bin)
+  // Test at 12.4 deg off a 5-deg bin? Wait: 5-deg sweep hits 20 deg -> delta_theta = +2.4 deg,
+  // and verify opening_w = gap / cos(delta_theta) recovers exact 0.90 m width & normal across oblique walls.
+  const double theta_true = deg2rad(22.4);
+  const double cr = std::cos(theta_true);
+  const double sr = std::sin(theta_true);
+  const double u_wall = 1.80;
+  const double true_width = 0.90;
+  const Point2D anchor{0.5, -0.3};
+
+  std::vector<Point2D> pts;
+  auto addWallPt = [&](double u, double s) {
+    pts.push_back({anchor.x + u * cr - s * sr, anchor.y + u * sr + s * cr});
+  };
+  // Flanking walls on both sides of the 0.90 m doorway opening (dense 0.02 m spacing)
+  for (double s = -1.35; s <= -0.5 * true_width + 1e-6; s += 0.02) {
+    addWallPt(u_wall, s);
+  }
+  for (double s = 0.5 * true_width; s <= 1.35 + 1e-6; s += 0.02) {
+    addWallPt(u_wall, s);
+  }
+  // Inner tunnel depth walls behind the doorway
+  for (double u = u_wall + 0.30; u <= u_wall + 1.50; u += 0.05) {
+    addWallPt(u, -0.5 * true_width);
+    addWallPt(u, +0.5 * true_width);
+  }
+
+  TunnelEstimatorParams params;
+  params.min_corridor_width = 0.78;
+  params.max_corridor_width = 1.55;
+  params.doorway_min_wall_dist = 0.45;
+  params.doorway_max_wall_dist = 4.50;
+  params.doorway_wall_band_m = 0.14;
+  params.doorway_min_flank_length = 0.35;
+  params.doorway_min_flank_points = 4;
+
+  const DoorwayEstimate dw = detectDoorwayOpening(pts, anchor, params);
+  ASSERT_TRUE(dw.valid);
+  EXPECT_NEAR(rad2deg(normalizeAngleRad(dw.axis_heading_rad - theta_true)), 0.0, 0.25);
+  EXPECT_NEAR(dw.opening_width_m, true_width, 0.015);
+  const Point2D expected_center{anchor.x + u_wall * cr, anchor.y + u_wall * sr};
+  EXPECT_NEAR(dw.center_odom.x, expected_center.x, 0.02);
+  EXPECT_NEAR(dw.center_odom.y, expected_center.y, 0.02);
+}
+
+TEST(TunnelGeometryTest, ClampGoalToBoundsPreventsOutOfMapWraparound)
+{
+  // Initial SLAM map bounds x in [-4.76, 3.32], y in [-4.03, 4.05]
+  // 1) In-bounds goal passes through untouched
+  const auto in_res = clampGoalToBounds({0.0, 0.0}, {2.8, 1.5}, -4.76, -4.03, 3.32, 4.05, 0.25);
+  EXPECT_FALSE(in_res.clamped);
+  EXPECT_NEAR(in_res.goal.x, 2.8, 1e-9);
+  EXPECT_NEAR(in_res.goal.y, 1.5, 1e-9);
+
+  // 2) Straight OOB goal (9.5, 0.0) clamps to eastern frontier (3.07, 0.0), NEVER backward!
+  const auto oob_x = clampGoalToBounds({0.0, 0.0}, {9.5, 0.0}, -4.76, -4.03, 3.32, 4.05, 0.25);
+  EXPECT_TRUE(oob_x.clamped);
+  EXPECT_NEAR(oob_x.goal.x, 3.07, 1e-9);
+  EXPECT_NEAR(oob_x.goal.y, 0.0, 1e-9);
+
+  // 3) Diagonal OOB goal (9.5, -3.0) stays strictly on the ray from robot to goal
+  const auto oob_diag = clampGoalToBounds({0.0, 0.0}, {9.5, -3.0}, -4.76, -4.03, 3.32, 4.05, 0.25);
+  EXPECT_TRUE(oob_diag.clamped);
+  EXPECT_NEAR(oob_diag.goal.x, 3.07, 1e-9);
+  EXPECT_NEAR(oob_diag.goal.y, -3.0 * (3.07 / 9.5), 1e-6);
+}
+
+TEST(TunnelGeometryTest, OpenEntryCompetitionTunnelSnapsTriggerToCenterline)
+{
+  // RMUC 2027 open-entry 0.795 m curbed lane (y = 5.58..6.375, true centerline y = 5.9775, NO front wall)
+  std::vector<Point2D> walls;
+  for (double x = -1.45; x <= 0.65; x += 0.08) {
+    walls.push_back({x, 5.580});
+    walls.push_back({x, 6.375});
+  }
+  // Slightly off-center Nav2 path (y = 6.08 instead of 5.9775, ~10 cm north of true centerline)
+  std::vector<Point2D> path;
+  for (double x = -3.0; x <= 2.0; x += 0.15) {
+    path.push_back({x, 6.08});
+  }
+
+  TunnelEstimatorParams ep;
+  ep.min_half_width = 0.05;
+  ep.max_half_width = 1.25;
+  ep.min_corridor_width = 0.68;
+  ep.max_corridor_width = 1.55;
+  ep.slice_length = 0.18;
+
+  PathTriggerParams tp;
+  tp.min_lookahead_m = 0.25;
+  tp.max_lookahead_m = 2.30;
+  tp.max_narrow_corridor_width_m = 1.05;
+
+  const PathTunnelTrigger trig = detectTunnelAlongPath(path, {-2.5, 6.08}, walls, ep, tp);
+  ASSERT_TRUE(trig.triggered);
+  EXPECT_TRUE(trig.by_narrow_walls);
+  EXPECT_NEAR(trig.corridor_width_m, 0.795, 0.02);
+  // Trigger point MUST be snapped onto exact corridor centerline y = 5.9775 (not left at path y = 6.08!)
+  EXPECT_NEAR(trig.trigger_point_odom.y, 5.9775, 0.015);
+}
+
+TEST(TunnelGeometryTest, MaskOnlyTriggerIgnoresUnpaintedWallsAndSnapsOnPaintedZone)
+{
+  std::vector<Point2D> walls;
+  for (double x = -1.45; x <= 0.65; x += 0.08) {
+    walls.push_back({x, -0.40});
+    walls.push_back({x, +0.40});
+  }
+  std::vector<Point2D> path;
+  for (double x = -3.0; x <= 2.0; x += 0.12) {
+    path.push_back({x, 0.08});
+  }
+
+  TunnelEstimatorParams ep;
+  ep.min_half_width = 0.05;
+  ep.max_half_width = 1.25;
+  ep.min_corridor_width = 0.68;
+  ep.max_corridor_width = 1.55;
+  ep.slice_length = 0.18;
+
+  PathTriggerParams tp;
+  tp.min_lookahead_m = 0.25;
+  tp.max_lookahead_m = 2.30;
+  tp.sample_step_m = 0.12;
+  tp.max_narrow_corridor_width_m = 0.90;
+  tp.min_low_clearance_hits = 2;
+  tp.trigger_by_narrow_walls = false;
+
+  // 1) No painted cells -> MUST NOT trigger even with 0.80 m narrow walls!
+  auto empty_mask = [](const Point2D &) { return false; };
+  const PathTunnelTrigger no_trig = detectTunnelAlongPath(path, {-2.5, 0.08}, walls, ep, tp, empty_mask);
+  EXPECT_FALSE(no_trig.triggered);
+
+  // 2) Painted tunnel cells at x in [-1.20, -0.75] -> triggers cleanly & snaps onto y = 0.0 centerline!
+  auto painted_mask = [](const Point2D & p) { return p.x >= -1.20 && p.x <= -0.75 && std::abs(p.y) <= 0.45; };
+  const PathTunnelTrigger yes_trig = detectTunnelAlongPath(path, {-2.5, 0.08}, walls, ep, tp, painted_mask);
+  ASSERT_TRUE(yes_trig.triggered);
+  EXPECT_TRUE(yes_trig.by_low_clearance);
+  EXPECT_FALSE(yes_trig.by_narrow_walls);
+  EXPECT_NEAR(yes_trig.trigger_point_odom.y, 0.0, 0.015);
+}
+
+TEST(TunnelGeometryTest, SqrtDampedVelocityProfileContinuityAndActiveBraking)
+{
+  const double kp = 3.6;
+  const double kd = 0.32;
+  const double a_dec = 1.6;
+  const double v_max = 0.65;
+  const double e_lin = a_dec / (kp * kp);  // 0.123457 m
+
+  // 1) Inside linear zone with zero velocity -> exact kp * err
+  EXPECT_NEAR(computeSqrtDampedVelocity1D(0.05, 0.0, kp, kd, a_dec, v_max), kp * 0.05, 1e-9);
+  EXPECT_NEAR(computeSqrtDampedVelocity1D(-0.05, 0.0, kp, kd, a_dec, v_max), -kp * 0.05, 1e-9);
+
+  // 2) C^1 continuity right across e_lin crossover
+  const double v_below = computeSqrtDampedVelocity1D(e_lin - 1e-5, 0.0, kp, 0.0, a_dec, v_max);
+  const double v_above = computeSqrtDampedVelocity1D(e_lin + 1e-5, 0.0, kp, 0.0, a_dec, v_max);
+  EXPECT_NEAR(v_below, v_above, 2e-4);
+
+  // 3) Sqrt deceleration zone stays below linear extrapolation and clamps at v_max
+  const double v_mid = computeSqrtDampedVelocity1D(0.18, 0.0, kp, 0.0, a_dec, v_max);
+  EXPECT_LT(v_mid, kp * 0.18);
+  EXPECT_NEAR(v_mid, std::sqrt(2.0 * a_dec * (0.18 - 0.5 * e_lin)), 1e-9);
+  EXPECT_DOUBLE_EQ(computeSqrtDampedVelocity1D(0.50, 0.0, kp, 0.0, a_dec, v_max), v_max);
+
+  // 4) Active velocity damping brakes BEFORE crossing zero when approaching centerline fast
+  const double v_brake = computeSqrtDampedVelocity1D(0.02, 0.35, kp, kd, a_dec, v_max);
+  EXPECT_LT(v_brake, 0.0);  // 3.6*0.02 - 0.32*0.35 = 0.072 - 0.112 = -0.040 m/s active braking!
+}
+
+TEST(TunnelGeometryTest, SqrtDampedStepResponseSuppressesOvershootVsPureP)
+{
+  // Simulate 2nd-order lateral plant (inner velocity loop lag tau=0.20s + 0.05s delay) from y0=0.35 m
+  auto simulate = [](double kp, double kd, double a_dec) {
+    double y = 0.35;
+    double v = 0.0;
+    double cmd_prev = 0.0;
+    double min_y = y;
+    const double dt = 0.05;
+    const double tau = 0.20;
+    for (int k = 0; k < 120; ++k) {
+      const double cmd = computeSqrtDampedVelocity1D(-y, v, kp, kd, a_dec, 0.65);
+      // 1-tick (50 ms) transport delay + 1st-order inertia lag
+      v += (dt / tau) * (cmd_prev - v);
+      y += v * dt;
+      cmd_prev = cmd;
+      min_y = std::min(min_y, y);
+    }
+    return std::make_pair(std::max(0.0, -min_y), std::abs(y));
+  };
+
+  const auto [overshoot_p, final_p] = simulate(3.6, 0.0, 0.0);
+  const auto [overshoot_pd, final_pd] = simulate(3.6, 0.35, 1.6);
+
+  EXPECT_GT(overshoot_p, 0.025);      // Pure P overshoots > 2.5 cm under lag+delay
+  EXPECT_LT(overshoot_pd, overshoot_p * 0.4);  // Sqrt+D cuts overshoot by >60%
+  EXPECT_LT(overshoot_pd, 0.012);     // Sqrt+D overshoot < 1.2 cm
+  EXPECT_LT(final_pd, 1e-3);          // Converges to exact centerline
+}
+
+TEST(TunnelGeometryTest, CenteredTraverseVelocityWithDampingPreservesForwardSpeed)
+{
+  // Robot at +0.04 m left of centerline, already moving back right at -0.25 m/s along 90 deg (+Y) axis
+  const Vec2D vel = computeCenteredTraverseVelocity(
+    kPi / 2.0, 0.04, 1.20, 3.6, 0.60, 0.30, -0.25, 1.8);
+  // Along +Y axis: forward is +vy = 1.20; left normal is (-1, 0), so v_lat = 3.6*(-0.04) - 0.30*(-0.25) = -0.069
+  // vx = -v_lat = +0.069 (gentler than undamped +0.144!)
+  EXPECT_NEAR(vel.vy, 1.20, 1e-6);
+  EXPECT_NEAR(vel.vx, 0.069, 1e-6);
+}
+
 }  // namespace tunnel_align

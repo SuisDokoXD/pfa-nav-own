@@ -15,6 +15,9 @@
 #ifndef TUNNEL_ALIGN__TUNNEL_GEOMETRY_HPP_
 #define TUNNEL_ALIGN__TUNNEL_GEOMETRY_HPP_
 
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <vector>
 
 namespace tunnel_align
@@ -157,10 +160,89 @@ DoorwayEstimate detectDoorwayOpening(
   const std::vector<Point2D> & obstacle_pts, const Point2D & anchor,
   const TunnelEstimatorParams & params = TunnelEstimatorParams{});
 
-/// Compute map/odom-frame velocity along `axis_heading_rad` plus bounded centering lateral PD.
+struct PathTunnelTrigger
+{
+  bool triggered = false;
+  bool by_narrow_walls = false;
+  bool by_low_clearance = false;
+  double tunnel_heading_rad = 0.0;
+  double dist_along_path_m = 0.0;
+  double corridor_width_m = 0.0;
+  Point2D trigger_point_odom{0.0, 0.0};
+};
+
+struct PathTriggerParams
+{
+  double min_lookahead_m = 0.25;
+  double max_lookahead_m = 1.25;
+  double sample_step_m = 0.20;
+  double min_remaining_after_trigger_m = 0.50;
+  double max_narrow_corridor_width_m = 0.72;
+  double max_robot_to_path_dist_m = 1.00;
+  int min_low_clearance_hits = 2;
+  bool trigger_by_narrow_walls = true;
+};
+
+/// Inspect a Nav2 path in odom frame ahead of `robot_odom` to decide whether the path enters
+/// a narrow corridor (width <= max_narrow_corridor_width_m) or a low-clearance overhead zone.
+PathTunnelTrigger detectTunnelAlongPath(
+  const std::vector<Point2D> & path_odom, const Point2D & robot_odom,
+  const std::vector<Point2D> & obstacle_pts, const TunnelEstimatorParams & est_params,
+  const PathTriggerParams & trig_params = PathTriggerParams{},
+  const std::function<bool(const Point2D &)> & is_low_clearance = nullptr);
+
+/// 1D C^1-smooth square-root deceleration profile + velocity-damping PD controller.
+/// Drives `err_m = target - current` to zero with physical deceleration limit `max_decel_m_s2`
+/// (linear kp*err inside a_dec/kp^2, sqrt(2*a_dec*(|e|-e_lin/2)) outside) minus `kd * meas_vel_m_s`.
+/// Set `max_decel_m_s2 <= 0` for pure linear PD; set `kd <= 0` for pure P/sqrt.
+double computeSqrtDampedVelocity1D(
+  double err_m, double meas_vel_m_s, double kp, double kd,
+  double max_decel_m_s2, double max_speed_m_s);
+
+/// Compute map/odom-frame velocity along `axis_heading_rad` plus bounded centering lateral PD
+/// (optionally damped by measured lateral velocity `lateral_vel_m_s` and sqrt-decelerated).
 Vec2D computeCenteredTraverseVelocity(
   double axis_heading_rad, double lateral_offset_m, double forward_speed, double lateral_kp,
-  double max_lateral_speed);
+  double max_lateral_speed, double lateral_kd = 0.0, double lateral_vel_m_s = 0.0,
+  double lateral_max_decel = 0.0);
+
+struct GoalTrimParams
+{
+  uint8_t unsafe_cost_threshold = 253;  // nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE
+  double end_check_window_m = 0.10;     // check final 0.10 m of path for unsafe goal placement
+  double max_trim_distance_m = 0.70;    // refuse to trim deep corridor goals (> 0.70 m)
+  double safety_margin_m = 0.08;        // extra backoff outside inscribed edge
+};
+
+struct GoalTrimResult
+{
+  bool trimmed = false;
+  size_t new_size = 0;
+  double trimmed_dist_m = 0.0;
+};
+
+/// Trim the tail of a path whose final goal falls inside local_costmap's spinning inscribed
+/// obstacle ring (e.g. the 0.24..0.48 m gap between global and local robot_radius near walls
+/// and tunnel mouths when NOT crossing a tunnel).
+/// `cost_query` returns the raw Nav2 cost (0..255) in costmap frame, or std::nullopt if out of
+/// bounds. Unknown cost (255) is treated as non-blocking.
+GoalTrimResult trimUnsafeGoalTail(
+  const std::vector<Point2D> & path_costmap,
+  const std::function<std::optional<uint8_t>(const Point2D &)> & cost_query,
+  const GoalTrimParams & params = GoalTrimParams{});
+
+struct GoalClampResult
+{
+  bool clamped = false;
+  Point2D goal{0.0, 0.0};
+};
+
+/// Clamp an out-of-bounds goal along the ray from `start` into `[min_x, max_x] x [min_y, max_y]`
+/// inset by `inset_m`. Goals already inside the costmap bounds are returned untouched.
+/// Prevents ROS 2 Humble SmacPlanner2D from wrapping out-of-bounds SLAM goals modulo map width.
+GoalClampResult clampGoalToBounds(
+  const Point2D & start, const Point2D & goal,
+  double min_x, double min_y, double max_x, double max_y, double inset_m = 0.25);
 
 /// Circular exponential moving average filter for angular offsets (handles ±pi smoothly).
 class CircularOffsetFilter

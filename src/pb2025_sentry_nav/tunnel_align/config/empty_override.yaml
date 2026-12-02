@@ -1,0 +1,4 @@
+# Placeholder no-op override file loaded when use_tunnel_align:=False.
+_tunnel_align_unused_placeholder:
+  ros__parameters:
+    enabled: false

@@ -737,7 +737,8 @@ DoorwayEstimate detectDoorwayOpening(
           const double err = (wall_band[k].x - mean_u) - slope_b * (wall_band[k].y - mean_v);
           sse += err * err;
         }
-        const double wall_rms = std::sqrt(sse / static_cast<double>(flank_n));
+        const double cos_delta = std::cos(delta_theta);
+        const double wall_rms = std::sqrt(sse / static_cast<double>(flank_n)) * cos_delta;
         if (wall_rms > 0.06) {
           continue;
         }
@@ -758,7 +759,8 @@ DoorwayEstimate detectDoorwayOpening(
         if (u_ref < u_min || u_ref > u_max) {
           continue;
         }
-        const double opening_w = gap * std::cos(delta_theta);
+        // gap = delta_v = W * cos(delta_theta), so true Euclidean opening width is gap / cos(delta_theta).
+        const double opening_w = (cos_delta > 1e-6) ? (gap / cos_delta) : gap;
         if (opening_w < params.min_corridor_width || opening_w > params.max_corridor_width) {
           continue;
         }
@@ -827,15 +829,329 @@ DoorwayEstimate detectDoorwayOpening(
   return best;
 }
 
+PathTunnelTrigger detectTunnelAlongPath(
+  const std::vector<Point2D> & path_odom, const Point2D & robot_odom,
+  const std::vector<Point2D> & obstacle_pts, const TunnelEstimatorParams & est_params,
+  const PathTriggerParams & trig_params,
+  const std::function<bool(const Point2D &)> & is_low_clearance)
+{
+  PathTunnelTrigger out;
+  if (path_odom.size() < 2) {
+    return out;
+  }
+
+  // Find closest vertex on path to robot
+  size_t idx0 = 0;
+  double best_d2 = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < path_odom.size(); ++i) {
+    const double dx = path_odom[i].x - robot_odom.x;
+    const double dy = path_odom[i].y - robot_odom.y;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      idx0 = i;
+    }
+  }
+  if (std::sqrt(best_d2) > trig_params.max_robot_to_path_dist_m) {
+    return out;
+  }
+
+  // Cumulative arc length forward from idx0
+  std::vector<double> cum_s(path_odom.size(), 0.0);
+  for (size_t i = idx0 + 1; i < path_odom.size(); ++i) {
+    cum_s[i] = cum_s[i - 1] + std::hypot(
+      path_odom[i].x - path_odom[i - 1].x, path_odom[i].y - path_odom[i - 1].y);
+  }
+  const double total_rem = cum_s.back();
+  const double max_s = std::min(
+    trig_params.max_lookahead_m, total_rem - trig_params.min_remaining_after_trigger_m);
+  if (max_s < trig_params.min_lookahead_m) {
+    return out;
+  }
+
+  auto sampleAt = [&](double target_s, Point2D & pos, double & heading) -> bool {
+    size_t i = idx0;
+    while (i + 1 < path_odom.size() && cum_s[i + 1] < target_s) {
+      ++i;
+    }
+    if (i + 1 >= path_odom.size()) {
+      pos = path_odom.back();
+    } else {
+      const double seg = cum_s[i + 1] - cum_s[i];
+      const double t = (seg > 1e-6) ? std::clamp((target_s - cum_s[i]) / seg, 0.0, 1.0) : 0.0;
+      pos = {
+        path_odom[i].x + t * (path_odom[i + 1].x - path_odom[i].x),
+        path_odom[i].y + t * (path_odom[i + 1].y - path_odom[i].y)};
+    }
+    // Tangent from chord ~0.40 m ahead along path
+    const double ahead_s = std::min(total_rem, target_s + 0.40);
+    size_t j = i;
+    while (j + 1 < path_odom.size() && cum_s[j + 1] < ahead_s) {
+      ++j;
+    }
+    Point2D pos_ahead = path_odom.back();
+    if (j + 1 < path_odom.size()) {
+      const double seg = cum_s[j + 1] - cum_s[j];
+      const double t = (seg > 1e-6) ? std::clamp((ahead_s - cum_s[j]) / seg, 0.0, 1.0) : 0.0;
+      pos_ahead = {
+        path_odom[j].x + t * (path_odom[j + 1].x - path_odom[j].x),
+        path_odom[j].y + t * (path_odom[j + 1].y - path_odom[j].y)};
+    }
+    const double dx = pos_ahead.x - pos.x;
+    const double dy = pos_ahead.y - pos.y;
+    if (std::hypot(dx, dy) < 0.08) {
+      return false;
+    }
+    heading = std::atan2(dy, dx);
+    return true;
+  };
+
+  // Use a local compact ROI around each path sample so the robot approaches within ~1.25 m
+  // of the doorway at full spinning Nav2 speed before handing off to CrossTunnel.
+  TunnelEstimatorParams p_local = est_params;
+  p_local.roi_min_x = -0.35;
+  p_local.roi_max_x = 0.85;
+  p_local.max_heading_correction_deg = 25.0;
+  p_local.max_corridor_width =
+    std::min(est_params.max_corridor_width, trig_params.max_narrow_corridor_width_m);
+
+  int lc_hits = 0;
+  double first_lc_s = 0.0;
+  double first_lc_heading = 0.0;
+  Point2D first_lc_pt{0.0, 0.0};
+  const double step = std::max(0.08, trig_params.sample_step_m);
+
+  for (double s = trig_params.min_lookahead_m; s <= max_s + 1e-6; s += step) {
+    Point2D pt;
+    double th = 0.0;
+    if (!sampleAt(s, pt, th)) {
+      continue;
+    }
+
+    if (is_low_clearance && is_low_clearance(pt)) {
+      if (lc_hits == 0) {
+        first_lc_s = s;
+        first_lc_heading = th;
+        first_lc_pt = pt;
+      }
+      lc_hits++;
+    }
+
+    if (trig_params.trigger_by_narrow_walls && !obstacle_pts.empty()) {
+      const TunnelEstimate est = estimateTunnelFromWalls(obstacle_pts, pt, th, p_local, false);
+      if (est.valid && est.corridor_width_m <= trig_params.max_narrow_corridor_width_m) {
+        // Snap trigger_point_odom perpendicularly onto the exact fitted corridor centerline so
+        // open-entry competition tunnels (no orthogonal front wall) stage dead-center!
+        const double nx = -std::sin(est.axis_heading_rad);
+        const double ny = std::cos(est.axis_heading_rad);
+        out.triggered = true;
+        out.by_narrow_walls = true;
+        out.tunnel_heading_rad = est.axis_heading_rad;
+        out.dist_along_path_m = s;
+        out.corridor_width_m = est.corridor_width_m;
+        out.trigger_point_odom = {
+          pt.x - est.lateral_offset_m * nx,
+          pt.y - est.lateral_offset_m * ny};
+        return out;
+      }
+    }
+  }
+
+  if (lc_hits >= trig_params.min_low_clearance_hits) {
+    out.triggered = true;
+    out.by_low_clearance = true;
+    out.tunnel_heading_rad = first_lc_heading;
+    out.dist_along_path_m = first_lc_s;
+    out.trigger_point_odom = first_lc_pt;
+    // If bilateral flanking curbs/walls exist around the low-clearance gantry beam, refine
+    // heading & snap trigger_point_odom onto the exact corridor centerline.
+    if (!obstacle_pts.empty()) {
+      TunnelEstimatorParams p_lc = est_params;
+      p_lc.roi_min_x = -0.80;
+      p_lc.roi_max_x = 1.20;
+      p_lc.max_heading_correction_deg = 25.0;
+      const TunnelEstimate lc_est =
+        estimateTunnelFromWalls(obstacle_pts, first_lc_pt, first_lc_heading, p_lc, false);
+      if (lc_est.valid && lc_est.corridor_width_m <= trig_params.max_narrow_corridor_width_m) {
+        const double nx = -std::sin(lc_est.axis_heading_rad);
+        const double ny = std::cos(lc_est.axis_heading_rad);
+        out.tunnel_heading_rad = lc_est.axis_heading_rad;
+        out.corridor_width_m = lc_est.corridor_width_m;
+        out.trigger_point_odom = {
+          first_lc_pt.x - lc_est.lateral_offset_m * nx,
+          first_lc_pt.y - lc_est.lateral_offset_m * ny};
+      }
+    }
+    return out;
+  }
+
+  return out;
+}
+
+double computeSqrtDampedVelocity1D(
+  double err_m, double meas_vel_m_s, double kp, double kd,
+  double max_decel_m_s2, double max_speed_m_s)
+{
+  const double v_max = std::abs(max_speed_m_s);
+  if (v_max <= 0.0) {
+    return 0.0;
+  }
+  const double eff_kp = std::max(kp, 0.0);
+  const double eff_kd = std::max(kd, 0.0);
+  const double abs_err = std::abs(err_m);
+  double v_ref = 0.0;
+  if (max_decel_m_s2 > 1e-6 && eff_kp > 1e-6) {
+    const double linear_dist = max_decel_m_s2 / (eff_kp * eff_kp);
+    if (abs_err > linear_dist) {
+      const double mag = std::sqrt(2.0 * max_decel_m_s2 * (abs_err - 0.5 * linear_dist));
+      v_ref = (err_m >= 0.0) ? mag : -mag;
+    } else {
+      v_ref = eff_kp * err_m;
+    }
+  } else {
+    v_ref = eff_kp * err_m;
+  }
+  const double v_cmd = v_ref - eff_kd * meas_vel_m_s;
+  return std::clamp(v_cmd, -v_max, v_max);
+}
+
 Vec2D computeCenteredTraverseVelocity(
   double axis_heading_rad, double lateral_offset_m, double forward_speed, double lateral_kp,
-  double max_lateral_speed)
+  double max_lateral_speed, double lateral_kd, double lateral_vel_m_s, double lateral_max_decel)
 {
-  const double v_lat = std::clamp(
-    -lateral_kp * lateral_offset_m, -std::abs(max_lateral_speed), std::abs(max_lateral_speed));
+  const double v_lat = computeSqrtDampedVelocity1D(
+    -lateral_offset_m, lateral_vel_m_s, lateral_kp, lateral_kd,
+    lateral_max_decel, max_lateral_speed);
   const double c = std::cos(axis_heading_rad);
   const double s = std::sin(axis_heading_rad);
   return {forward_speed * c - v_lat * s, forward_speed * s + v_lat * c};
+}
+
+GoalTrimResult trimUnsafeGoalTail(
+  const std::vector<Point2D> & path_costmap,
+  const std::function<std::optional<uint8_t>(const Point2D &)> & cost_query,
+  const GoalTrimParams & params)
+{
+  GoalTrimResult res;
+  res.new_size = path_costmap.size();
+  if (path_costmap.size() < 2 || !cost_query) {
+    return res;
+  }
+
+  auto isUnsafe = [&](const Point2D & p) -> bool {
+    const auto c = cost_query(p);
+    return c.has_value() && *c != 255 && *c >= params.unsafe_cost_threshold;
+  };
+
+  // Precompute cumulative arc length from the start of the path.
+  const size_t n = path_costmap.size();
+  std::vector<double> arc(n, 0.0);
+  for (size_t i = 1; i < n; ++i) {
+    arc[i] = arc[i - 1] + std::hypot(
+      path_costmap[i].x - path_costmap[i - 1].x, path_costmap[i].y - path_costmap[i - 1].y);
+  }
+  const double total_len = arc.back();
+
+  // Only trigger if the goal itself (or a pose within end_check_window_m of the goal) is unsafe.
+  size_t earliest_tip_unsafe = n;
+  for (size_t i = n; i-- > 0;) {
+    if ((total_len - arc[i]) > params.end_check_window_m) {
+      break;
+    }
+    if (isUnsafe(path_costmap[i])) {
+      earliest_tip_unsafe = i;
+    }
+  }
+  if (earliest_tip_unsafe == n) {
+    return res;
+  }
+
+  // Walk backward from earliest_tip_unsafe until we exit the unsafe region.
+  bool found_safe = false;
+  size_t safe_idx = 0;
+  for (size_t i = earliest_tip_unsafe; i-- > 0;) {
+    const double trimmed = total_len - arc[i];
+    if (trimmed > params.max_trim_distance_m) {
+      return res;  // Deep corridor goal (> max_trim_distance_m) -> do not trim.
+    }
+    if (!isUnsafe(path_costmap[i])) {
+      found_safe = true;
+      safe_idx = i;
+      break;
+    }
+  }
+  if (!found_safe) {
+    return res;  // Entire path prefix up to robot is unsafe -> do not falsely report reached.
+  }
+
+  // Apply extra safety_margin_m backoff outside the inscribed edge so FollowPath & local_costmap
+  // discretization jitter never re-trigger collision detection.
+  size_t final_idx = safe_idx;
+  const double target_arc = std::max(0.0, arc[safe_idx] - std::max(0.0, params.safety_margin_m));
+  while (final_idx > 0 && arc[final_idx] > target_arc) {
+    --final_idx;
+  }
+  // If backing off landed on another unsafe pose, keep walking back within budget.
+  const double max_total_trim = params.max_trim_distance_m + std::max(0.0, params.safety_margin_m);
+  while (final_idx > 0 && isUnsafe(path_costmap[final_idx])) {
+    if ((total_len - arc[final_idx]) > max_total_trim) {
+      return res;
+    }
+    --final_idx;
+  }
+  if (isUnsafe(path_costmap[final_idx])) {
+    return res;
+  }
+
+  res.trimmed = true;
+  res.new_size = final_idx + 1;
+  res.trimmed_dist_m = total_len - arc[final_idx];
+  return res;
+}
+
+GoalClampResult clampGoalToBounds(
+  const Point2D & start, const Point2D & goal,
+  double min_x, double min_y, double max_x, double max_y, double inset_m)
+{
+  GoalClampResult res;
+  res.goal = goal;
+  if (max_x <= min_x || max_y <= min_y) {
+    return res;
+  }
+  // Leave any in-bounds goal completely untouched.
+  if (goal.x >= min_x && goal.x <= max_x && goal.y >= min_y && goal.y <= max_y) {
+    return res;
+  }
+
+  const double margin = std::max(0.0, inset_m);
+  const double x_lo = (max_x - min_x > 2.0 * margin) ? (min_x + margin) : 0.5 * (min_x + max_x);
+  const double x_hi = (max_x - min_x > 2.0 * margin) ? (max_x - margin) : 0.5 * (min_x + max_x);
+  const double y_lo = (max_y - min_y > 2.0 * margin) ? (min_y + margin) : 0.5 * (min_y + max_y);
+  const double y_hi = (max_y - min_y > 2.0 * margin) ? (max_y - margin) : 0.5 * (min_y + max_y);
+
+  const Point2D s{std::clamp(start.x, x_lo, x_hi), std::clamp(start.y, y_lo, y_hi)};
+  const double dx = goal.x - s.x;
+  const double dy = goal.y - s.y;
+
+  // Ray-AABB intersection along p(t) = s + t * (goal - s), t in [0, 1]
+  double t_max = 1.0;
+  if (dx > 1e-9) {
+    t_max = std::min(t_max, (x_hi - s.x) / dx);
+  } else if (dx < -1e-9) {
+    t_max = std::min(t_max, (x_lo - s.x) / dx);
+  }
+  if (dy > 1e-9) {
+    t_max = std::min(t_max, (y_hi - s.y) / dy);
+  } else if (dy < -1e-9) {
+    t_max = std::min(t_max, (y_lo - s.y) / dy);
+  }
+  t_max = std::clamp(t_max, 0.0, 1.0);
+
+  res.clamped = true;
+  res.goal = {
+    std::clamp(s.x + t_max * dx, x_lo, x_hi),
+    std::clamp(s.y + t_max * dy, y_lo, y_hi)};
+  return res;
 }
 
 CircularOffsetFilter::CircularOffsetFilter(double alpha)

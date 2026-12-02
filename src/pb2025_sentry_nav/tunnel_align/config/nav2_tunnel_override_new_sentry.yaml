@@ -1,0 +1,101 @@
+# Opt-in Nav2 + voxel_clearance parameter overrides for new_sentry_robot when use_tunnel_align:=True.
+# Enables:
+#  1) 0.35 m low / 0.886 m narrow tunnels to remain globally plannable (LOW_CLEARANCE instead of HARD_OBSTACLE,
+#     global_costmap robot_radius=0.24, footprint_padding=0.0 -> 3+ cell wide free centerline on 0.08m grid),
+#     while local_costmap stays at 0.48 m to protect normal spinning navigation;
+#  2) Nav2 bt_navigator to automatically preempt FollowPath, run CrossTunnel (align + lower + traverse + raise),
+#     and resume spinning navigation to the final goal.
+
+voxel_clearance:
+  ros__parameters:
+    # Dongbu new_sentry: TOP = 0.328 m, BOTTOM = 0.237 m.
+    # h_req_low = 0.210 m leaves 3-4 cm Gaussian -3 sigma margin under low beams while rejecting <= 0.20 m curbs/steps.
+    robot_height_high: 0.330
+    robot_height_low: 0.205
+    clearance_margin_high: 0.030
+    clearance_margin_low: 0.005
+    treat_low_clearance_as_obstacle: false
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      # Dongbu TOP (spinning) circumscribed radius is 0.299 m (0.581x0.571 m); 0.31 m lets Nav2
+      # approach the 0.795 m tunnel mouth cleanly before handing off to CrossTunnel (0.625 m BOTTOM).
+      robot_radius: 0.31
+      inflation_layer:
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.42
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      # On slam_toolbox's 0.05 m grid, a 0.795 m real RMUC 2027 tunnel spans ~16 cells;
+      # robot_radius=0.20 + steep cost_scaling_factor=10.0 keeps the tunnel centerline low-cost
+      # so SmacPlanner2D plans straight through real tunnels instead of detouring up highland ramps!
+      robot_radius: 0.20
+      footprint_padding: 0.0
+      inflation_layer:
+        cost_scaling_factor: 10.0
+        inflation_radius: 0.38
+
+planner_server:
+  ros__parameters:
+    GridBased:
+      cost_travel_multiplier: 1.5
+
+bt_navigator:
+  ros__parameters:
+    default_nav_to_pose_bt_xml: $(find-pkg-share tunnel_align)/behavior_trees/navigate_to_pose_w_tunnel_align.xml
+    default_nav_through_poses_bt_xml: $(find-pkg-share tunnel_align)/behavior_trees/navigate_through_poses_w_tunnel_align.xml
+    plugin_lib_names:
+      - nav2_compute_path_to_pose_action_bt_node
+      - nav2_compute_path_through_poses_action_bt_node
+      - nav2_smooth_path_action_bt_node
+      - nav2_follow_path_action_bt_node
+      - nav2_spin_action_bt_node
+      - nav2_wait_action_bt_node
+      - nav2_assisted_teleop_action_bt_node
+      - nav2_back_up_action_bt_node
+      - nav2_drive_on_heading_bt_node
+      - nav2_clear_costmap_service_bt_node
+      - nav2_is_stuck_condition_bt_node
+      - nav2_goal_reached_condition_bt_node
+      - nav2_goal_updated_condition_bt_node
+      - nav2_globally_updated_goal_condition_bt_node
+      - nav2_is_path_valid_condition_bt_node
+      - nav2_initial_pose_received_condition_bt_node
+      - nav2_reinitialize_global_localization_service_bt_node
+      - nav2_rate_controller_bt_node
+      - nav2_distance_controller_bt_node
+      - nav2_speed_controller_bt_node
+      - nav2_truncate_path_action_bt_node
+      - nav2_truncate_path_local_action_bt_node
+      - nav2_goal_updater_node_bt_node
+      - nav2_recovery_node_bt_node
+      - nav2_pipeline_sequence_bt_node
+      - nav2_round_robin_node_bt_node
+      - nav2_transform_available_condition_bt_node
+      - nav2_time_expired_condition_bt_node
+      - nav2_path_expiring_timer_condition
+      - nav2_distance_traveled_condition_bt_node
+      - nav2_single_trigger_bt_node
+      - nav2_goal_updated_controller_bt_node
+      - nav2_is_battery_low_condition_bt_node
+      - nav2_navigate_through_poses_action_bt_node
+      - nav2_navigate_to_pose_action_bt_node
+      - nav2_remove_passed_goals_action_bt_node
+      - nav2_planner_selector_bt_node
+      - nav2_controller_selector_bt_node
+      - nav2_goal_checker_selector_bt_node
+      - nav2_controller_cancel_bt_node
+      - nav2_path_longer_on_approach_bt_node
+      - nav2_wait_cancel_bt_node
+      - nav2_spin_cancel_bt_node
+      - nav2_back_up_cancel_bt_node
+      - nav2_assisted_teleop_cancel_bt_node
+      - nav2_drive_on_heading_cancel_bt_node
+      - nav2_is_battery_charging_condition_bt_node
+      - tunnel_align_is_tunnel_ahead_bt_node
+      - tunnel_align_cross_tunnel_bt_node
+      - tunnel_align_trim_unsafe_goal_path_bt_node
+      - tunnel_align_clamp_goal_to_costmap_bt_node

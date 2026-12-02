@@ -17,6 +17,9 @@ tunnel_align_supervisor:
     tunnel_align_topic: "tunnel_align"
     status_topic: "tunnel_align_status"
     marker_topic: "tunnel_align_markers"
+    low_clearance_map_topic: "low_clearance_map"
+    tunnel_ahead_hint_topic: "tunnel_ahead_hint"
+    cross_tunnel_action_name: "cross_tunnel"
 
     # TF frames
     odom_frame: "odom"
@@ -85,6 +88,20 @@ tunnel_align_supervisor:
     approach_timeout_sec: 8.0
     approach_settle_wait_sec: 0.60
     discovery_roi_max_x: 4.5
+
+    # Nav2 BT auto-trigger along /plan + Option 1 straight back-out escape when blocked in tunnel
+    auto_trigger_min_lookahead_m: 0.25
+    auto_trigger_max_lookahead_m: 1.25
+    auto_trigger_sample_step_m: 0.20
+    auto_trigger_min_remaining_m: 0.50
+    auto_trigger_max_width_m: 0.72
+    auto_trigger_min_lc_hits: 2
+    auto_trigger_confirm_ticks: 3
+    post_crossing_cooldown_sec: 2.0
+    blocked_abort_sec: 2.5
+    blocked_clear_resume_sec: 0.40
+    back_out_speed: 0.45
+    enable_blocked_back_out: true
 
     # Parallel-wall corridor estimator parameters (Layer 1 strict anti-false-positive invariants)
     roi_min_x: -0.6
