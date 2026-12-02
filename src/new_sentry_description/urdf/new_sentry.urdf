@@ -1,0 +1,372 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  New 4-Wheel Lifting Omni-Drive Sentry Robot URDF
+  ================================================
+  Target Framework : Ignition Gazebo 6 + pb2025_robot_description + rmu_gazebo_simulator
+  Coordinate Frame : ROS REP-103/120 (+X forward, +Y left, +Z up, base_footprint at ground Z=0)
+  Lifter Zero Pose : TOP (normal cruising / gyro mode) at lifter_joint = 0.0 m
+                     BOTTOM (low tunnel-passing mode)  at lifter_joint = -0.19179 m
+  Total Robot Mass : 28.00 kg (estimated, volume-weighted inertias)
+  Generated From   : 11.4雏形全向轮抬升底盘+弹仓不想改了.STEP (auto-zeroed yaw/pitch & cleaned)
+-->
+<robot name="new_sentry">
+
+  <!-- ======================== MATERIALS ======================== -->
+  <material name="chassis_metal">
+    <color rgba="0.28 0.30 0.34 1.0"/>
+  </material>
+  <material name="wheel_rubber">
+    <color rgba="0.14 0.14 0.16 1.0"/>
+  </material>
+  <material name="carbon_dark">
+    <color rgba="0.20 0.22 0.26 1.0"/>
+  </material>
+  <material name="turret_slate">
+    <color rgba="0.38 0.44 0.52 1.0"/>
+  </material>
+  <material name="pitch_accent">
+    <color rgba="0.72 0.34 0.18 1.0"/>
+  </material>
+
+  <!-- ======================== ROOT & CHASSIS ======================== -->
+  <link name="base_footprint"/>
+
+  <joint name="base_footprint_to_chassis" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="chassis"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="chassis">
+    <inertial>
+      <origin xyz="-0.000001 0.000001 0.073492" rpy="0 0 0"/>
+      <mass value="4.800000"/>
+      <inertia ixx="0.389739" ixy="0.000000" ixz="0.000000" iyy="0.389734" iyz="0.000000" izz="0.776499"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/chassis.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="chassis_metal"/>
+    </visual>
+    <!-- Front-left wheel carrier & bumper guard -->
+    <collision name="chassis_guard_fl">
+      <origin xyz="0.286000 0.286000 0.073400" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.214000 0.214000 0.078000"/>
+      </geometry>
+    </collision>
+    <!-- Front-right wheel carrier & bumper guard -->
+    <collision name="chassis_guard_fr">
+      <origin xyz="0.286000 -0.286000 0.073400" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.214000 0.214000 0.078000"/>
+      </geometry>
+    </collision>
+    <!-- Rear-left wheel carrier & bumper guard -->
+    <collision name="chassis_guard_rl">
+      <origin xyz="-0.286000 0.286000 0.073400" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.214000 0.214000 0.078000"/>
+      </geometry>
+    </collision>
+    <!-- Rear-right wheel carrier & bumper guard -->
+    <collision name="chassis_guard_rr">
+      <origin xyz="-0.286000 -0.286000 0.073400" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.214000 0.214000 0.078000"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- ======================== 4 OMNI WHEELS ======================== -->
+
+  <link name="front_left_wheel">
+    <inertial>
+      <origin xyz="0.000001 0.005180 -0.000002" rpy="0 0 0"/>
+      <mass value="0.700000"/>
+      <inertia ixx="0.001160" ixy="-0.000000" ixz="-0.000000" iyy="0.002203" iyz="0.000000" izz="0.001160"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0.000000"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/omni_wheel.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <!-- Simplified sphere collision matching rmua19_robot_base / MecanumDrive2 (R=0.073406 m) -->
+    <collision name="front_left_wheel_collision">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <sphere radius="0.073406"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="front_left_wheel_joint" type="continuous">
+    <parent link="chassis"/>
+    <child link="front_left_wheel"/>
+    <origin xyz="0.284000 0.284000 0.073406" rpy="0.000000 0.000000 -0.785398"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <link name="front_right_wheel">
+    <inertial>
+      <origin xyz="-0.000001 -0.005180 -0.000002" rpy="0 0 0"/>
+      <mass value="0.700000"/>
+      <inertia ixx="0.001160" ixy="-0.000000" ixz="0.000000" iyy="0.002203" iyz="-0.000000" izz="0.001160"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 3.141593"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/omni_wheel.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <!-- Simplified sphere collision matching rmua19_robot_base / MecanumDrive2 (R=0.073406 m) -->
+    <collision name="front_right_wheel_collision">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <sphere radius="0.073406"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="front_right_wheel_joint" type="continuous">
+    <parent link="chassis"/>
+    <child link="front_right_wheel"/>
+    <origin xyz="0.284000 -0.284000 0.073406" rpy="0.000000 0.000000 0.785398"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <link name="rear_left_wheel">
+    <inertial>
+      <origin xyz="0.000001 0.005180 -0.000002" rpy="0 0 0"/>
+      <mass value="0.700000"/>
+      <inertia ixx="0.001160" ixy="-0.000000" ixz="-0.000000" iyy="0.002203" iyz="0.000000" izz="0.001160"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0.000000"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/omni_wheel.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <!-- Simplified sphere collision matching rmua19_robot_base / MecanumDrive2 (R=0.073406 m) -->
+    <collision name="rear_left_wheel_collision">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <sphere radius="0.073406"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="rear_left_wheel_joint" type="continuous">
+    <parent link="chassis"/>
+    <child link="rear_left_wheel"/>
+    <origin xyz="-0.284000 0.284000 0.073406" rpy="0.000000 0.000000 0.785398"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <link name="rear_right_wheel">
+    <inertial>
+      <origin xyz="-0.000001 -0.005180 -0.000002" rpy="0 0 0"/>
+      <mass value="0.700000"/>
+      <inertia ixx="0.001160" ixy="-0.000000" ixz="0.000000" iyy="0.002203" iyz="-0.000000" izz="0.001160"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 3.141593"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/omni_wheel.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <!-- Simplified sphere collision matching rmua19_robot_base / MecanumDrive2 (R=0.073406 m) -->
+    <collision name="rear_right_wheel_collision">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <sphere radius="0.073406"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="rear_right_wheel_joint" type="continuous">
+    <parent link="chassis"/>
+    <child link="rear_right_wheel"/>
+    <origin xyz="-0.284000 -0.284000 0.073406" rpy="0.000000 0.000000 -0.785398"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <!-- ======================== LIFTER PLATFORM (PRISMATIC Z) ======================== -->
+  <link name="lifter_platform">
+    <inertial>
+      <origin xyz="0.004493 -0.006473 0.013891" rpy="0 0 0"/>
+      <mass value="13.000000"/>
+      <inertia ixx="0.290370" ixy="-0.000440" ixz="-0.002418" iyy="0.272363" iyz="0.001427" izz="0.536608"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/lifter_platform.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="carbon_dark"/>
+    </visual>
+    <!-- Lifting chassis X-arm (front/rear armor + ammo + frame; leaves 4 diagonal wheel bays clear) -->
+    <collision name="lifter_chassis_body_x">
+      <origin xyz="0.000000 0.000000 0.006850" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.584000 0.350000 0.142300"/>
+      </geometry>
+    </collision>
+    <!-- Lifting chassis Y-arm (left/right armor + battery + frame; leaves 4 diagonal wheel bays clear) -->
+    <collision name="lifter_chassis_body_y">
+      <origin xyz="0.000000 0.000000 0.006850" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.350000 0.584000 0.142300"/>
+      </geometry>
+    </collision>
+    <!-- Yaw belt drive base & support tower -->
+    <collision name="lifter_yaw_base">
+      <origin xyz="0.035000 -0.035000 0.074250" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.270000 0.270000 0.068500"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!--
+    Lifter prismatic joint:
+      lifter_joint =  0.00000 m -> TOP    (normal driving / spinning; main top Z = 0.4324 m, VT03 Z = 0.4676 m)
+      lifter_joint = -0.19179 m -> BOTTOM (low tunnel passage;      main top Z = 0.2406 m, VT03 Z = 0.2758 m)
+  -->
+  <joint name="lifter_joint" type="prismatic">
+    <parent link="chassis"/>
+    <child link="lifter_platform"/>
+    <origin xyz="0 0 0.261726" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-0.191790" upper="0.0" effort="800.0" velocity="0.5"/>
+    <dynamics damping="35.0" friction="2.5"/>
+  </joint>
+
+  <!-- ======================== GIMBAL YAW (CONTINUOUS Z) ======================== -->
+  <link name="gimbal_yaw">
+    <inertial>
+      <origin xyz="-0.045720 -0.069941 0.048540" rpy="0 0 0"/>
+      <mass value="5.000000"/>
+      <inertia ixx="0.060242" ixy="0.022837" ixz="0.001003" iyy="0.039873" iyz="0.000898" izz="0.095795"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/gimbal_yaw.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="turret_slate"/>
+    </visual>
+    <!-- Yaw turret main housing (NUC, C-board, gooseneck, rear light bar, pitch motor) -->
+    <collision name="gimbal_yaw_main">
+      <origin xyz="-0.077500 -0.037500 0.046000" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.275000 0.365000 0.092000"/>
+      </geometry>
+    </collision>
+    <!-- Front-right horizontal Mid-360 LiDAR & protective cage -->
+    <collision name="gimbal_yaw_lidar_horiz">
+      <origin xyz="0.126500 -0.160000 0.049000" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.103000 0.110000 0.078000"/>
+      </geometry>
+    </collision>
+    <!-- Rear-left 30-deg tilted Mid-360 LiDAR & protective cage -->
+    <collision name="gimbal_yaw_lidar_tilted">
+      <origin xyz="-0.120000 0.143500 0.047500" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.100000 0.137000 0.091000"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="gimbal_yaw_joint" type="continuous">
+    <parent link="lifter_platform"/>
+    <child link="gimbal_yaw"/>
+    <origin xyz="0 0 0.078000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <dynamics damping="0.5" friction="0.1"/>
+  </joint>
+
+  <!-- Dual Livox Mid-360 LiDAR Sensor Frames (rigidly mounted on gimbal_yaw) -->
+  <!-- 1) Front-Right Horizontal Mid-360 (0 deg tilt) -->
+  <link name="livox_horizontal_link"/>
+  <joint name="livox_horizontal_joint" type="fixed">
+    <parent link="gimbal_yaw"/>
+    <child link="livox_horizontal_link"/>
+    <origin xyz="0.127150 -0.158170 0.063490" rpy="0.000000 0.000000 0.000000"/>
+  </joint>
+
+  <!-- 2) Rear-Left 30-deg Tilted Mid-360 (tilted 30 deg outward toward +Y left: roll = -0.523599 rad) -->
+  <link name="livox_tilted_link"/>
+  <joint name="livox_tilted_joint" type="fixed">
+    <parent link="gimbal_yaw"/>
+    <child link="livox_tilted_link"/>
+    <origin xyz="-0.120270 0.171080 0.058320" rpy="-0.523599 0.000000 0.000000"/>
+  </joint>
+
+  <!-- ======================== GIMBAL PITCH (REVOLUTE Y) ======================== -->
+  <link name="gimbal_pitch">
+    <inertial>
+      <origin xyz="0.119735 0.054981 0.004696" rpy="0 0 0"/>
+      <mass value="2.400000"/>
+      <inertia ixx="0.011114" ixy="-0.002110" ixz="-0.000914" iyy="0.007121" iyz="-0.001366" izz="0.016178"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://new_sentry_description/meshes/gimbal_pitch.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="pitch_accent"/>
+    </visual>
+    <!-- Shooter friction wheels, 17mm speed monitor & Hikrobot camera housing (true main top envelope) -->
+    <collision name="gimbal_pitch_main">
+      <origin xyz="0.086910 0.009500 -0.008480" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.233810 0.239000 0.066210"/>
+      </geometry>
+    </collision>
+    <!-- VT03 video transmitter & antenna envelope (comment out if antenna is treated as flexible) -->
+    <collision name="gimbal_pitch_vt03">
+      <origin xyz="0.127220 0.096000 0.022470" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.174440 0.141020 0.080060"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="gimbal_pitch_joint" type="revolute">
+    <parent link="gimbal_yaw"/>
+    <child link="gimbal_pitch"/>
+    <origin xyz="0.029750 0.000000 0.065380" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.523599" upper="0.349066" effort="30.0" velocity="10.0"/>
+    <dynamics damping="0.3" friction="0.05"/>
+  </joint>
+
+  <!-- Industrial Camera Frames (MV-CS016-10UMUC + MVL-HF0628M on gimbal_pitch) -->
+  <link name="camera_link"/>
+  <joint name="camera_joint" type="fixed">
+    <parent link="gimbal_pitch"/>
+    <child link="camera_link"/>
+    <origin xyz="0.198163 -0.081997 -0.011559" rpy="0 0 0"/>
+  </joint>
+
+  <link name="camera_optical_frame"/>
+  <joint name="camera_optical_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.570796 0 -1.570796"/>
+  </joint>
+
+</robot>

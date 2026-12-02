@@ -26,13 +26,19 @@ def launch_setup(context):
         "pb2025_robot_description"
     )
 
+    robot_model = LaunchConfiguration("robot_model").perform(context)
     robot_xmacro_path = os.path.join(
         pkg_pb2025_robot_description,
         "resource",
         "xmacro",
-        "simulation_robot.sdf.xmacro",
+        f"{robot_model}.sdf.xmacro",
     )
-    bridge_config = os.path.join(pkg_simulator, "config", "ros_gz_bridge.yaml")
+    bridge_filename = (
+        "ros_gz_bridge_new_sentry.yaml"
+        if robot_model == "new_sentry_robot"
+        else "ros_gz_bridge.yaml"
+    )
+    bridge_config = os.path.join(pkg_simulator, "config", bridge_filename)
     robot_config = os.path.join(pkg_simulator, "config", "base_params.yaml")
 
     selected_world = LaunchConfiguration("world").perform(context)
@@ -52,10 +58,13 @@ def launch_setup(context):
         xmacro.generate({"global_initial_color": robot["color"]})
         robot_xml = xmacro.to_string()
 
-        # Generate URDF from SDF
+        # Generate URDF from SDF (rewrite model://new_sentry/meshes/ to package:// for RViz)
         urdf_generator = UrdfGenerator()
         urdf_generator.parse_from_sdf_string(robot_xml)
-        robot_urdf_xml = urdf_generator.to_string()
+        robot_urdf_xml = urdf_generator.to_string().replace(
+            "model://new_sentry/meshes/",
+            "package://new_sentry_description/meshes/",
+        )
 
         # replace the <robot_name> in the bridge config file
         aft_replace_ros_bridge_params = ReplaceString(
@@ -186,6 +195,11 @@ def generate_launch_description():
             "world",
             default_value=default_world,
             description="World name (e.g. rmul_2026, rmuc_2026)",
+        ),
+        DeclareLaunchArgument(
+            "robot_model",
+            default_value="simulation_robot",
+            description="Robot xmacro stem in pb2025_robot_description/resource/xmacro (e.g. simulation_robot, new_sentry_robot)",
         ),
         OpaqueFunction(function=launch_setup),
     ])

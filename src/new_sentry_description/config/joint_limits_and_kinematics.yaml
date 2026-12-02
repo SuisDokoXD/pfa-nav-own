@@ -1,0 +1,122 @@
+# Joint Limits, Kinematics & Ignition Gazebo Controller Specification
+# Robot: new_sentry (4-wheel lifting omni-drive sentry)
+# All linear units in meters (m), angular units in radians (rad)
+
+robot_name: new_sentry
+root_link: base_footprint
+
+kinematic_tree:
+  base_footprint:
+    - joint: base_footprint_to_chassis
+      child: chassis
+      type: fixed
+      origin_xyz: [0.0, 0.0, 0.0]
+      origin_rpy: [0.0, 0.0, 0.0]
+
+joints:
+  front_left_wheel_joint:
+    type: continuous
+    parent: chassis
+    child: front_left_wheel
+    origin_xyz: [0.284000, 0.284000, 0.073406]
+    origin_rpy: [0.0, 0.0, -0.785398]
+    axis: [0, 1, 0]
+    dynamics: {damping: 0.1, friction: 0.05}
+
+  front_right_wheel_joint:
+    type: continuous
+    parent: chassis
+    child: front_right_wheel
+    origin_xyz: [0.284000, -0.284000, 0.073406]
+    origin_rpy: [0.0, 0.0, 0.785398]
+    axis: [0, 1, 0]
+    dynamics: {damping: 0.1, friction: 0.05}
+
+  rear_left_wheel_joint:
+    type: continuous
+    parent: chassis
+    child: rear_left_wheel
+    origin_xyz: [-0.284000, 0.284000, 0.073406]
+    origin_rpy: [0.0, 0.0, 0.785398]
+    axis: [0, 1, 0]
+    dynamics: {damping: 0.1, friction: 0.05}
+
+  rear_right_wheel_joint:
+    type: continuous
+    parent: chassis
+    child: rear_right_wheel
+    origin_xyz: [-0.284000, -0.284000, 0.073406]
+    origin_rpy: [0.0, 0.0, -0.785398]
+    axis: [0, 1, 0]
+    dynamics: {damping: 0.1, friction: 0.05}
+
+  lifter_joint:
+    type: prismatic
+    parent: chassis
+    child: lifter_platform
+    origin_xyz: [0.0, 0.0, 0.261726]
+    origin_rpy: [0.0, 0.0, 0.0]
+    axis: [0, 0, 1]
+    limits:
+      lower: -0.191790     # BOTTOM (low tunnel passage posture)
+      upper: 0.000000      # TOP    (normal gyro/cruising posture)
+      effort: 800.0
+      velocity: 0.5
+    dynamics: {damping: 35.0, friction: 2.5}
+    lifter_cmd_targets:
+      TOP_0: 0.000000
+      BOTTOM_1: -0.191790
+      MIDDLE_2: -0.095895
+    gazebo_pid_recommended:
+      p_gain: 4000.0
+      i_gain: 120.0
+      d_gain: 260.0
+      cmd_max: 800.0
+      cmd_min: -800.0
+      initial_position: 0.0
+      note: "Recommend setting <gravity>0</gravity> on lifter_platform or using p_gain>=4000 (upper lifted mass = 20.4 kg -> ~200 N gravity load, total robot = 28.0 kg)."
+
+  gimbal_yaw_joint:
+    type: continuous
+    parent: lifter_platform
+    child: gimbal_yaw
+    origin_xyz: [0.0, 0.0, 0.078000]
+    origin_rpy: [0.0, 0.0, 0.0]
+    axis: [0, 0, 1]
+    dynamics: {damping: 0.5, friction: 0.1}
+
+  gimbal_pitch_joint:
+    type: revolute
+    parent: gimbal_yaw
+    child: gimbal_pitch
+    origin_xyz: [0.029750, 0.0, 0.065380]
+    origin_rpy: [0.0, 0.0, 0.0]
+    axis: [0, 1, 0]
+    limits:
+      lower: -0.523599     # -30 deg (pitch UP in ROS right-hand +Y axis)
+      upper: 0.349066      # +20 deg (pitch DOWN in ROS right-hand +Y axis)
+      effort: 30.0
+      velocity: 10.0
+    dynamics: {damping: 0.3, friction: 0.05}
+
+fixed_sensor_joints:
+  livox_horizontal_joint:
+    parent: gimbal_yaw
+    child: livox_horizontal_link
+    origin_xyz: [0.12715, -0.15817, 0.06349]
+    origin_rpy: [0.0, 0.0, 0.0]
+  livox_tilted_joint:
+    parent: gimbal_yaw
+    child: livox_tilted_link
+    origin_xyz: [-0.12027, 0.17108, 0.05832]
+    origin_rpy: [-0.523599, 0.0, 0.0]
+  camera_joint:
+    parent: gimbal_pitch
+    child: camera_link
+    origin_xyz: [0.198163, -0.081997, -0.011559]
+    origin_rpy: [0.0, 0.0, 0.0]
+  camera_optical_joint:
+    parent: camera_link
+    child: camera_optical_frame
+    origin_xyz: [0.0, 0.0, 0.0]
+    origin_rpy: [-1.570796, 0.0, -1.570796]

@@ -1,0 +1,472 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <!--
+    Dongbu 4-Leg Parallelogram Lifting Omni-Drive Dual-Mid360 Sentry Robot (Native Ignition Gazebo 6 SDF XMacro)
+    ============================================================================================================
+    Source CAD / URDF : hole_robot / dongbu_description (洞步11.411.3version2雏形同步带装配不想改了.SLDASM)
+    Kinematics        : Exact 1:1 CAD 4-bar parallelogram lifting legs (L = 0.100000 m, alpha0 = 0.012178 rad):
+                        - {fl,fr,rl,rr}_lift_joint       : revolute Y [-0.026, +1.234] rad (commanded +q)
+                        - {fl,fr,rl,rr}_lower_arm_joint  : revolute Y [-0.026, +1.234] rad (synchronized +q)
+                        - {fl,fr,rl,rr}_carrier_joint    : revolute Y [-1.234, +0.026] rad (synchronized -q, keeps wheels vertical!)
+                        - {front,rear}_{left,right}_wheel_joint : continuous X omni wheels (R = 0.073579 m)
+    Envelope          : TOP    (q = 1.234 rad) -> base_z = 0.1601 m, total H = 0.3280 m, LiDAR Z = 0.3048 m, W = 0.581 m
+                        BOTTOM (q = 0.040 rad) -> base_z = 0.0689 m, total H = 0.2368 m, LiDAR Z = 0.2136 m, W = 0.625 m
+                        (85-88 mm/side clearance inside real 0.795 m RMUC 2027 tunnels; clears 0.241 m outer & 0.259 m inner beams!)
+    Dual Mid-360      : Mounted on gimbal_yaw:
+                        1) livox_horizontal_link : ( 0.1343, -0.1379, 0.0880) rpy=(0, 0, 0)
+                        2) livox_tilted_link     : (-0.1199,  0.1363, 0.0880) rpy=(-0.523599, 0, 0)
+  -->
+
+  <xmacro_include uri="model://mid360/model.sdf.xmacro" />
+  <xmacro_define_value name="global_initial_color" value="none" />
+
+  <!-- Macro for one complete 4-bar parallelogram lifting omni-wheel leg -->
+  <xmacro_define_block name="dongbu_lifting_leg" params="prefix wheel_prefix ax ay yaw">
+    <!-- 1. Upper Swing Arm (driven +q about +Y) -->
+    <joint name="${prefix}_lift_joint" type="revolute">
+      <pose relative_to="chassis">${ax} ${ay} 0.036000 0 0 ${yaw}</pose>
+      <parent>chassis</parent>
+      <child>${prefix}_upper_arm_link</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit>
+          <lower>-0.026</lower>
+          <upper>1.234</upper>
+          <effort>60.0</effort>
+          <velocity>6.0</velocity>
+        </limit>
+        <dynamics><damping>1.5</damping><friction>0.15</friction></dynamics>
+      </axis>
+    </joint>
+    <link name="${prefix}_upper_arm_link">
+      <pose relative_to="${prefix}_lift_joint">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0.034748 -0.003897 0.000996 0 0 0</pose>
+        <mass>0.118904</mass>
+        <inertia>
+          <ixx>0.000166</ixx><ixy>-0.000016</ixy><ixz>-0.000002</ixz>
+          <iyy>0.000159</iyy><iyz>0.0</iyz><izz>0.000293</izz>
+        </inertia>
+      </inertial>
+      <visual name="${prefix}_upper_arm_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_upper_arm.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.82 0.64 0.08 1.0</ambient>
+          <diffuse>0.98 0.78 0.12 1.0</diffuse>
+          <specular>0.30 0.28 0.15 1.0</specular>
+        </material>
+      </visual>
+      <collision name="${prefix}_upper_arm_collision">
+        <pose>0.048000 0.000000 0.000500 0 0 0</pose>
+        <geometry><box><size>0.072000 0.088000 0.026000</size></box></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+    </link>
+
+    <!-- 2. Lower Parallel Arm (synchronized +q about +Y, pinned 57 mm below upper pivot) -->
+    <joint name="${prefix}_lower_arm_joint" type="revolute">
+      <pose relative_to="chassis">${ax} ${ay} -0.021000 0 0 ${yaw}</pose>
+      <parent>chassis</parent>
+      <child>${prefix}_lower_arm_link</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit>
+          <lower>-0.026</lower>
+          <upper>1.234</upper>
+          <effort>10.0</effort>
+          <velocity>6.0</velocity>
+        </limit>
+        <dynamics><damping>0.05</damping><friction>0.002</friction></dynamics>
+      </axis>
+    </joint>
+    <link name="${prefix}_lower_arm_link">
+      <pose relative_to="${prefix}_lower_arm_joint">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0.046952 0.000000 -0.000543 0 0 0</pose>
+        <mass>0.071516</mass>
+        <inertia>
+          <ixx>0.000125</ixx><ixy>0.0</ixy><ixz>0.0</ixz>
+          <iyy>0.000044</iyy><iyz>0.0</iyz><izz>0.000162</izz>
+        </inertia>
+      </inertial>
+      <visual name="${prefix}_lower_arm_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_lower_arm.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.78 0.81 0.85 1.0</ambient>
+          <diffuse>0.92 0.94 0.97 1.0</diffuse>
+          <specular>0.35 0.35 0.38 1.0</specular>
+        </material>
+      </visual>
+    </link>
+
+    <!-- 3. Wheel Carrier (synchronized -q about +Y so wheel stays 100% vertical throughout stroke) -->
+    <joint name="${prefix}_carrier_joint" type="revolute">
+      <pose relative_to="${prefix}_upper_arm_link">0.099993 0.0 0.001218 0 0 0</pose>
+      <parent>${prefix}_upper_arm_link</parent>
+      <child>${prefix}_carrier_link</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit>
+          <lower>-1.234</lower>
+          <upper>0.026</upper>
+          <effort>60.0</effort>
+          <velocity>6.0</velocity>
+        </limit>
+        <dynamics><damping>0.4</damping><friction>0.05</friction></dynamics>
+      </axis>
+    </joint>
+    <link name="${prefix}_carrier_link">
+      <pose relative_to="${prefix}_carrier_joint">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0.022656 -0.000255 -0.028517 0 0 0</pose>
+        <mass>0.604516</mass>
+        <inertia>
+          <ixx>0.001972</ixx><ixy>-0.000001</ixy><ixz>-0.000001</ixz>
+          <iyy>0.000521</iyy><iyz>0.0</iyz><izz>0.002128</izz>
+        </inertia>
+      </inertial>
+      <visual name="${prefix}_carrier_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_carrier.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.10 0.54 0.38 1.0</ambient>
+          <diffuse>0.14 0.74 0.52 1.0</diffuse>
+          <specular>0.22 0.32 0.26 1.0</specular>
+        </material>
+      </visual>
+      <collision name="${prefix}_carrier_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/leg_carrier.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+    </link>
+
+    <!-- 4. Omni Wheel (low-friction sphere collision for MecanumDrive2 holonomic motion) -->
+    <joint name="${wheel_prefix}_wheel_joint" type="revolute">
+      <pose relative_to="${prefix}_carrier_link">0.030475 0.0 -0.028500 0 0 0</pose>
+      <parent>${prefix}_carrier_link</parent>
+      <child>${wheel_prefix}_wheel</child>
+      <axis>
+        <xyz>1 0 0</xyz>
+        <limit>
+          <lower>-1.79769e+308</lower>
+          <upper>1.79769e+308</upper>
+          <effort>1e+10</effort>
+          <velocity>1e+10</velocity>
+        </limit>
+        <dynamics><damping>0.05</damping><friction>0.02</friction></dynamics>
+      </axis>
+    </joint>
+    <link name="${wheel_prefix}_wheel">
+      <pose relative_to="${wheel_prefix}_wheel_joint">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0.000197 0.000001 0 0 0 0</pose>
+        <mass>0.438208</mass>
+        <inertia>
+          <ixx>0.001381</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.000727</iyy><iyz>0</iyz><izz>0.000727</izz>
+        </inertia>
+      </inertial>
+      <visual name="${wheel_prefix}_wheel_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/omni_wheel.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.12 0.13 0.15 1.0</ambient>
+          <diffuse>0.18 0.19 0.22 1.0</diffuse>
+          <specular>0.22 0.22 0.25 1.0</specular>
+        </material>
+      </visual>
+      <collision name="${wheel_prefix}_wheel_collision">
+        <geometry><sphere><radius>0.073579</radius></sphere></geometry>
+        <surface><friction><ode><mu>0.15</mu><mu2>0.15</mu2></ode></friction></surface>
+      </collision>
+    </link>
+
+    <!-- Synchronized Position Controllers for this leg's 4-bar linkage -->
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>${prefix}_lift_joint</joint_name>
+      <p_gain>220.0</p_gain>
+      <i_gain>120.0</i_gain>
+      <d_gain>4.5</d_gain>
+      <i_max>25.0</i_max>
+      <i_min>-25.0</i_min>
+      <cmd_max>60.0</cmd_max>
+      <cmd_min>-60.0</cmd_min>
+      <initial_position>1.234</initial_position>
+    </plugin>
+
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>${prefix}_lower_arm_joint</joint_name>
+      <p_gain>4.0</p_gain>
+      <i_gain>1.5</i_gain>
+      <d_gain>0.06</d_gain>
+      <i_max>2.0</i_max>
+      <i_min>-2.0</i_min>
+      <cmd_max>6.0</cmd_max>
+      <cmd_min>-6.0</cmd_min>
+      <initial_position>1.234</initial_position>
+    </plugin>
+
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>${prefix}_carrier_joint</joint_name>
+      <p_gain>80.0</p_gain>
+      <i_gain>60.0</i_gain>
+      <d_gain>1.2</d_gain>
+      <i_max>20.0</i_max>
+      <i_min>-20.0</i_min>
+      <cmd_max>50.0</cmd_max>
+      <cmd_min>-50.0</cmd_min>
+      <initial_position>-1.234</initial_position>
+    </plugin>
+  </xmacro_define_block>
+
+  <model name="new_sentry_robot">
+    <pose>0 0 0.17 0 0 0</pose>
+
+    <!-- ======================== ROOT & CHASSIS (DONGBU BASE_LINK) ======================== -->
+    <link name="base_footprint"/>
+
+    <joint name="base_to_chassis" type="fixed">
+      <pose relative_to="base_footprint">0 0 0 0 0 0</pose>
+      <parent>base_footprint</parent>
+      <child>chassis</child>
+    </joint>
+
+    <link name="chassis">
+      <pose relative_to="base_to_chassis">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0.002415 -0.002047 0.011888 0 0 0</pose>
+        <mass>8.086847</mass>
+        <inertia>
+          <ixx>0.146713</ixx><ixy>0.000024</ixy><ixz>0.000306</ixz>
+          <iyy>0.177159</iyy><iyz>0.000600</iyz><izz>0.308597</izz>
+        </inertia>
+      </inertial>
+      <visual name="chassis_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry>
+          <mesh><uri>model://new_sentry/meshes/dongbu/visual/base_link.stl</uri></mesh>
+        </geometry>
+        <material>
+          <ambient>0.10 0.28 0.58 1.0</ambient>
+          <diffuse>0.14 0.38 0.78 1.0</diffuse>
+          <specular>0.25 0.32 0.42 1.0</specular>
+        </material>
+      </visual>
+      <!-- Chassis +X front heading strip (GUI-only, invisible to gpu_lidar) -->
+      <visual name="chassis_front_marker_visual">
+        <pose>0.294 0 0.010 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><box><size>0.008 0.140 0.022</size></box></geometry>
+        <material>
+          <ambient>0.95 0.12 0.22 1.0</ambient>
+          <diffuse>1.00 0.14 0.24 1.0</diffuse>
+          <emissive>0.35 0.04 0.08 1.0</emissive>
+        </material>
+      </visual>
+      <!-- Exact 5 watertight convex-hull collision meshes from hole_robot -->
+      <collision name="base_core_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/base_core.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+      <collision name="base_armor_px_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/base_armor_px.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+      <collision name="base_armor_nx_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/base_armor_nx.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+      <collision name="base_armor_py_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/base_armor_py.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+      <collision name="base_armor_ny_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/base_armor_ny.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+
+      <sensor name="chassis_imu" type="imu">
+        <always_on>1</always_on>
+        <update_rate>200</update_rate>
+      </sensor>
+    </link>
+
+    <!-- ======================== 4 EXACT CAD 4-BAR PARALLELOGRAM LEGS ======================== -->
+    <xmacro_block name="dongbu_lifting_leg" prefix="fl" wheel_prefix="front_left"  ax="0.124476"  ay="0.124471"  yaw="0.78539816" />
+    <xmacro_block name="dongbu_lifting_leg" prefix="fr" wheel_prefix="front_right" ax="0.124471"  ay="-0.124476" yaw="-0.78539816" />
+    <xmacro_block name="dongbu_lifting_leg" prefix="rl" wheel_prefix="rear_left"   ax="-0.124475" ay="0.124472"  yaw="2.35619449" />
+    <xmacro_block name="dongbu_lifting_leg" prefix="rr" wheel_prefix="rear_right"  ax="-0.124476" ay="-0.124471" yaw="-2.35619449" />
+
+    <!-- ======================== GIMBAL YAW / DONGBU YAW_LINK (CONTINUOUS Z) ======================== -->
+    <joint name="gimbal_yaw_joint" type="revolute">
+      <pose relative_to="chassis">0 0 0.056700 0 0 0</pose>
+      <parent>chassis</parent>
+      <child>gimbal_yaw</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1.79769e+308</lower><upper>1.79769e+308</upper><effort>40.0</effort><velocity>20.0</velocity></limit>
+        <dynamics><damping>0.5</damping><friction>0.1</friction></dynamics>
+      </axis>
+    </joint>
+
+    <link name="gimbal_yaw">
+      <pose relative_to="gimbal_yaw_joint">0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>-0.027336 -0.043058 0.067830 0 0 0</pose>
+        <mass>4.626932</mass>
+        <inertia>
+          <ixx>0.058558</ixx><ixy>0.010341</ixy><ixz>-0.000138</ixz>
+          <iyy>0.046088</iyy><iyz>0.001433</iyz><izz>0.100248</izz>
+        </inertia>
+      </inertial>
+      <visual name="gimbal_yaw_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.78 0.26 0.08 1.0</ambient>
+          <diffuse>0.95 0.34 0.10 1.0</diffuse>
+          <specular>0.32 0.22 0.16 1.0</specular>
+        </material>
+      </visual>
+      <!-- Gimbal +X front heading strip (GUI-only, invisible to gpu_lidar) -->
+      <visual name="gimbal_front_marker_visual">
+        <pose>0.232 0 0.070 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><box><size>0.012 0.100 0.018</size></box></geometry>
+        <material>
+          <ambient>0.05 0.85 0.90 1.0</ambient>
+          <diffuse>0.08 0.96 0.98 1.0</diffuse>
+          <emissive>0.04 0.38 0.42 1.0</emissive>
+        </material>
+      </visual>
+      <!-- Dual Mid-360 top cap markers (cyan=horizontal, magenta=30-deg tilted; GUI-only) -->
+      <visual name="livox_horizontal_cap_visual">
+        <pose>0.1343 -0.1379 0.113 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
+        <material>
+          <ambient>0.05 0.85 0.95 1.0</ambient>
+          <diffuse>0.08 0.95 1.00 1.0</diffuse>
+          <emissive>0.04 0.36 0.42 1.0</emissive>
+        </material>
+      </visual>
+      <visual name="livox_tilted_cap_visual">
+        <pose>-0.1199 0.1488 0.1097 -0.523599 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
+        <material>
+          <ambient>0.88 0.16 0.78 1.0</ambient>
+          <diffuse>0.96 0.22 0.86 1.0</diffuse>
+          <emissive>0.36 0.06 0.32 1.0</emissive>
+        </material>
+      </visual>
+      <collision name="gimbal_yaw_collision">
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/yaw_link.stl</uri></mesh></geometry>
+        <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
+      </collision>
+    </link>
+
+    <!-- ======================== DUAL LIVOX MID-360 ON GIMBAL_YAW ======================== -->
+    <!-- 1) Primary front-right horizontal Mid-360 (0 deg tilt, 400 horiz x 32 vert @ 10 Hz) -->
+    <xmacro_block name="livox_optical"
+                  link_name="livox_horizontal_link"
+                  sensor_prefix="livox_horizontal_"
+                  parent="gimbal_yaw"
+                  pose="0.1343 -0.1379 0.0880 0 0 0"
+                  update_rate="10"
+                  samples="400" />
+
+    <!-- 2) Secondary rear-left 30-deg tilted Mid-360 (roll = -30 deg toward +Y left, 240 x 32 @ 10 Hz) -->
+    <xmacro_block name="livox_optical"
+                  link_name="livox_tilted_link"
+                  sensor_prefix="livox_tilted_"
+                  parent="gimbal_yaw"
+                  pose="-0.1199 0.1363 0.0880 -0.523599 0 0"
+                  update_rate="10"
+                  samples="240" />
+
+    <!-- ======================== GIMBAL PITCH (VIRTUAL IMU CARRIER INSIDE YAW_LINK) ======================== -->
+    <joint name="gimbal_pitch_joint" type="revolute">
+      <pose relative_to="gimbal_yaw">0 0 0.055 0 0 0</pose>
+      <parent>gimbal_yaw</parent>
+      <child>gimbal_pitch</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit><lower>-0.523599</lower><upper>0.349066</upper><effort>30.0</effort><velocity>10.0</velocity></limit>
+        <dynamics><damping>0.3</damping><friction>0.05</friction></dynamics>
+      </axis>
+    </joint>
+
+    <link name="gimbal_pitch">
+      <pose relative_to="gimbal_pitch_joint">0 0 0 0 0 0</pose>
+      <gravity>0</gravity>
+      <inertial>
+        <pose>0 0 0 0 0 0</pose>
+        <mass>0.25</mass>
+        <inertia>
+          <ixx>0.001</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.001</iyy><iyz>0</iyz><izz>0.001</izz>
+        </inertia>
+      </inertial>
+      <sensor name="gimbal_imu" type="imu">
+        <always_on>1</always_on>
+        <update_rate>200</update_rate>
+      </sensor>
+    </link>
+
+    <!-- Camera frame on gimbal_pitch -->
+    <joint name="camera_joint" type="fixed">
+      <pose relative_to="gimbal_pitch">0.15 0 0.01 0 0 0</pose>
+      <parent>gimbal_pitch</parent>
+      <child>camera_link</child>
+    </joint>
+    <link name="camera_link">
+      <pose relative_to="camera_joint">0 0 0 0 0 0</pose>
+      <gravity>0</gravity>
+    </link>
+
+    <!-- ======================== IGNITION GAZEBO 6 PLUGINS ======================== -->
+    <plugin filename="ignition-gazebo-joint-state-publisher-system"
+            name="ignition::gazebo::systems::JointStatePublisher">
+    </plugin>
+
+    <plugin filename="MecanumDrive2" name="ignition::gazebo::systems::MecanumDrive2">
+      <chassis_link>chassis</chassis_link>
+      <front_left_joint>front_left_wheel_joint</front_left_joint>
+      <front_right_joint>front_right_wheel_joint</front_right_joint>
+      <rear_left_joint>rear_left_wheel_joint</rear_left_joint>
+      <rear_right_joint>rear_right_wheel_joint</rear_right_joint>
+    </plugin>
+
+    <plugin filename="ignition-gazebo-joint-controller-system"
+            name="ignition::gazebo::systems::JointController">
+      <joint_name>gimbal_yaw_joint</joint_name>
+      <use_force_commands>false</use_force_commands>
+      <p_gain>0.2</p_gain>
+      <i_gain>0.01</i_gain>
+    </plugin>
+
+    <plugin filename="ignition-gazebo-joint-controller-system"
+            name="ignition::gazebo::systems::JointController">
+      <joint_name>gimbal_pitch_joint</joint_name>
+      <use_force_commands>false</use_force_commands>
+      <p_gain>1.0</p_gain>
+      <i_gain>0.01</i_gain>
+    </plugin>
+  </model>
+</sdf>

@@ -1,0 +1,88 @@
+<?xml version='1.0' encoding='utf-8'?>
+<sdf version='1.7'>
+  <world name='default'>
+    <physics name="default_physics" type="ode">
+      <max_step_size>0.01</max_step_size>
+      <real_time_update_rate>100</real_time_update_rate>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="libignition-gazebo-physics-system.so" name="ignition::gazebo::systems::Physics"/>
+    <plugin filename="libignition-gazebo-scene-broadcaster-system.so" name="ignition::gazebo::systems::SceneBroadcaster"/>
+    <plugin filename="libignition-gazebo-user-commands-system.so" name="ignition::gazebo::systems::UserCommands"/>
+    <plugin filename="libignition-gazebo-sensors-system.so" name="ignition::gazebo::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="libignition-gazebo-imu-system.so" name="ignition::gazebo::systems::Imu"/>
+
+    <light type='directional' name='direct_light'>
+      <visualize>false</visualize>
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 12 0 0 0</pose>
+      <diffuse>1.0 1.0 1.0 1</diffuse>
+      <specular>0.4 0.4 0.4 1</specular>
+      <attenuation>
+        <range>500</range>
+        <constant>0.9</constant>
+        <linear>0.01</linear>
+        <quadratic>0.001</quadratic>
+      </attenuation>
+      <direction>-0.1 -0.15 -1</direction>
+    </light>
+
+    <!-- Cropped RMUC 2027 dual-tunnel arena:
+         x in [-5.5, +5.5] (11.0 m), y in [-2.8, +2.0] (4.8 m)
+         - Inner tunnel (0.795 m x 0.259 m + 11.8 deg east ramp): x in [-0.45, +1.65], y in [-0.42, +0.375], beam at x=+0.05
+         - Outer tunnel (0.795 m x 0.242 m + 0.12-0.16 m curbs) : x in [-0.45, +2.25], y in [+0.54, +1.335], beam at x=+1.05 -->
+    <model name='rmuc_tunnel_crop'>
+      <include>
+        <uri>model://rmuc_tunnel_crop</uri>
+      </include>
+      <pose>0.0 0.0 0.0 0 0 0</pose>
+      <static>true</static>
+    </model>
+
+    <!-- Clean 2.0 m perimeter walls enclosing dual-tunnel arena x=[-5.5,+5.5], y=[-0.95,+2.25] -->
+    <model name='crop_walls'>
+      <static>true</static>
+      <link name='walls'>
+        <collision name='wall_north'>
+          <pose>0 2.40 1.0 0 0 0</pose>
+          <geometry><box><size>11.6 0.3 2.2</size></box></geometry>
+        </collision>
+        <visual name='wall_north_v'>
+          <pose>0 2.40 1.0 0 0 0</pose>
+          <geometry><box><size>11.6 0.3 2.2</size></box></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.32 0.32 0.35 1</diffuse></material>
+        </visual>
+        <collision name='wall_south'>
+          <pose>0 -1.10 1.0 0 0 0</pose>
+          <geometry><box><size>11.6 0.3 2.2</size></box></geometry>
+        </collision>
+        <visual name='wall_south_v'>
+          <pose>0 -1.10 1.0 0 0 0</pose>
+          <geometry><box><size>11.6 0.3 2.2</size></box></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.32 0.32 0.35 1</diffuse></material>
+        </visual>
+        <collision name='wall_west'>
+          <pose>-5.65 0.65 1.0 0 0 0</pose>
+          <geometry><box><size>0.3 3.6 2.2</size></box></geometry>
+        </collision>
+        <visual name='wall_west_v'>
+          <pose>-5.65 0.65 1.0 0 0 0</pose>
+          <geometry><box><size>0.3 3.6 2.2</size></box></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.32 0.32 0.35 1</diffuse></material>
+        </visual>
+        <collision name='wall_east'>
+          <pose>5.65 0.65 1.0 0 0 0</pose>
+          <geometry><box><size>0.3 3.6 2.2</size></box></geometry>
+        </collision>
+        <visual name='wall_east_v'>
+          <pose>5.65 0.65 1.0 0 0 0</pose>
+          <geometry><box><size>0.3 3.6 2.2</size></box></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.32 0.32 0.35 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

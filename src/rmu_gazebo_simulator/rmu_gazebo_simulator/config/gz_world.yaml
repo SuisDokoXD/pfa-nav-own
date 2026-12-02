@@ -124,9 +124,9 @@ robots:
   dumbbell:
     - name: "red_standard_robot1"
       color: "red"
-      x_pose: "-4.5"
+      x_pose: "-5.0"
       y_pose: "0.0"
-      z_pose: "0.08"
+      z_pose: "0.05"
       yaw: "0.0"
 
   narrow_maze:
@@ -143,4 +143,12 @@ robots:
       x_pose: "-4.6"
       y_pose: "-0.5"
       z_pose: "0.18"
+      yaw: "0.0"
+
+  rmuc_tunnel_crop:
+    - name: "red_standard_robot1"
+      color: "red"
+      x_pose: "-2.30"
+      y_pose: "-0.08"
+      z_pose: "0.23"
       yaw: "0.0"

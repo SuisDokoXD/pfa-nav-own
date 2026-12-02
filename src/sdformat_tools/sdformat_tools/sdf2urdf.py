@@ -50,7 +50,7 @@ def convert_geometry(in_node, out_doc, out_parent_node):
             elif child.tagName == 'sphere':
                 radius_node = get_child_node_by_tag(child, 'radius')
                 new_sphere_node = create_child_node(out_doc, new_node, 'sphere')
-                new_sphere_node.setAttribute('radius', size_node.firstChild.data)
+                new_sphere_node.setAttribute('radius', radius_node.firstChild.data)
                 return True
     return False
 
@@ -73,12 +73,13 @@ def convert_inertial(in_node, out_doc, out_parent_node):
 def convert_material(in_node, out_doc, out_parent_node):
     diffuse_node = get_child_node_by_tag(in_node, 'diffuse')
     if diffuse_node is not None:
-        new_node = create_child_node(out_doc, out_parent_node, 'material')
-        new_node.setAttribute('name', '')
-        new_color_node = create_child_node(out_doc, new_node, 'color')
-        rgba = diffuse_node.firstChild.data
+        rgba = ' '.join(diffuse_node.firstChild.data.split())
         if len(rgba.split(' ')) == 3:
             rgba = rgba + ' 1.0'
+        mat_name = 'mat_' + rgba.replace(' ', '_').replace('.', 'p')
+        new_node = create_child_node(out_doc, out_parent_node, 'material')
+        new_node.setAttribute('name', mat_name)
+        new_color_node = create_child_node(out_doc, new_node, 'color')
         new_color_node.setAttribute('rgba', rgba)
 
 def convert_visual(in_node, out_doc, out_parent_node):

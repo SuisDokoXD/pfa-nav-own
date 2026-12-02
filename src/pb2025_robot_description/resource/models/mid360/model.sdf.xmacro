@@ -53,12 +53,78 @@
             <min>0.1</min>
             <max>40.0</max>
           </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+          <!-- Exclude GUI-only visuals (visibility_flags=1) so the robot's own opaque STL LiDAR
+               housing and protective cage do not block gpu_lidar rays at r < range.min (0.10 m). -->
+          <visibility_mask>4294967294</visibility_mask>
         </ray>
-        <noise>
-          <type>gaussian</type>
-          <mean>0.0</mean>
-          <stddev>0.01</stddev>
-        </noise>
+      </sensor>
+    </link>
+  </xmacro_define_block>
+
+  <!--xmacro_define_block: livox_optical
+      Zero-offset optical-center Mid-360 sensor block (no duplicate visual mesh, no extra +0.03m shift)
+      for CAD models whose URDF link pose already specifies the official 47mm optical center and whose
+      turret STL already renders the physical Mid-360 housing. -->
+  <xmacro_define_block name="livox_optical" params="link_name sensor_prefix parent pose update_rate samples">
+    <joint name="${sensor_prefix}joint" type="fixed">
+      <pose relative_to="${parent}">${pose}</pose>
+      <parent>${parent}</parent>
+      <child>${link_name}</child>
+    </joint>
+    <link name="${link_name}">
+      <pose relative_to="${sensor_prefix}joint">0 0 0 0 0 0</pose>
+      <gravity>0</gravity>
+      <inertial>
+        <mass>0.005</mass>
+        <xmacro_block name="inertia_cylinder" m="0.005" r="0.04" l="0.04" />
+      </inertial>
+
+      <sensor name="${sensor_prefix}imu" type="imu">
+        <ignition_frame_id>${link_name}</ignition_frame_id>
+        <pose>0 0 0 0 0 0</pose>
+        <always_on>1</always_on>
+        <update_rate>200</update_rate>
+        <visualize>false</visualize>
+      </sensor>
+
+      <sensor name="${sensor_prefix}lidar" type="gpu_lidar">
+        <ignition_frame_id>${link_name}</ignition_frame_id>
+        <pose>0 0 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <visualize>false</visualize>
+        <update_rate>${update_rate}</update_rate>
+        <ray>
+          <scan>
+            <horizontal>
+              <samples>${samples}</samples>
+              <resolution>1.0</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>6.2831852</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>32</samples>
+              <min_angle>-0.12217304764</min_angle>
+              <max_angle>0.90757121104</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.1</min>
+            <max>40.0</max>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+          <!-- Exclude GUI-only visuals (visibility_flags=1) so the robot's own opaque STL LiDAR
+               housing and protective cage do not block gpu_lidar rays at r < range.min (0.10 m). -->
+          <visibility_mask>4294967294</visibility_mask>
+        </ray>
       </sensor>
     </link>
   </xmacro_define_block>

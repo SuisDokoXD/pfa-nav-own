@@ -12,6 +12,7 @@ def launch_setup(context):
     pkg_simulator = get_package_share_directory("rmu_gazebo_simulator")
 
     selected_world = LaunchConfiguration("world").perform(context)
+    robot_model = LaunchConfiguration("robot_model").perform(context)
 
     world_sdf_path = os.path.join(
         pkg_simulator, "resource", "worlds", f"{selected_world}_world.sdf"
@@ -34,6 +35,7 @@ def launch_setup(context):
         ),
         launch_arguments={
             "world": selected_world,
+            "robot_model": robot_model,
         }.items(),
     )
 
@@ -59,6 +61,11 @@ def generate_launch_description():
             "world",
             default_value=default_world,
             description="World name (e.g. rmul_2026, rmuc_2026)",
+        ),
+        DeclareLaunchArgument(
+            "robot_model",
+            default_value="simulation_robot",
+            description="Robot xmacro stem in pb2025_robot_description/resource/xmacro (e.g. simulation_robot, new_sentry_robot)",
         ),
         OpaqueFunction(function=launch_setup),
     ])

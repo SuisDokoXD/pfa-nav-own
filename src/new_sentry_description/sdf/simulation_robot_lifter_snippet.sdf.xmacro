@@ -1,0 +1,104 @@
+<?xml version="1.0"?>
+<!--
+  Reference Ignition Gazebo 6 SDF / XMacro Integration Snippet
+  ============================================================
+  Intended to merge into:
+    src/pb2025_robot_description/resource/xmacro/simulation_robot.sdf.xmacro
+
+  Workflow on Ubuntu ROS2 host:
+    1. Convert URDF to base SDF structure:
+         ign sdf -p new_sentry_local.urdf > new_sentry_base.sdf
+    2. Keep <link> and <joint> blocks from new_sentry_base.sdf, add <gravity>0</gravity>
+       inside <link name="lifter_platform"> (recommended for zero suspension sag),
+       and append the dual Livox Mid-360 blocks & Gazebo plugins below inside <model>.
+-->
+<sdf version="1.7">
+  <xmacro_define_block name="new_sentry_plugins_and_sensors">
+
+    <!-- ==================== 1. Dual Livox Mid-360 on gimbal_yaw ==================== -->
+    <!-- Front-right horizontal Mid-360 (0 deg tilt, optical origin in gimbal_yaw frame) -->
+    <xmacro_block name="livox"
+                  prefix="front_right_"
+                  parent="gimbal_yaw"
+                  pose="0.12715 -0.15817 0.06349 0 0 0"
+                  update_rate="10"
+                  samples="1875"/>
+
+    <!-- Rear-left 30-deg tilted Mid-360 (roll = -0.523599 rad = -30 deg toward +Y left) -->
+    <xmacro_block name="livox"
+                  prefix="rear_left_"
+                  parent="gimbal_yaw"
+                  pose="-0.12027 0.17108 0.05832 -0.523599 0 0"
+                  update_rate="10"
+                  samples="1875"/>
+
+    <!-- ==================== 2. Holonomic Chassis Drive (MecanumDrive2) ==================== -->
+    <plugin filename="ignition-gazebo-mecanum-drive-system"
+            name="ignition::gazebo::systems::MecanumDrive2">
+      <front_left_joint>front_left_wheel_joint</front_left_joint>
+      <front_right_joint>front_right_wheel_joint</front_right_joint>
+      <back_left_joint>rear_left_wheel_joint</back_left_joint>
+      <back_right_joint>rear_right_wheel_joint</back_right_joint>
+      <wheel_separation>0.5680</wheel_separation>
+      <wheelbase>0.5680</wheelbase>
+      <wheel_radius>0.073406</wheel_radius>
+      <min_acceleration>-5.0</min_acceleration>
+      <max_acceleration>5.0</max_acceleration>
+    </plugin>
+
+    <!-- ==================== 3. Lifter Joint Position Controller ==================== -->
+    <!--
+      NOTE: Total robot mass = 28.0 kg; total lifted mass (lifter_platform + gimbal_yaw + gimbal_pitch)
+      is 20.4 kg (~200 N gravity load). Recommended: add <gravity>0</gravity> inside
+      <link name="lifter_platform"> (and optionally gimbal_yaw/gimbal_pitch) for rock-solid zero
+      steady-state sag; PID below also holds full 200 N gravity cleanly.
+      Targets: 0.0 = TOP (normal), -0.19179 = BOTTOM (tunnel), -0.09589 = MIDDLE.
+    -->
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>lifter_joint</joint_name>
+      <p_gain>4000.0</p_gain>
+      <i_gain>120.0</i_gain>
+      <d_gain>260.0</d_gain>
+      <cmd_max>800.0</cmd_max>
+      <cmd_min>-800.0</cmd_min>
+      <initial_position>0.0</initial_position>
+    </plugin>
+
+    <!-- ==================== 4. Gimbal Yaw & Pitch Controllers ==================== -->
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>gimbal_yaw_joint</joint_name>
+      <p_gain>30.0</p_gain>
+      <i_gain>1.0</i_gain>
+      <d_gain>2.2</d_gain>
+      <cmd_max>40.0</cmd_max>
+      <cmd_min>-40.0</cmd_min>
+      <initial_position>0.0</initial_position>
+    </plugin>
+
+    <plugin filename="ignition-gazebo-joint-position-controller-system"
+            name="ignition::gazebo::systems::JointPositionController">
+      <joint_name>gimbal_pitch_joint</joint_name>
+      <p_gain>20.0</p_gain>
+      <i_gain>0.8</i_gain>
+      <d_gain>1.4</d_gain>
+      <cmd_max>30.0</cmd_max>
+      <cmd_min>-30.0</cmd_min>
+      <initial_position>0.0</initial_position>
+    </plugin>
+
+    <!-- ==================== 5. JointStatePublisher (auto TF + lifter feedback) ==================== -->
+    <plugin filename="ignition-gazebo-joint-state-publisher-system"
+            name="ignition::gazebo::systems::JointStatePublisher">
+      <joint_name>front_left_wheel_joint</joint_name>
+      <joint_name>front_right_wheel_joint</joint_name>
+      <joint_name>rear_left_wheel_joint</joint_name>
+      <joint_name>rear_right_wheel_joint</joint_name>
+      <joint_name>lifter_joint</joint_name>
+      <joint_name>gimbal_yaw_joint</joint_name>
+      <joint_name>gimbal_pitch_joint</joint_name>
+    </plugin>
+
+  </xmacro_define_block>
+</sdf>

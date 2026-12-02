@@ -15,7 +15,10 @@
 #ifndef IGN_SIM_POINTCLOUD_TOOL__POINT_CLOUD_CONVERTER_HPP_
 #define IGN_SIM_POINTCLOUD_TOOL__POINT_CLOUD_CONVERTER_HPP_
 
+#include <Eigen/Geometry>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "pcl/point_cloud.h"
 #include "pcl/point_types.h"
@@ -45,19 +48,30 @@ public:
 
 private:
   void lidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg);
+  void extraLidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg);
 
   template <typename T>
   void publishPoints(
     const typename pcl::PointCloud<T>::Ptr & new_pc, const sensor_msgs::msg::PointCloud2 & old_msg);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr extra_pcd_sub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_pub_;
 
   int n_scan_;
   int horizon_scan_;
+  int extra_horizon_scan_;
   float ang_bottom_;
   float ang_res_y_;
+  double extra_max_age_sec_;
   std::string pcd_topic_;
+  std::string extra_pcd_topic_;
+
+  Eigen::Affine3f tf_primary_from_extra_{Eigen::Affine3f::Identity()};
+  std::mutex extra_mtx_;
+  pcl::PointCloud<PointXYZIRT>::Ptr latest_extra_pc_;
+  rclcpp::Time latest_extra_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_extra_pc_{false};
 };
 }  // namespace ign_sim_pointcloud_tool
 
