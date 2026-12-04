@@ -32,7 +32,8 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   this->declare_parameter<int>("extra_horizon_scan", 240);
   this->declare_parameter<float>("ang_bottom", 7.0);
   this->declare_parameter<float>("ang_res_y", 1.0);
-  this->declare_parameter<double>("extra_max_age_sec", 0.05);
+  this->declare_parameter<double>("extra_max_age_sec", 0.02);
+  this->declare_parameter<double>("extra_wait_timeout_sec", 0.06);
 
   pcd_topic_ = this->get_parameter("pcd_topic").as_string();
   extra_pcd_topic_ = this->get_parameter("extra_pcd_topic").as_string();
@@ -42,6 +43,7 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   ang_bottom_ = this->get_parameter("ang_bottom").as_double();
   ang_res_y_ = this->get_parameter("ang_res_y").as_double();
   extra_max_age_sec_ = this->get_parameter("extra_max_age_sec").as_double();
+  extra_wait_timeout_sec_ = this->get_parameter("extra_wait_timeout_sec").as_double();
 
   const auto ext = this->get_parameter("extra_pcd_extrinsic").as_double_array();
   if (ext.size() >= 6) {
@@ -61,13 +63,18 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
     extra_pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
       extra_pcd_topic_, 10,
       std::bind(&PointCloudConverter::extraLidarHandle, this, std::placeholders::_1));
+    pending_flush_timer_ = this->create_wall_timer(
+      std::chrono::milliseconds(10),
+      std::bind(&PointCloudConverter::flushPendingPrimary, this));
     RCLCPP_INFO(
       this->get_logger(),
-      "Merging secondary lidar topic: %s (ext=[%.4f, %.4f, %.4f]) into %s",
+      "Merging secondary lidar topic: %s (ext=[%.4f, %.4f, %.4f], max_age=%.3fs, wait_timeout=%.3fs) into %s",
       extra_pcd_topic_.c_str(),
       tf_primary_from_extra_.translation().x(),
       tf_primary_from_extra_.translation().y(),
       tf_primary_from_extra_.translation().z(),
+      extra_max_age_sec_,
+      extra_wait_timeout_sec_,
       pcd_topic_.c_str());
   }
 
@@ -108,14 +115,65 @@ void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::
     new_point.z = p_primary.z();
     new_point.intensity = 0.0f;
     new_point.ring = static_cast<uint16_t>(row_id);
-    new_point.time = (point_id % h_scan) * 0.1f / static_cast<float>(h_scan);
+    new_point.time = ((point_id % h_scan) + 1) * 0.1f / static_cast<float>(h_scan);
     converted_pc->points.push_back(new_point);
   }
 
-  std::lock_guard<std::mutex> lk(extra_mtx_);
-  latest_extra_pc_ = converted_pc;
-  latest_extra_stamp_ = rclcpp::Time(pc_msg->header.stamp);
-  has_extra_pc_ = true;
+  pcl::PointCloud<PointXYZIRT>::Ptr merged_pc;
+  std_msgs::msg::Header merged_header;
+  {
+    std::lock_guard<std::mutex> lk(sync_mtx_);
+    latest_extra_pc_ = converted_pc;
+    latest_extra_stamp_ = rclcpp::Time(pc_msg->header.stamp);
+    has_extra_pc_ = true;
+
+    // Symmetric pairing: if primary frame of the same sim tick arrived first and is waiting,
+    // immediately merge and publish instead of dropping this tilted scan!
+    if (has_pending_primary_ && pending_primary_pc_) {
+      const double age =
+        std::abs((pending_primary_stamp_ - latest_extra_stamp_).seconds());
+      if (age <= extra_max_age_sec_) {
+        merged_pc = std::move(pending_primary_pc_);
+        merged_header = pending_primary_header_;
+        has_pending_primary_ = false;
+        merged_pc->points.reserve(merged_pc->points.size() + converted_pc->points.size());
+        merged_pc->points.insert(
+          merged_pc->points.end(),
+          converted_pc->points.begin(),
+          converted_pc->points.end());
+      }
+    }
+  }
+
+  if (merged_pc) {
+    publishPoints<PointXYZIRT>(merged_pc, merged_header);
+  }
+}
+
+void PointCloudConverter::flushPendingPrimary()
+{
+  pcl::PointCloud<PointXYZIRT>::Ptr stale_pc;
+  std_msgs::msg::Header stale_header;
+  {
+    std::lock_guard<std::mutex> lk(sync_mtx_);
+    if (has_pending_primary_ && pending_primary_pc_) {
+      const double waited = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - pending_primary_wall_time_).count();
+      if (waited >= extra_wait_timeout_sec_) {
+        stale_pc = std::move(pending_primary_pc_);
+        stale_header = pending_primary_header_;
+        has_pending_primary_ = false;
+      }
+    }
+  }
+
+  if (stale_pc) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 2000,
+      "Secondary lidar '%s' did not arrive within %.0f ms; publishing primary frame alone.",
+      extra_pcd_topic_.c_str(), extra_wait_timeout_sec_ * 1000.0);
+    publishPoints<PointXYZIRT>(stale_pc, stale_header);
+  }
 }
 
 void PointCloudConverter::lidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg)
@@ -150,37 +208,70 @@ void PointCloudConverter::lidarHandle(const sensor_msgs::msg::PointCloud2::Share
       continue;
     }
 
-    new_point.time = (point_id % h_scan) * 0.1f / static_cast<float>(h_scan);
+    new_point.time = ((point_id % h_scan) + 1) * 0.1f / static_cast<float>(h_scan);
     converted_pc->points.push_back(new_point);
   }
 
-  // Merge latest rigidly-mounted secondary LiDAR points into the primary LiDAR frame
+  if (extra_pcd_topic_.empty()) {
+    publishPoints<PointXYZIRT>(converted_pc, pc_msg->header);
+    return;
+  }
+
+  // Symmetric dual-LiDAR pairing: merge immediately if the matching secondary frame is already
+  // cached, otherwise hold primary briefly for extraLidarHandle(T_k) to complete the pair.
+  pcl::PointCloud<PointXYZIRT>::Ptr stale_pc;
+  std_msgs::msg::Header stale_header;
+  pcl::PointCloud<PointXYZIRT>::Ptr merged_pc;
+  std_msgs::msg::Header merged_header;
+  const rclcpp::Time primary_stamp(pc_msg->header.stamp);
   {
-    std::lock_guard<std::mutex> lk(extra_mtx_);
-    if (has_extra_pc_ && latest_extra_pc_) {
-      const double age =
-        std::abs((rclcpp::Time(pc_msg->header.stamp) - latest_extra_stamp_).seconds());
-      if (age <= extra_max_age_sec_) {
-        converted_pc->points.insert(
-          converted_pc->points.end(),
-          latest_extra_pc_->points.begin(),
-          latest_extra_pc_->points.end());
-      }
+    std::lock_guard<std::mutex> lk(sync_mtx_);
+    if (has_pending_primary_ && pending_primary_pc_) {
+      stale_pc = std::move(pending_primary_pc_);
+      stale_header = pending_primary_header_;
+      has_pending_primary_ = false;
+    }
+
+    if (has_extra_pc_ && latest_extra_pc_ &&
+      std::abs((primary_stamp - latest_extra_stamp_).seconds()) <= extra_max_age_sec_)
+    {
+      converted_pc->points.reserve(converted_pc->points.size() + latest_extra_pc_->points.size());
+      converted_pc->points.insert(
+        converted_pc->points.end(),
+        latest_extra_pc_->points.begin(),
+        latest_extra_pc_->points.end());
+      merged_pc = std::move(converted_pc);
+      merged_header = pc_msg->header;
+    } else {
+      pending_primary_pc_ = std::move(converted_pc);
+      pending_primary_header_ = pc_msg->header;
+      pending_primary_stamp_ = primary_stamp;
+      pending_primary_wall_time_ = std::chrono::steady_clock::now();
+      has_pending_primary_ = true;
     }
   }
 
-  publishPoints<PointXYZIRT>(converted_pc, *pc_msg);
+  if (stale_pc) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 2000,
+      "Secondary lidar '%s' missed a frame before next primary scan; flushing previous primary alone.",
+      extra_pcd_topic_.c_str());
+    publishPoints<PointXYZIRT>(stale_pc, stale_header);
+  }
+  if (merged_pc) {
+    publishPoints<PointXYZIRT>(merged_pc, merged_header);
+  }
 }
 
 template <typename T>
 void PointCloudConverter::publishPoints(
-  const typename pcl::PointCloud<T>::Ptr & new_pc, const sensor_msgs::msg::PointCloud2 & old_msg)
+  const typename pcl::PointCloud<T>::Ptr & new_pc, const std_msgs::msg::Header & header)
 {
   new_pc->is_dense = false;
 
   sensor_msgs::msg::PointCloud2 pc_new_msg;
   pcl::toROSMsg(*new_pc, pc_new_msg);
-  pc_new_msg.header = old_msg.header;
+  pc_new_msg.header = header;
 
   pcd_pub_->publish(pc_new_msg);
 }

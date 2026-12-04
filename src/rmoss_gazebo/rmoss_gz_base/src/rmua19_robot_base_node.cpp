@@ -66,10 +66,15 @@ Rmua19RobotBaseNode::Rmua19RobotBaseNode(const rclcpp::NodeOptions & options)
     node_, gimbal_vel_actuator_, gz_gimbal_imu_->get_position_sensor());
   shooter_controller_ = std::make_shared<rmoss_gz_base::ShooterController>(
     node_, shoot_actuator_, "small_shooter_controller");
-  // odometry
+  // odometry (always subscribe for chassis yaw-rate feedforward into gimbal_controller;
+  // only publish ROS /odom when use_odometry is enabled)
+  gz_chassis_odometry_ = std::make_shared<rmoss_gz_base::IgnOdometry>(
+    node_, gz_node_, "/" + robot_name + "/odometry");
+  gz_chassis_odometry_->get_odometry_sensor()->add_callback(
+    [this](const nav_msgs::msg::Odometry & odom, const rclcpp::Time & /*stamp*/) {
+      gimbal_controller_->set_chassis_yaw_rate(odom.twist.twist.angular.z);
+    });
   if (use_odometry) {
-    gz_chassis_odometry_ = std::make_shared<rmoss_gz_base::IgnOdometry>(
-      node_, gz_node_, "/" + robot_name + "/odometry");
     odometry_publisher_ = std::make_shared<rmoss_gz_base::OdometryPublisher>(
       node_, gz_chassis_odometry_->get_odometry_sensor());
   }
@@ -87,9 +92,7 @@ Rmua19RobotBaseNode::Rmua19RobotBaseNode(const rclcpp::NodeOptions & options)
   shoot_actuator_->enable(true);
   gz_gimbal_encoder_->enable(true);
   gz_gimbal_imu_->enable(true);
-  if (use_odometry) {
-    gz_chassis_odometry_->enable(true);
-  }
+  gz_chassis_odometry_->enable(true);
 }
 
 void Rmua19RobotBaseNode::robot_status_cb(

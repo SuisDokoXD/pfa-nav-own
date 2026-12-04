@@ -31,15 +31,17 @@ GimbalController::GimbalController(
   // parameter
   declare_pid_parameter(node_, controller_name + ".pitch_pid");
   declare_pid_parameter(node_, controller_name + ".yaw_pid");
+  node_->declare_parameter(controller_name + ".yaw_ff_gain", 0.0);
   get_pid_parameter(node_, controller_name + ".pitch_pid", picth_pid_param_);
   get_pid_parameter(node_, controller_name + ".yaw_pid", yaw_pid_param_);
+  node_->get_parameter(controller_name + ".yaw_ff_gain", yaw_ff_gain_);
   set_pitch_pid(picth_pid_param_);
   set_yaw_pid(yaw_pid_param_);
   // sensor callback
   gimbal_pos_sensor->add_callback(
     [this](const rmoss_interfaces::msg::Gimbal & data, const rclcpp::Time & /*stamp*/) {
-      cur_yaw_ = data.yaw;
-      cur_pitch_ = data.pitch;
+      cur_yaw_.store(data.yaw, std::memory_order_relaxed);
+      cur_pitch_.store(data.pitch, std::memory_order_relaxed);
     });
   // ros pub and sub
   using namespace std::placeholders;
@@ -68,11 +70,13 @@ void GimbalController::update()
 {
   rmoss_interfaces::msg::Gimbal cmd;
   // pid for pitch
-  double pitch_err = cur_pitch_ - target_pitch_;
+  double pitch_err = cur_pitch_.load(std::memory_order_relaxed) - target_pitch_;
   cmd.pitch = picth_pid_.Update(pitch_err, pid_period_);
-  // pid for yaw
-  double yaw_err = cur_yaw_ - target_yaw_;
-  cmd.yaw = yaw_pid_.Update(yaw_err, pid_period_);
+  // pid + chassis yaw-rate feedforward for yaw (decouples gimbal from chassis spin & impacts)
+  double yaw_err = cur_yaw_.load(std::memory_order_relaxed) - target_yaw_;
+  double yaw_cmd = yaw_pid_.Update(yaw_err, pid_period_) -
+    yaw_ff_gain_ * chassis_wz_.load(std::memory_order_relaxed);
+  cmd.yaw = std::clamp(yaw_cmd, yaw_pid_param_.cmdmin, yaw_pid_param_.cmdmax);
   // set CMD
   gimbal_vel_actuator_->set(cmd);
 }
@@ -80,8 +84,8 @@ void GimbalController::update()
 void GimbalController::gimbal_state_timer_cb()
 {
   rmoss_interfaces::msg::Gimbal gimbal_pos;
-  gimbal_pos.pitch = cur_pitch_;
-  gimbal_pos.yaw = cur_yaw_;
+  gimbal_pos.pitch = cur_pitch_.load(std::memory_order_relaxed);
+  gimbal_pos.yaw = cur_yaw_.load(std::memory_order_relaxed);
   rmoss_gimbal_state_pub_->publish(gimbal_pos);
 }
 
@@ -110,7 +114,7 @@ void GimbalController::gimbal_cb(const rmoss_interfaces::msg::GimbalCmd::SharedP
   if (msg->pitch_type == msg->ABSOLUTE_ANGLE) {
     target_pitch_ = msg->position.pitch;
   } else if (msg->pitch_type == msg->RELATIVE_ANGLE) {
-    target_pitch_ = cur_pitch_ + msg->position.pitch;
+    target_pitch_ = cur_pitch_.load(std::memory_order_relaxed) + msg->position.pitch;
   } else {
     RCLCPP_WARN(node_->get_logger(), "pitch cmd type[%d] isn't supported!", msg->pitch_type);
   }
@@ -121,7 +125,7 @@ void GimbalController::gimbal_cb(const rmoss_interfaces::msg::GimbalCmd::SharedP
   if (msg->yaw_type == msg->ABSOLUTE_ANGLE) {
     target_yaw_ = msg->position.yaw;
   } else if (msg->yaw_type == msg->RELATIVE_ANGLE) {
-    target_yaw_ = cur_yaw_ + msg->position.yaw;
+    target_yaw_ = cur_yaw_.load(std::memory_order_relaxed) + msg->position.yaw;
   } else {
     RCLCPP_WARN(node_->get_logger(), "yaw cmd type[%d] isn't supported!", msg->yaw_type);
   }
@@ -129,15 +133,22 @@ void GimbalController::gimbal_cb(const rmoss_interfaces::msg::GimbalCmd::SharedP
 
 void GimbalController::set_yaw_pid(struct PidParam pid_param)
 {
+  yaw_pid_param_ = pid_param;
   yaw_pid_.Init(
     pid_param.p, pid_param.i, pid_param.d, pid_param.imax,
     pid_param.imin, pid_param.cmdmax, pid_param.cmdmin, pid_param.offset);
 }
 void GimbalController::set_pitch_pid(struct PidParam pid_param)
 {
+  picth_pid_param_ = pid_param;
   picth_pid_.Init(
     pid_param.p, pid_param.i, pid_param.d, pid_param.imax,
     pid_param.imin, pid_param.cmdmax, pid_param.cmdmin, pid_param.offset);
+}
+
+void GimbalController::set_chassis_yaw_rate(double wz)
+{
+  chassis_wz_.store(wz, std::memory_order_relaxed);
 }
 
 void GimbalController::reset()

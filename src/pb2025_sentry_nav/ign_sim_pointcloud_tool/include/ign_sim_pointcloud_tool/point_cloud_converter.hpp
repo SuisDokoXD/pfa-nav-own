@@ -16,6 +16,7 @@
 #define IGN_SIM_POINTCLOUD_TOOL__POINT_CLOUD_CONVERTER_HPP_
 
 #include <Eigen/Geometry>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "pcl_conversions/pcl_conversions.h"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/header.hpp"
 
 struct PointXYZIRT
 {
@@ -49,14 +51,16 @@ public:
 private:
   void lidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg);
   void extraLidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg);
+  void flushPendingPrimary();
 
   template <typename T>
   void publishPoints(
-    const typename pcl::PointCloud<T>::Ptr & new_pc, const sensor_msgs::msg::PointCloud2 & old_msg);
+    const typename pcl::PointCloud<T>::Ptr & new_pc, const std_msgs::msg::Header & header);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr extra_pcd_sub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_pub_;
+  rclcpp::TimerBase::SharedPtr pending_flush_timer_;
 
   int n_scan_;
   int horizon_scan_;
@@ -64,11 +68,17 @@ private:
   float ang_bottom_;
   float ang_res_y_;
   double extra_max_age_sec_;
+  double extra_wait_timeout_sec_;
   std::string pcd_topic_;
   std::string extra_pcd_topic_;
 
   Eigen::Affine3f tf_primary_from_extra_{Eigen::Affine3f::Identity()};
-  std::mutex extra_mtx_;
+  std::mutex sync_mtx_;
+  pcl::PointCloud<PointXYZIRT>::Ptr pending_primary_pc_;
+  std_msgs::msg::Header pending_primary_header_;
+  rclcpp::Time pending_primary_stamp_{0, 0, RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point pending_primary_wall_time_;
+  bool has_pending_primary_{false};
   pcl::PointCloud<PointXYZIRT>::Ptr latest_extra_pc_;
   rclcpp::Time latest_extra_stamp_{0, 0, RCL_ROS_TIME};
   bool has_extra_pc_{false};

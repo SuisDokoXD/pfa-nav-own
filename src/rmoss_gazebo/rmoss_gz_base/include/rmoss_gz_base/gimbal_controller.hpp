@@ -15,6 +15,7 @@
 #ifndef RMOSS_GZ_BASE__GIMBAL_CONTROLLER_HPP_
 #define RMOSS_GZ_BASE__GIMBAL_CONTROLLER_HPP_
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -41,6 +42,7 @@ public:
 public:
   void set_yaw_pid(struct PidParam pid_param);
   void set_pitch_pid(struct PidParam pid_param);
+  void set_chassis_yaw_rate(double wz);
   // set gimbal's motor limit (TODO)
   // void set_yaw_motor_limit(double min, double max) {}
   // void set_pitch_motor_limit(double min, double max) {}
@@ -66,8 +68,10 @@ private:
   // target data
   double target_pitch_{0};
   double target_yaw_{0};
-  double cur_pitch_{0};
-  double cur_yaw_{0};
+  std::atomic<double> cur_pitch_{0.0};
+  std::atomic<double> cur_yaw_{0.0};
+  std::atomic<double> chassis_wz_{0.0};
+  double yaw_ff_gain_{0.0};
   // pid and pid parameter
   PidParam picth_pid_param_;
   PidParam yaw_pid_param_;
