@@ -15,6 +15,9 @@
 #ifndef PB_NAV2_PLUGINS__LAYERS__INTENSITY_VOXEL_LAYER_HPP_
 #define PB_NAV2_PLUGINS__LAYERS__INTENSITY_VOXEL_LAYER_HPP_
 
+#include <utility>
+#include <vector>
+
 #include "laser_geometry/laser_geometry.hpp"
 #include "message_filters/subscriber.h"
 #include "nav2_costmap_2d/layer.hpp"
@@ -47,6 +50,8 @@ public:
   virtual void updateBounds(
     double robot_x, double robot_y, double robot_yaw, double * min_x, double * min_y,
     double * max_x, double * max_y);
+  virtual void updateCosts(
+    nav2_costmap_2d::Costmap2D & master_grid, int min_i, int min_j, int max_i, int max_j);
 
   void updateOrigin(double new_origin_x, double new_origin_y);
   bool isDiscretized() { return true; }
@@ -62,6 +67,8 @@ protected:
 
 private:
   bool publish_voxel_;
+  bool clear_negative_intensity_{false};
+  std::vector<std::pair<unsigned int, unsigned int>> cleared_cells_;
   rclcpp::Publisher<nav2_msgs::msg::VoxelGrid>::SharedPtr voxel_pub_;
   nav2_voxel_grid::VoxelGrid voxel_grid_;
   double z_resolution_, origin_z_;

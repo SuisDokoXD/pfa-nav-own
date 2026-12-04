@@ -304,6 +304,7 @@ void ClearanceGrid::classify(
         ((now_sec - col->last_ground_stamp) <= params_.ground_memory_time);
       col->is_traversable_ground = false;
       col->is_step_obstacle = false;
+      col->hard_reason = 0;
       col->has_overhead = false;
       col->overhead_thick = false;
       col->cluster0_thick = false;
@@ -320,28 +321,38 @@ void ClearanceGrid::classify(
           col->bins.end());
       }
 
-      // Prune stale vertical Z-drift ghost tail clinging just beneath actively-scanned fresh hits:
-      // During lifter strokes or slopes, Point-LIO odom Z can oscillate by +/-5 cm within
-      // decay_time, leaving older bins (age > 0.35 s) smeared below the fresh surface and falsely
-      // dragging cluster0_min_z into the floor-obstacle band. Separate lower ground clusters
-      // (> 0.12 m below fresh_min_z) and all fresh floor-band hits remain untouched.
+      // Prune stale vertical Z-drift ghost tails clinging just beneath or above actively-scanned
+      // fresh hits: during lifter strokes or slopes, Point-LIO odom Z can shift +/-5..15 cm within
+      // decay_time, leaving older bins (age > 0.35..0.40 s) smeared below/above the fresh surface
+      // and falsely triggering cluster0_thick or sub-beam ovhL obstacles. Genuine overhead beams
+      // (>= 0.21 m above floor) and live walls (thick fresh bins) remain untouched.
       if (!frozen_ && col->bins.size() >= 2) {
         double fresh_min_z = std::numeric_limits<double>::infinity();
+        double fresh_max_z = -std::numeric_limits<double>::infinity();
         uint32_t fresh_pts = 0;
         for (const auto & bin : col->bins) {
           if ((now_sec - bin.last_stamp) <= 0.25) {
             fresh_min_z = std::min(fresh_min_z, bin.min_z);
+            fresh_max_z = std::max(fresh_max_z, bin.max_z);
             fresh_pts += bin.count;
           }
         }
-        if (fresh_pts >= 2 && std::isfinite(fresh_min_z)) {
+        if (fresh_pts >= 2 && std::isfinite(fresh_min_z) && std::isfinite(fresh_max_z)) {
+          const bool fresh_is_thin_surface = (fresh_max_z - fresh_min_z) <= 0.08;
           col->bins.erase(
             std::remove_if(
               col->bins.begin(), col->bins.end(),
               [&](const ZBin & bin) {
                 const double age = now_sec - bin.last_stamp;
-                return age > 0.35 && bin.max_z < fresh_min_z &&
-                       (fresh_min_z - bin.min_z) <= 0.17;
+                if (age > 0.35 && bin.max_z < fresh_min_z && (fresh_min_z - bin.min_z) <= 0.17) {
+                  return true;
+                }
+                if (fresh_is_thin_surface && age > 0.40 && bin.min_z > fresh_max_z &&
+                    (bin.max_z - fresh_max_z) <= 0.16)
+                {
+                  return true;
+                }
+                return false;
               }),
             col->bins.end());
         }
@@ -384,6 +395,7 @@ void ClearanceGrid::classify(
         // (e.g. z in [0.544, 2.50] with no floor points in this exact cell). Defer final verdict
         // to Pass 2 where neighboring ground height is known!
         col->cluster0_thick = true;
+        col->hard_reason = 1;
         col->surface_z = ground_cluster.min_z;
         col->classification = CellClass::HARD_OBSTACLE;
         continue;
@@ -430,6 +442,20 @@ void ClearanceGrid::classify(
 
     const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
     const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
+    const double dis_robot_2a = std::hypot(cx - robot_x_, cy - robot_y_);
+
+    // Already-confirmed LOW_CLEARANCE beam with thin hits hovering above its own remembered lower
+    // floor (e.g. viewed downhill from an elevated highland): route straight to Pass 2B so it
+    // preserves LOW_CLEARANCE instead of falling through Pass 2A as flat ground.
+    const double h_req_low_2a = std::max(
+      0.18, params_.robot_height_low + params_.clearance_margin_low - 0.035);
+    if (col->confirmed_low_clearance && col->has_ground_memory &&
+        (col->cluster0_min_z - col->last_ground_z) >= h_req_low_2a)
+    {
+      col->is_step_obstacle = true;
+      col->hard_reason = 3;
+      continue;
+    }
 
     plane_samples.clear();
     plane_samples.push_back({cx, cy, col->surface_z});
@@ -445,6 +471,13 @@ void ClearanceGrid::classify(
     // blinds step detection!
     const int r_step = (res < 0.14) ? 2 : 1;
     const int r_step_sq = r_step * r_step;
+    // Only trust ground-memory step checks inside the close horizontal LiDAR floor blind spot
+    // (<= 3.5 m) for genuinely raised candidates (> base_z_ + max_step_height) against recent
+    // (<= 8 s) floor memory anchored to current base_z_! This keeps blind-spot curbs & beams sharp
+    // while completely eliminating far-field / sparse-ray Z-drift red-sea explosions!
+    const bool allow_mem_step =
+      !pose_initialized_ ||
+      (dis_robot_2a <= 3.5 && (col->surface_z - base_z_) > params_.max_step_height);
 
     for (int dy = -r_step; dy <= r_step; ++dy) {
       for (int dx = -r_step; dx <= r_step; ++dx) {
@@ -466,6 +499,16 @@ void ClearanceGrid::classify(
           (nb->last_ground_z < nb->surface_z - params_.max_step_height) &&
           (std::abs(nb->last_ground_z - base_z_) <= params_.max_step_height);
         const bool nb_is_live = nb->has_ground && !nb_mem_floor_below_slab;
+        if (!nb_is_live) {
+          if (!allow_mem_step || (now_sec - nb->last_ground_stamp) > 20.0) {
+            continue;
+          }
+          if (pose_initialized_ &&
+              std::abs(nb->last_ground_z - base_z_) > params_.max_step_height)
+          {
+            continue;
+          }
+        }
         const double nb_z = nb_is_live ? nb->surface_z : nb->last_ground_z;
         const double signed_dz = col->surface_z - nb_z;
         const double dz = std::abs(signed_dz);
@@ -497,20 +540,12 @@ void ClearanceGrid::classify(
       }
     }
 
-    // Only suppress memory-only step comparisons when the column lies flush on the robot's
-    // current standing floor elevation (|surface_z - base_z_| <= max_step_height) with >= 2 live
-    // smooth 8-neighbors: this prevents upward odometry Z drift against older ground_memory cells
-    // from flagging flat open road patches as step obstacles, while still catching genuine raised
-    // curbs (>= max_step_height above base_z_) next to blind-spot remembered road!
-    const bool flush_with_current_floor =
-      pose_initialized_ && (live_smooth_neighbors >= 2) &&
-      (std::abs(col->surface_z - base_z_) <= params_.max_step_height);
     const bool step_from_live = live_extreme_step_detected || live_sharp_step_neighbors >= 2;
     const bool step_from_mem =
-      !flush_with_current_floor &&
-      (mem_extreme_step_detected || mem_sharp_step_neighbors >= 2);
+      allow_mem_step && (mem_extreme_step_detected || mem_sharp_step_neighbors >= 2);
     if (step_from_live || step_from_mem) {
       col->is_step_obstacle = true;
+      col->hard_reason = step_from_live ? 2 : 3;
       continue;
     }
 
@@ -526,47 +561,134 @@ void ClearanceGrid::classify(
     col->slope_rad = local_slope_rad;
 
     if (plane_ok && local_slope_rad > max_slope_rad) {
+      col->hard_reason = 5;
       col->classification = CellClass::HARD_OBSTACLE;
       continue;
     }
 
     // Disconnected elevated slab / FOV-clipped wall-top guard inside the close floor blind spot:
-    // When a thin elevated cluster (e.g. a 0.24..0.26 m gantry beam or FOV-clipped 0.36 m side wall
-    // top) sits >= 0.18 m above the robot's standing plane (base_z_) with flat local slope (< 8 deg)
-    // and NO descending ramp / ground continuity toward the robot across [0.15..0.85 m], it is NOT
-    // a flat continuation of the robot's floor -> mark is_step_obstacle so Pass 2B resolves it as
-    // LOW_CLEARANCE (floating beam) or HARD_OBSTACLE (solid wall/curb)!
-    const double dis_robot_2a = std::hypot(cx - robot_x_, cy - robot_y_);
+    // Catch narrow floating gantry beams (0.20..0.35 m deep) or FOV-clipped solid wall/cliff tops
+    // sitting >= 0.18 m above base_z_, while NEVER turning wide flat highland/midfield terraces
+    // behind tunnel walls or continuous uphill ramps into false step obstacles!
     const bool above_lowered_lidar =
       lidar_z_offset_ > 0.0 && lidar_z_offset_ < 0.26 &&
       col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.005;
-    if (pose_initialized_ && dis_robot_2a <= 3.5 &&
+    const bool same_elev_ground_mem =
+      col->has_ground_memory &&
+      std::abs(col->surface_z - col->last_ground_z) <= params_.max_step_height;
+    if (pose_initialized_ && dis_robot_2a <= 3.5 && !same_elev_ground_mem &&
         (col->cluster0_min_z - base_z_) >= 0.18 &&
         (local_slope_rad < (18.0 * kPi / 180.0) || above_lowered_lidar))
     {
-      bool has_descending_ramp_toward_robot = false;
-      if (dis_robot_2a > 0.25) {
+      bool is_legit_elevated_terrain = false;
+
+      // 1) Wide 2D smooth terrace / ramp interior check (outside direct overhead blind spot
+      //    r > 0.85 m): a cliff edge (y_span <= 3), thin wall top (1-2 cells), or 0.20..0.35 m
+      //    gantry beam (2-3 cells) cannot fill a >= 4x4 smooth 2D patch (smooth_5x5 >= 15) at the
+      //    candidate's own local slope, whereas wide highland/midfield interiors & ramps do.
+      if (dis_robot_2a > 0.85) {
+        const double terrace_tan =
+          std::tan(std::min(max_slope_rad, local_slope_rad + 10.0 * kPi / 180.0));
+        int smooth_5x5 = 0;
+        int min_dx = 0, max_dx = 0, min_dy = 0, max_dy = 0;
+        for (int dy = -2; dy <= 2; ++dy) {
+          for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            const Column * nb = findColumn(col->world_ix + dx, col->world_iy + dy);
+            if (!nb) {
+              continue;
+            }
+            const double dd = res * std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+            const double allow = std::min(
+              std::max(params_.max_step_height, dd * std::tan(max_slope_rad) + 0.025),
+              dd * terrace_tan + 0.03);
+            if (nb->has_ground && !nb->cluster0_thick &&
+                std::abs(col->surface_z - nb->surface_z) <= allow)
+            {
+              smooth_5x5++;
+              min_dx = std::min(min_dx, dx);
+              max_dx = std::max(max_dx, dx);
+              min_dy = std::min(min_dy, dy);
+              max_dy = std::max(max_dy, dy);
+            } else if ((nb->has_ground && nb->surface_z > col->surface_z + allow) ||
+                       (nb->cluster0_thick && nb->cluster0_min_z >= col->surface_z - 0.04))
+            {
+              // A higher curb or wall standing on top of this terrace is NOT a drop-off/cliff edge
+              min_dx = std::min(min_dx, dx);
+              max_dx = std::max(max_dx, dx);
+              min_dy = std::min(min_dy, dy);
+              max_dy = std::max(max_dy, dy);
+            }
+          }
+        }
+        if (smooth_5x5 >= 12 && (max_dx - min_dx + 1) >= 4 && (max_dy - min_dy + 1) >= 4) {
+          is_legit_elevated_terrain = true;
+        }
+      }
+
+      // 2) Probe toward robot for EITHER a genuinely continuous step-by-step descending ramp
+      //    (never leaping over a > 0.25 m blind gap or a > max_step_height vertical cliff drop!)
+      //    OR an intervening solid floor-standing wall separating the robot from a highland behind it.
+      if (!is_legit_elevated_terrain && dis_robot_2a > 0.25) {
         const double ux = (robot_x_ - cx) / dis_robot_2a;
         const double uy = (robot_y_ - cy) / dis_robot_2a;
-        const double max_probe = std::min(0.85, dis_robot_2a - 0.30);
-        for (double d = 0.15; d <= max_probe; d += res) {
+        const double max_probe = std::min(2.2, dis_robot_2a - 0.25);
+        double prev_z = col->surface_z;
+        double prev_d = 0.0;
+        bool ramp_continuous = true;
+        for (double d = 0.10; d <= max_probe; d += res) {
           const int px = worldToGrid(cx + d * ux);
           const int py = worldToGrid(cy + d * uy);
           const Column * nb = findColumn(px, py);
-          if (!nb || !nb->has_ground) {
+          if (!nb) {
+            if ((d - prev_d) > 0.25) {
+              ramp_continuous = false;
+            }
             continue;
           }
-          // A real ramp descending toward base_z_ has lower ground cells strictly between
-          // base_z_ - 0.05 and col->surface_z - 0.035 (never a vertical drop > max_step_height).
-          const double drop = col->surface_z - nb->surface_z;
-          if (drop >= 0.035 && drop <= (d * std::tan(max_slope_rad) + 0.04)) {
-            has_descending_ramp_toward_robot = true;
+          // Solid floor-standing wall between robot and this elevated flat surface: it is terrain
+          // on the far side of the wall (e.g. highland next to a tunnel), not a floating beam!
+          if (dis_robot_2a > 0.85 && nb->cluster0_thick &&
+              nb->cluster0_min_z < base_z_ + h_req_low_2a)
+          {
+            is_legit_elevated_terrain = true;
             break;
+          }
+          if (!ramp_continuous) {
+            continue;
+          }
+          if (!nb->has_ground) {
+            if ((d - prev_d) > 0.25) {
+              ramp_continuous = false;
+            }
+            continue;
+          }
+          const double step_dd = std::max(res, d - prev_d);
+          const double step_drop = prev_z - nb->surface_z;
+          const double max_step_drop =
+            std::max(params_.max_step_height, step_dd * std::tan(max_slope_rad) + 0.025);
+          if (step_drop > max_step_drop || (d - prev_d) > 0.25) {
+            // Vertical cliff drop or wide blind-spot discontinuity -> NOT a continuous ramp!
+            ramp_continuous = false;
+            continue;
+          }
+          if (step_drop >= -0.04) {
+            prev_z = nb->surface_z;
+            prev_d = d;
+            const double total_drop = col->surface_z - prev_z;
+            if (total_drop >= 0.045 && total_drop <= (d * std::tan(max_slope_rad) + 0.04)) {
+              is_legit_elevated_terrain = true;
+              break;
+            }
           }
         }
       }
-      if (!has_descending_ramp_toward_robot) {
+
+      if (!is_legit_elevated_terrain) {
         col->is_step_obstacle = true;
+        col->hard_reason = 4;
         continue;
       }
     }
@@ -601,14 +723,82 @@ void ClearanceGrid::classify(
 
       // User-annotated prior-map tunnel cell (map-agnostic grid mask painted by operator):
       // Inside a painted tunnel cell, any obstacle whose lowest points sit >= h_req_low_eff above
-      // the local floor is guaranteed to be the tunnel's own overhead beam/roof (NEVER a
+      // the local tunnel floor is guaranteed to be the tunnel's own overhead beam/roof (NEVER a
       // floor-standing wall!), while genuine floor-band blockers (< h_req_low_eff, e.g. side walls
       // or enemy robots inside the tunnel) still fall through as HARD_OBSTACLE!
       if (is_tunnel_mask_cell && is_tunnel_mask_cell(cell_cx, cell_cy)) {
-        const double floor_z =
+        double floor_z =
           col->has_ground_memory ? std::min(base_z_, col->last_ground_z) : base_z_;
-        const double clearance = col->cluster0_min_z - floor_z;
+        double clearance = col->cluster0_min_z - floor_z;
+
+        // Sunken tunnel viewed downhill from a higher highland (base_z_ > tunnel floor):
+        // expand ring-by-ring up to 2.0 m to find the CLOSEST unobstructed live/remembered
+        // traversable ground strictly below floor_z (taking max_z at that closest ring so an
+        // obstacle standing on an elevated ramp never borrows a lower pit beyond the ramp!).
+        if (clearance < h_req_low_eff) {
+          const int max_r = std::max(3, static_cast<int>(std::ceil(2.0 / res)));
+          auto hasFloorWallBetween = [&](int dx, int dy) -> bool {
+            const int steps = std::max(std::abs(dx), std::abs(dy));
+            const double wall_ceiling = col->cluster0_min_z - 0.05;
+            for (int k = 1; k < steps; ++k) {
+              const int mx = col->world_ix + static_cast<int>(std::lround(
+                static_cast<double>(dx * k) / static_cast<double>(steps)));
+              const int my = col->world_iy + static_cast<int>(std::lround(
+                static_cast<double>(dy * k) / static_cast<double>(steps)));
+              const Column * mid = findColumn(mx, my);
+              if (mid && mid->active && mid->cluster0_min_z < wall_ceiling &&
+                  (mid->classification == CellClass::HARD_OBSTACLE || mid->cluster0_thick))
+              {
+                return true;
+              }
+            }
+            return false;
+          };
+          for (int r = 1; r <= max_r; ++r) {
+            double ring_max_z = -std::numeric_limits<double>::infinity();
+            bool ring_found = false;
+            for (int dy = -r; dy <= r; ++dy) {
+              for (int dx = -r; dx <= r; ++dx) {
+                if (std::max(std::abs(dx), std::abs(dy)) != r) {
+                  continue;
+                }
+                const Column * nb = findColumn(col->world_ix + dx, col->world_iy + dy);
+                if (!nb || (!nb->is_traversable_ground && !nb->has_ground_memory)) {
+                  continue;
+                }
+                const double nb_z = nb->is_traversable_ground ? nb->surface_z : nb->last_ground_z;
+                if (nb_z >= col->cluster0_min_z - 0.03) {
+                  continue;
+                }
+                if (hasFloorWallBetween(dx, dy)) {
+                  continue;
+                }
+                if (nb_z > ring_max_z) {
+                  ring_max_z = nb_z;
+                  ring_found = true;
+                }
+              }
+            }
+            if (ring_found) {
+              if (ring_max_z < floor_z) {
+                floor_z = ring_max_z;
+                clearance = col->cluster0_min_z - floor_z;
+              }
+              break;
+            }
+          }
+        }
+
         if (clearance >= h_req_low_eff) {
+          // Beyond close-range wall-base visibility (> max_suspended_overhead_range), emit UNKNOWN
+          // instead of LOW_CLEARANCE: keeps static white tunnels open for global planning while
+          // NEVER letting clear_negative_intensity erase an accidentally over-painted black side wall!
+          if (params_.max_suspended_overhead_range > 0.0 &&
+              dis_robot > params_.max_suspended_overhead_range)
+          {
+            col->classification = CellClass::UNKNOWN;
+            return true;
+          }
           col->surface_z = floor_z;
           col->has_overhead = true;
           col->overhead_min_z = col->cluster0_min_z;
@@ -764,6 +954,7 @@ void ClearanceGrid::classify(
           }
           const bool floor_band_wall =
             (ray_col->cluster0_min_z < base_z_ + h_req_low_eff) &&
+            (ray_col->cluster0_min_z < col->cluster0_min_z - 0.05) &&
             (ray_col->classification == CellClass::HARD_OBSTACLE ||
              ray_col->is_step_obstacle || ray_col->cluster0_thick);
           if (floor_band_wall) {
@@ -924,7 +1115,8 @@ void ClearanceGrid::classify(
           std::tan(std::abs(params_.lidar_min_vert_angle_deg) * kPi / 180.0);
         const double z_ray_min = z_lidar - dis_robot * min_ray_tan;
         if (col->cluster0_min_z > z_ray_min + 0.02) {
-          double local_floor_z = base_z_;
+          double adj_live_max_z = -std::numeric_limits<double>::infinity();
+          bool has_adj_live_ground = false;
           bool curb_on_higher_terrace = false;
           for (int dy = -2; dy <= 2 && !curb_on_higher_terrace; ++dy) {
             for (int dx = -2; dx <= 2; ++dx) {
@@ -978,17 +1170,18 @@ void ClearanceGrid::classify(
                   curb_on_higher_terrace = true;
                   break;
                 }
-                if (adj->is_traversable_ground && adj_z > local_floor_z) {
-                  local_floor_z = adj_z;
+                if (adj->is_traversable_ground && adj_z > adj_live_max_z) {
+                  adj_live_max_z = adj_z;
+                  has_adj_live_ground = true;
                 }
               }
             }
           }
-          const double clearance = col->cluster0_min_z - local_floor_z;
-          if (!curb_on_higher_terrace && clearance >= h_req_low_eff && clearance < h_req_high) {
+          if (!curb_on_higher_terrace) {
             const double ux = (cell_cx - robot_x_) / dis_robot;
             const double uy = (cell_cy - robot_y_) / dis_robot;
             bool ray_passed_underneath = false;
+            double passed_floor_z = has_adj_live_ground ? adj_live_max_z : base_z_;
             const double s_start = dis_robot + std::max(0.20, 2.0 * res);
             const double s_end = std::min(dis_robot + 5.0, params_.grid_radius - res);
             for (double s = s_start; s <= s_end; s += res) {
@@ -1019,17 +1212,29 @@ void ClearanceGrid::classify(
               if (z_ray_at_col <= col->cluster0_min_z - 0.025 &&
                   z_ray_at_col >= z_ray_min - 0.025)
               {
-                ray_passed_underneath = true;
-                break;
+                // When viewing downhill from a higher highland into a sunken tunnel (where the
+                // ramp crest occludes floor immediately in front of the beam), anchor clearance
+                // against the actual lower live tunnel floor that the ray just passed under the
+                // beam to hit (never against the robot's own +0.20 m highland base_z_!).
+                const double ref_z = has_adj_live_ground
+                  ? adj_live_max_z
+                  : (behind->is_traversable_ground ? std::min(base_z_, behind->surface_z) : base_z_);
+                const double ray_clearance = col->cluster0_min_z - ref_z;
+                if (ray_clearance >= h_req_low_eff && ray_clearance < h_req_high) {
+                  passed_floor_z = ref_z;
+                  ray_passed_underneath = true;
+                  break;
+                }
               }
-              if (behind->active && behind->cluster0_min_z < base_z_ + h_req_low_eff &&
+              if (behind->active &&
+                  behind->cluster0_min_z < std::min(base_z_ + h_req_low_eff, col->cluster0_min_z - 0.05) &&
                   (behind->classification == CellClass::HARD_OBSTACLE || behind->cluster0_thick))
               {
                 break;
               }
             }
             if (ray_passed_underneath) {
-              col->surface_z = local_floor_z;
+              col->surface_z = passed_floor_z;
               col->has_overhead = true;
               col->overhead_min_z = col->cluster0_min_z;
               col->classification = CellClass::LOW_CLEARANCE;
@@ -1254,6 +1459,7 @@ void ClearanceGrid::classify(
         // Every column reaching Test C already passed Pass 2A as continuous traversable ground
         // (is_traversable_ground == true). Any cluster strictly below h_req_low_c above that
         // ground is a genuine floor-standing wall/obstacle, NEVER a suspended ceiling!
+        col->hard_reason = 6;
         col->classification = CellClass::HARD_OBSTACLE;
       } else if (clearance < h_req_high) {
         // Beyond max_suspended_overhead_range, sparse LiDAR rings on far 6-10 m walls can split
@@ -1311,10 +1517,12 @@ void ClearanceGrid::classify(
           }
         }
         if (is_tunnel_mask_cell && is_tunnel_mask_cell(cx, cy)) {
-          col->classification = CellClass::LOW_CLEARANCE;
+          col->classification = far_sparse_wall ? CellClass::UNKNOWN : CellClass::LOW_CLEARANCE;
         } else if (adjacent_terrace_curb) {
+          col->hard_reason = 7;
           col->classification = CellClass::HARD_OBSTACLE;
         } else if (far_sparse_wall) {
+          col->hard_reason = 7;
           col->classification =
             (col->confirmed_low_clearance && clearance >= h_req_low)
             ? CellClass::UNKNOWN
@@ -1452,10 +1660,36 @@ void ClearanceGrid::classify(
   }
 
   // Export classified cells
+  last_stats_ = ClassifyStats{};
   classified_cells_.reserve(active_cols.size());
   for (const Column * col : active_cols) {
     if (col->classification == CellClass::UNKNOWN) {
       continue;
+    }
+    if (col->classification == CellClass::HARD_OBSTACLE) {
+      last_stats_.total_hard++;
+      const double d = std::hypot(
+        (static_cast<double>(col->world_ix) + 0.5) * res - robot_x_,
+        (static_cast<double>(col->world_iy) + 0.5) * res - robot_y_);
+      if (d <= 4.0) {
+        last_stats_.near_hard++;
+      } else {
+        last_stats_.far_hard++;
+      }
+      switch (col->hard_reason) {
+        case 1: last_stats_.hard_thick++; break;
+        case 2: last_stats_.hard_step_live++; break;
+        case 3: last_stats_.hard_step_mem++; break;
+        case 4: last_stats_.hard_elev_slab++; break;
+        case 5: last_stats_.hard_slope++; break;
+        case 6: last_stats_.hard_overhead_low++; break;
+        case 7: last_stats_.hard_far_overhead++; break;
+        default: break;
+      }
+    } else if (col->classification == CellClass::LOW_CLEARANCE) {
+      last_stats_.low_clearance++;
+    } else if (col->classification == CellClass::FREE) {
+      last_stats_.free_cells++;
     }
     ClassifiedCell out;
     out.world_ix = col->world_ix;

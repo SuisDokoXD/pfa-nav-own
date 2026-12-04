@@ -96,6 +96,22 @@ struct ClearanceParams
   bool allow_floorless_header_guess = true;
 };
 
+struct ClassifyStats
+{
+  size_t total_hard = 0;
+  size_t near_hard = 0;
+  size_t far_hard = 0;
+  size_t hard_thick = 0;
+  size_t hard_step_live = 0;
+  size_t hard_step_mem = 0;
+  size_t hard_elev_slab = 0;
+  size_t hard_slope = 0;
+  size_t hard_overhead_low = 0;
+  size_t hard_far_overhead = 0;
+  size_t low_clearance = 0;
+  size_t free_cells = 0;
+};
+
 struct ClassifiedCell
 {
   int world_ix = 0;
@@ -140,6 +156,9 @@ public:
   /// Access classified cells from the most recent `classify()` call.
   const std::vector<ClassifiedCell> & classifiedCells() const { return classified_cells_; }
 
+  /// Access classification breakdown statistics from the most recent `classify()` call.
+  const ClassifyStats & lastStats() const { return last_stats_; }
+
   /// Look up the classification at world (x, y) from the latest `classify()` call.
   CellClass queryCell(double x, double y) const;
 
@@ -180,6 +199,7 @@ private:
     bool has_ground_memory = false;
     bool is_traversable_ground = false;
     bool is_step_obstacle = false;
+    uint8_t hard_reason = 0;  // 1=thick, 2=step_live, 3=step_mem, 4=elev_slab, 5=slope, 6=ovh_low, 7=far_ovh
     bool has_overhead = false;
     bool overhead_thick = false;
     bool cluster0_thick = false;
@@ -201,6 +221,7 @@ private:
   int grid_width_ = 0;
   std::vector<Column> columns_;
   std::vector<ClassifiedCell> classified_cells_;
+  ClassifyStats last_stats_;
 
   bool pose_initialized_ = false;
   bool frozen_ = false;

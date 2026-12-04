@@ -88,6 +88,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_clearance_grid
     voxel_clearance_core
   )
+  ament_add_gtest(test_pose_sync
+    test/test_pose_sync.cpp
+  )
+  target_include_directories(test_pose_sync PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_target_dependencies(test_pose_sync
+    tf2_ros
+  )
 endif()
 
 ament_export_include_directories(include)

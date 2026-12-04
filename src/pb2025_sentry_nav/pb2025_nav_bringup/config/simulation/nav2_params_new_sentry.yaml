@@ -7,7 +7,7 @@ ign_sim_pointcloud_tool:
     extra_pcd_topic: livox_tilted/lidar
     extra_pcd_extrinsic: [-0.2542, 0.2742, 0.0, -0.523599, 0.0, 0.0]
     extra_horizon_scan: 240
-    extra_max_age_sec: 0.05
+    extra_max_age_sec: 0.02
     n_scan: 32
     horizon_scan: 400
     ang_bottom: 7.0
@@ -75,7 +75,7 @@ point_lio:
                      0.0, 0.0, 1.0 ]
 
     odometry:
-      publish_odometry_without_downsample: True
+      publish_odometry_without_downsample: False
 
     publish:
       path_en: False                                    # False: close the path output
@@ -475,6 +475,7 @@ global_costmap:
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
+        clear_negative_intensity: true
         observation_sources: terrain_map_ext
         terrain_map_ext:
           data_type: PointCloud2

@@ -50,6 +50,8 @@ void IntensityVoxelLayer::onInitialize()
     node->declare_parameter(name_ + ".unknown_threshold", 15) + (VOXEL_BITS - size_z_);
   mark_threshold_ = node->declare_parameter(name_ + ".mark_threshold", 0);
   publish_voxel_ = node->declare_parameter(name_ + ".publish_voxel_map", false);
+  clear_negative_intensity_ =
+    node->declare_parameter(name_ + ".clear_negative_intensity", false);
 
   if (publish_voxel_) {
     voxel_pub_ = node->create_publisher<nav2_msgs::msg::VoxelGrid>("voxel_grid", 1);
@@ -94,6 +96,7 @@ void IntensityVoxelLayer::resetMaps()
 {
   ObstacleLayer::resetMaps();
   voxel_grid_.reset();
+  cleared_cells_.clear();
 }
 
 void IntensityVoxelLayer::updateBounds(
@@ -141,11 +144,6 @@ void IntensityVoxelLayer::updateBounds(
         continue;
       }
 
-      // if the intensity is not in the range we want, we won't add it
-      if (*it_i < min_obstacle_intensity_ || *it_i > max_obstacle_intensity_) {
-        continue;
-      }
-
       // compute the squared distance from the hitpoint to the pointcloud's origin
       double sq_dist = (px - obs.origin_.x) * (px - obs.origin_.x) +
                        (py - obs.origin_.y) * (py - obs.origin_.y) +
@@ -153,6 +151,23 @@ void IntensityVoxelLayer::updateBounds(
 
       // if the point is far/close enough away... we won't consider it
       if (sq_dist <= sq_obstacle_min_range || sq_dist >= sq_obstacle_max_range) {
+        continue;
+      }
+
+      // Optional: explicit negative-intensity clearing proof (e.g., 3D-confirmed passable
+      // LOW_CLEARANCE tunnel beam from voxel_clearance) carves out stale static-map wall pixels
+      // unless overridden by a live HARD_OBSTACLE in the same cell.
+      if (clear_negative_intensity_ && *it_i < -0.5f) {
+        unsigned int cmx, cmy;
+        if (worldToMap(px, py, cmx, cmy)) {
+          cleared_cells_.emplace_back(cmx, cmy);
+          touch(static_cast<double>(px), static_cast<double>(py), min_x, min_y, max_x, max_y);
+        }
+        continue;
+      }
+
+      // if the intensity is not in the range we want, we won't add it
+      if (*it_i < min_obstacle_intensity_ || *it_i > max_obstacle_intensity_) {
         continue;
       }
 
@@ -197,6 +212,31 @@ void IntensityVoxelLayer::updateBounds(
   }
 
   updateFootprint(robot_x, robot_y, robot_yaw, min_x, min_y, max_x, max_y);
+}
+
+void IntensityVoxelLayer::updateCosts(
+  nav2_costmap_2d::Costmap2D & master_grid, int min_i, int min_j, int max_i, int max_j)
+{
+  ObstacleLayer::updateCosts(master_grid, min_i, min_j, max_i, max_j);
+
+  if (!enabled_ || !clear_negative_intensity_ || cleared_cells_.empty()) {
+    return;
+  }
+
+  for (const auto & cell : cleared_cells_) {
+    const unsigned int mx = cell.first;
+    const unsigned int my = cell.second;
+    if (
+      static_cast<int>(mx) < min_i || static_cast<int>(mx) >= max_i ||
+      static_cast<int>(my) < min_j || static_cast<int>(my) >= max_j)
+    {
+      continue;
+    }
+    const unsigned int index = getIndex(mx, my);
+    if (costmap_[index] != LETHAL_OBSTACLE) {
+      master_grid.setCost(mx, my, FREE_SPACE);
+    }
+  }
 }
 
 void IntensityVoxelLayer::updateOrigin(double new_origin_x, double new_origin_y)
