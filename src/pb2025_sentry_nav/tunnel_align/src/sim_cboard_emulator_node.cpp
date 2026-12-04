@@ -127,6 +127,7 @@ public:
           lifter_start_z_m_ = has_lifter_joint_ ? lifter_joint_pos_ : lifter_cmd_z_m_;
           lifter_moving_ = true;
           lifter_settled_accum_ = 0.0;
+          lifter_pos_hold_accum_ = 0.0;
           lifter_progress_ = 0.0;
           lifter_start_time_ = now();
           RCLCPP_INFO(
@@ -233,19 +234,33 @@ private:
           ? std::clamp(std::abs(lifter_joint_pos_ - lifter_start_z_m_) / total_span, 0.0, 1.0)
           : 1.0;
         lifter_progress_ = frac * 100.0;
+        const bool pos_ok =
+          std::abs(lifter_joint_pos_ - lifter_target_z_m_) <= lifter_pos_tol_m_;
         const bool near_target =
-          std::abs(lifter_joint_pos_ - lifter_target_z_m_) <= lifter_pos_tol_m_ &&
-          std::abs(lifter_joint_vel_) <= lifter_vel_tol_m_s_;
+          pos_ok && std::abs(lifter_joint_vel_) <= lifter_vel_tol_m_s_;
         if (near_target) {
           lifter_settled_accum_ += dt;
         } else {
           lifter_settled_accum_ = 0.0;
         }
-        if (lifter_settled_accum_ >= 0.08 || elapsed >= std::max(lifter_stroke_duration_sec_ * 2.5, 3.0)) {
+        // Position-only dwell guard: Gazebo ODE contact jitter at joint stops can spike
+        // instantaneous |vel| above lifter_vel_tol_m_s_ even while the joint rests on target,
+        // preventing false 3.0 s fallback stalls without releasing physically stuck joints.
+        if (pos_ok) {
+          lifter_pos_hold_accum_ += dt;
+        } else {
+          lifter_pos_hold_accum_ = 0.0;
+        }
+        if (
+          lifter_settled_accum_ >= 0.08 ||
+          lifter_pos_hold_accum_ >= 0.22 ||
+          elapsed >= std::max(lifter_stroke_duration_sec_ * 2.5, 3.0))
+        {
           lifter_current_pos_ = lifter_target_pos_;
           lifter_moving_ = false;
           lifter_progress_ = 100.0;
           lifter_settled_accum_ = 0.0;
+          lifter_pos_hold_accum_ = 0.0;
         }
       } else {
         const double frac = std::clamp(elapsed / std::max(lifter_stroke_duration_sec_, 0.1), 0.0, 1.0);
@@ -462,6 +477,7 @@ private:
   double lifter_target_z_m_{0.0};
   double lifter_start_z_m_{0.0};
   double lifter_settled_accum_{0.0};
+  double lifter_pos_hold_accum_{0.0};
   bool has_prev_chassis_yaw_{false};
   double prev_chassis_yaw_{0.0};
   rclcpp::Time prev_chassis_tf_stamp_{0, 0, RCL_ROS_TIME};

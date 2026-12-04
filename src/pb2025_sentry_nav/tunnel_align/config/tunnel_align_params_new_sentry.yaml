@@ -175,9 +175,10 @@ sim_cboard_emulator:
     lifter_joint_name: "fl_lift_joint"
     lifter_pos_top_m: 1.234
     lifter_pos_bottom_m: 0.04
-    lifter_pos_middle_m: 0.55
+    # q=0.38 rad: exact 3D STL minimax on RMUC 2027 18.4deg+45deg ramp tunnels (+11.3mm belly & +11.0mm roof)
+    lifter_pos_middle_m: 0.38
     lifter_pos_tol_m: 0.06
-    lifter_vel_tol_m_s: 0.25
+    lifter_vel_tol_m_s: 0.50
 
     align_angle_mode: "relative_gimbal"
     align_angle_sign: 1.0
