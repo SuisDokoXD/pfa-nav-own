@@ -108,10 +108,10 @@ tunnel_align_supervisor:
     # NEVER stop chassis spin, while genuine 0.795 m / low-beam tunnels trigger reliably!
     auto_trigger_min_lookahead_m: 0.25
     auto_trigger_max_lookahead_m: 2.10
-    auto_trigger_sample_step_m: 0.12
+    auto_trigger_sample_step_m: 0.08
     auto_trigger_min_remaining_m: 0.55
     auto_trigger_max_width_m: 0.86
-    auto_trigger_min_lc_hits: 3
+    auto_trigger_min_lc_hits: 2
     auto_trigger_confirm_ticks: 4
     post_crossing_cooldown_sec: 1.2
     blocked_abort_sec: 2.5
