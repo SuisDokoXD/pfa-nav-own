@@ -807,12 +807,12 @@ private:
       const size_t idx = static_cast<size_t>(gy * grid_width + gx);
       if (c.classification == CellClass::LOW_CLEARANCE) {
         // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
-        //  60  = medium-low (>= 0.278 m in sim, matching MIDDLE height ~0.269 m + ~9 mm margin:
-        //        cleanly routes smoothed 0.280..0.358 m outpost ramp beams to MIDDLE while
-        //        sending 0.253..0.267 m flat inner tunnel beams straight to BOTTOM without a
-        //        redundant MIDDLE->stall->BOTTOM double-step).
-        //  100 = ultra-low (< 0.278 m in sim, requires full BOTTOM posture).
-        const double h_req_mid = grid_.params().robot_height_high - 0.052;
+        //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin:
+        //        sits cleanly midway between 0.251..0.267 m flat inner tunnel beams and
+        //        0.280..0.339 m ramped outpost beams so 20 mm z-voxel quantization uphill
+        //        routes outpost ramps to MIDDLE while keeping flat inner tunnels at BOTTOM).
+        //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
+        const double h_req_mid = grid_.params().robot_height_high - 0.056;
         lc_map.data[idx] = (c.clearance_m >= h_req_mid) ? 60 : 100;
       } else {
         lc_map.data[idx] = 0;
