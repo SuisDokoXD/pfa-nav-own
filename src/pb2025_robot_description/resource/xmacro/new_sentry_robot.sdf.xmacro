@@ -340,9 +340,9 @@
           <specular>0.32 0.22 0.16 1.0</specular>
         </material>
       </visual>
-      <!-- Gimbal +X front heading strip (GUI-only, invisible to gpu_lidar) -->
+      <!-- Gimbal turret barrel front heading strip (GUI-only, invisible to gpu_lidar; aligned to yaw_link.stl -17.542 deg barrel) -->
       <visual name="gimbal_front_marker_visual">
-        <pose>0.232 0 0.070 0 0 0</pose>
+        <pose>0.2212 -0.0699 0.070 0 0 -0.3062</pose>
         <cast_shadows>false</cast_shadows>
         <visibility_flags>1</visibility_flags>
         <geometry><box><size>0.012 0.100 0.018</size></box></geometry>

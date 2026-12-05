@@ -51,6 +51,7 @@ private:
   void alignWzActiveCallback(const std_msgs::msg::Bool::SharedPtr msg);
   void alignWzCallback(const example_interfaces::msg::Float32::SharedPtr msg);
   void publishTransform();
+  double liveRobotBaseAngleLocked();
   geometry_msgs::msg::Twist transformVelocity(
     const geometry_msgs::msg::Twist & twist, float yaw_diff, bool use_spin_speed) const;
   void publishActiveCommandLocked();
@@ -97,6 +98,8 @@ private:
   std::chrono::steady_clock::time_point last_override_time_;
   std::chrono::steady_clock::time_point last_align_wz_time_;
   double current_robot_base_angle_{0.0};
+  double current_robot_base_wz_{0.0};
+  rclcpp::Time last_odom_stamp_{0, 0, RCL_ROS_TIME};
   bool has_odom_{false};
   rclcpp::Time last_controller_activate_time_;
 };

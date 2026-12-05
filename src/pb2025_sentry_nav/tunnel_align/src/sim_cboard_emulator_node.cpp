@@ -24,6 +24,7 @@
 
 #include "example_interfaces/msg/float32.hpp"
 #include "geometry_msgs/msg/vector3.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
@@ -61,6 +62,13 @@ public:
     const auto align_wz_active_topic =
       declare_parameter<std::string>("align_wz_active_topic", "cmd_align_wz_active");
     const auto align_wz_topic = declare_parameter<std::string>("align_wz_topic", "cmd_align_wz");
+    const auto override_active_topic =
+      declare_parameter<std::string>("override_active_topic", "cmd_vel_override_active");
+    const auto gimbal_spin_topic =
+      declare_parameter<std::string>("gimbal_spin_topic", "cmd_gimbal_spin");
+    const auto odom_topic = declare_parameter<std::string>("odom_topic", "odometry");
+    const auto tunnel_axis_topic =
+      declare_parameter<std::string>("tunnel_axis_topic", "tunnel_axis_odom_rad");
     const auto lifter_state_topic = declare_parameter<std::string>("lifter_state_topic", "lifter_state");
     const auto gimbal_state_topic = declare_parameter<std::string>("gimbal_state_topic", "gimbal_state");
     const auto lifter_joint_cmd_topic =
@@ -96,6 +104,19 @@ public:
     aligned_vel_tol_rad_s_ = declare_parameter<double>("aligned_vel_tol_rad_s", 0.15);
     aligned_hold_sec_ = declare_parameter<double>("aligned_hold_sec", 0.18);
     lifter_stroke_duration_sec_ = declare_parameter<double>("lifter_stroke_duration_sec", 1.2);
+    gimbal_spin_speed_rad_s_ = declare_parameter<double>("gimbal_spin_speed_rad_s", 0.0);
+    gimbal_spin_startup_delay_sec_ = declare_parameter<double>("gimbal_spin_startup_delay_sec", 1.0);
+    align_gimbal_parallel_in_tunnel_ =
+      declare_parameter<bool>("align_gimbal_parallel_in_tunnel", true);
+    gimbal_tunnel_yaw_offset_rad_ =
+      declare_parameter<double>("gimbal_tunnel_yaw_offset_deg", 0.0) * kPi / 180.0;
+    gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 4.0);
+    gimbal_tunnel_max_wz_ = declare_parameter<double>("gimbal_tunnel_max_wz", 4.5);
+    gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.18);
+    gimbal_tunnel_align_tol_rad_ =
+      declare_parameter<double>("gimbal_tunnel_align_tol_deg", 1.5) * kPi / 180.0;
+    gimbal_tunnel_hold_sec_ = declare_parameter<double>("gimbal_tunnel_hold_sec", 0.06);
+    gimbal_tunnel_timeout_sec_ = declare_parameter<double>("gimbal_tunnel_timeout_sec", 2.5);
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -112,6 +133,58 @@ public:
         }
         align_active_ = new_active;
         target_angle_deg_ = new_deg;
+        if (align_active_ && gimbal_spin_active_ && gimbal_spin_pub_) {
+          example_interfaces::msg::Float32 stop_msg;
+          stop_msg.data = 0.0f;
+          gimbal_spin_pub_->publish(stop_msg);
+          gimbal_spin_active_ = false;
+          RCLCPP_INFO(get_logger(), "Gimbal continuous spin PAUSED (tunnel align active).");
+        }
+      });
+
+    override_active_sub_ = create_subscription<std_msgs::msg::Bool>(
+      override_active_topic, 10, [this](const std_msgs::msg::Bool::SharedPtr msg) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        override_active_ = msg->data;
+        if (override_active_ && gimbal_spin_active_ && gimbal_spin_pub_) {
+          example_interfaces::msg::Float32 stop_msg;
+          stop_msg.data = 0.0f;
+          gimbal_spin_pub_->publish(stop_msg);
+          gimbal_spin_active_ = false;
+          RCLCPP_INFO(get_logger(), "Gimbal continuous spin PAUSED (tunnel override active).");
+        }
+      });
+
+    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+      odom_topic, 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        odom_gimbal_yaw_rad_ = tf2::getYaw(msg->pose.pose.orientation);
+        has_odom_gimbal_yaw_ = true;
+      });
+
+    tunnel_axis_sub_ = create_subscription<example_interfaces::msg::Float32>(
+      tunnel_axis_topic, 10, [this](const example_interfaces::msg::Float32::SharedPtr msg) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const double new_axis = normalizeAngleRad(static_cast<double>(msg->data));
+        tunnel_axis_odom_rad_ = new_axis;
+        has_tunnel_axis_ = true;
+        // If tunnel axis refines (e.g. from noisy /plan seed to exact mask/wall centerline)
+        // while still at TOP before lowering, re-trim gimbal cleanly to the refined centerline.
+        const double retrim_thresh = std::max(gimbal_tunnel_align_tol_rad_ * 1.35, 2.0 * kPi / 180.0);
+        if (
+          align_gimbal_parallel_in_tunnel_ && has_gimbal_tunnel_target_ &&
+          !lifter_moving_ && lifter_current_pos_ == 0 &&
+          (align_active_ || override_active_) &&
+          std::abs(normalizeAngleRad(new_axis - gimbal_locked_axis_rad_)) > retrim_thresh)
+        {
+          gimbal_locked_axis_rad_ = new_axis;
+          gimbal_tunnel_target_odom_ = normalizeAngleRad(new_axis + gimbal_tunnel_yaw_offset_rad_);
+          gimbal_tunnel_aligned_ = false;
+          gimbal_tunnel_hold_accum_ = 0.0;
+          gimbal_tunnel_align_start_ = now();
+          aligned_hold_accum_ = 0.0;
+          tunnel_yaw_aligned_ = false;
+        }
       });
 
     lifter_cmd_sub_ = create_subscription<std_msgs::msg::UInt8>(
@@ -178,6 +251,7 @@ public:
 
     align_wz_active_pub_ = create_publisher<std_msgs::msg::Bool>(align_wz_active_topic, 10);
     align_wz_pub_ = create_publisher<example_interfaces::msg::Float32>(align_wz_topic, 10);
+    gimbal_spin_pub_ = create_publisher<example_interfaces::msg::Float32>(gimbal_spin_topic, 10);
     lifter_state_pub_ = create_publisher<std_msgs::msg::Int32MultiArray>(lifter_state_topic, 10);
     gimbal_state_pub_ = create_publisher<sensor_msgs::msg::Imu>(gimbal_state_topic, 10);
     lifter_joint_cmd_pub_ = create_publisher<std_msgs::msg::Float64>(lifter_joint_cmd_topic, 10);
@@ -189,9 +263,10 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "sim_cboard_emulator started: mode=%s sign=%.0f imu_offset=%.1fdeg",
+      "sim_cboard_emulator started: mode=%s sign=%.0f imu_offset=%.1fdeg gimbal_spin=%.2frad/s (delay=%.1fs)",
       (align_mode_ == AlignAngleMode::IMU_WORLD) ? "imu_world" : "relative_gimbal",
-      align_angle_sign_, imu_yaw_offset_rad_ * 180.0 / kPi);
+      align_angle_sign_, imu_yaw_offset_rad_ * 180.0 / kPi,
+      gimbal_spin_speed_rad_s_, gimbal_spin_startup_delay_sec_);
   }
 
 private:
@@ -308,6 +383,10 @@ private:
 
     // Publish simulated gimbal IMU (identical to gimbal_bridge /gimbal_state)
     if (has_odom_tf) {
+      if (!odom_ready_) {
+        odom_ready_ = true;
+        odom_ready_time_ = t_now;
+      }
       const double gimbal_imu_yaw = normalizeAngleRad(gimbal_odom_rad - imu_yaw_offset_rad_);
       sensor_msgs::msg::Imu imu_msg;
       imu_msg.header.stamp = t_now;
@@ -398,6 +477,103 @@ private:
       align_wz_pub_->publish(wz_msg);
     }
 
+    // Continuous gimbal yaw spin for 360-deg dual-LiDAR scanning outside tunnels:
+    //  - Wait until Point-LIO odom TF has settled (IMU_init done) before spinning.
+    //  - Upon entering a tunnel, align gimbal_yaw strictly FORWARD along tunnel_axis_odom_rad_
+    //    (fold=1, NEVER 180-deg backward!) plus gimbal_tunnel_yaw_offset_rad_ so the physical
+    //    turret barrel points dead-straight down the tunnel centerline within <= 1.5 deg, then
+    //    hard-lock for the entire crossing.
+    if (std::abs(gimbal_spin_speed_rad_s_) > 1e-4) {
+      const bool startup_ready =
+        odom_ready_ && (t_now - odom_ready_time_).seconds() >= gimbal_spin_startup_delay_sec_;
+      const bool in_tunnel_or_lowered =
+        align_active_ || override_active_ || lifter_moving_ || lifter_current_pos_ != 0;
+
+      float cmd_spin = 0.0f;
+      bool should_spin_patrol = false;
+      bool gimbal_aligning_to_tunnel = false;
+
+      if (!in_tunnel_or_lowered) {
+        gimbal_tunnel_aligned_ = false;
+        has_gimbal_tunnel_target_ = false;
+        has_tunnel_axis_ = false;
+        gimbal_tunnel_hold_accum_ = 0.0;
+        should_spin_patrol = startup_ready;
+        cmd_spin = should_spin_patrol ? static_cast<float>(gimbal_spin_speed_rad_s_) : 0.0f;
+      } else if (
+        align_gimbal_parallel_in_tunnel_ && !gimbal_tunnel_aligned_ &&
+        !lifter_moving_ && lifter_current_pos_ == 0 &&
+        (align_active_ || override_active_) &&
+        has_tunnel_axis_ && (has_odom_gimbal_yaw_ || has_odom_tf))
+      {
+        const double cur_g_yaw = has_odom_gimbal_yaw_ ? odom_gimbal_yaw_rad_ : gimbal_odom_rad;
+        if (!has_gimbal_tunnel_target_) {
+          gimbal_locked_axis_rad_ = normalizeAngleRad(tunnel_axis_odom_rad_);
+          gimbal_tunnel_target_odom_ =
+            normalizeAngleRad(gimbal_locked_axis_rad_ + gimbal_tunnel_yaw_offset_rad_);
+          has_gimbal_tunnel_target_ = true;
+          gimbal_tunnel_hold_accum_ = 0.0;
+          gimbal_tunnel_align_start_ = t_now;
+        }
+        const double g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - cur_g_yaw);
+        const double abs_g_err = std::abs(g_err);
+        const double g_elapsed = (t_now - gimbal_tunnel_align_start_).seconds();
+        if (abs_g_err <= gimbal_tunnel_align_tol_rad_) {
+          gimbal_tunnel_hold_accum_ += dt;
+        } else {
+          gimbal_tunnel_hold_accum_ = 0.0;
+        }
+        if (
+          gimbal_tunnel_hold_accum_ >= gimbal_tunnel_hold_sec_ ||
+          g_elapsed >= gimbal_tunnel_timeout_sec_)
+        {
+          gimbal_tunnel_aligned_ = true;
+          cmd_spin = 0.0f;
+          RCLCPP_INFO(
+            get_logger(),
+            "Gimbal forward-locked to tunnel (axis=%.1fdeg target=%.1fdeg cur=%.1fdeg err=%.1fdeg, %.2fs).",
+            gimbal_locked_axis_rad_ * 180.0 / kPi,
+            gimbal_tunnel_target_odom_ * 180.0 / kPi,
+            cur_g_yaw * 180.0 / kPi,
+            g_err * 180.0 / kPi, g_elapsed);
+        } else {
+          double gwz = 0.0;
+          if (abs_g_err > gimbal_tunnel_align_tol_rad_) {
+            gwz = std::clamp(
+              gimbal_tunnel_align_kp_ * g_err, -gimbal_tunnel_max_wz_, gimbal_tunnel_max_wz_);
+            const double fine_band =
+              std::max(gimbal_tunnel_align_tol_rad_ * 4.0, 6.0 * kPi / 180.0);
+            const double eff_min = (abs_g_err < fine_band)
+              ? (0.06 + (gimbal_tunnel_min_wz_ - 0.06) *
+                 ((abs_g_err - gimbal_tunnel_align_tol_rad_) /
+                  std::max(fine_band - gimbal_tunnel_align_tol_rad_, 1e-4)))
+              : gimbal_tunnel_min_wz_;
+            if (std::abs(gwz) < eff_min) {
+              gwz = (g_err >= 0.0) ? eff_min : -eff_min;
+            }
+          }
+          cmd_spin = static_cast<float>(gwz);
+          gimbal_aligning_to_tunnel = true;
+        }
+      }
+
+      if (gimbal_aligning_to_tunnel) {
+        // Hold off reporting chassis yaw aligned until the gimbal parallel snap finishes & locks.
+        aligned_hold_accum_ = 0.0;
+        tunnel_yaw_aligned_ = false;
+      }
+      if (should_spin_patrol != gimbal_spin_active_) {
+        gimbal_spin_active_ = should_spin_patrol;
+        RCLCPP_INFO(
+          get_logger(),
+          "Gimbal continuous spin %s (cmd=%.2f rad/s).",
+          should_spin_patrol ? "ACTIVE" : "PAUSED", cmd_spin);
+      }
+      example_interfaces::msg::Float32 spin_msg;
+      spin_msg.data = cmd_spin;
+      gimbal_spin_pub_->publish(spin_msg);
+    }
+
     // Publish /lifter_state matching gimbal_bridge layout:
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
     std_msgs::msg::Int32MultiArray state_msg;
@@ -424,11 +600,15 @@ private:
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
 
   rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr tunnel_align_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr override_active_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<example_interfaces::msg::Float32>::SharedPtr tunnel_axis_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr lifter_cmd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_states_sub_;
 
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr align_wz_active_pub_;
   rclcpp::Publisher<example_interfaces::msg::Float32>::SharedPtr align_wz_pub_;
+  rclcpp::Publisher<example_interfaces::msg::Float32>::SharedPtr gimbal_spin_pub_;
   rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_state_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr gimbal_state_pub_;
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr lifter_joint_cmd_pub_;
@@ -452,6 +632,16 @@ private:
   double aligned_vel_tol_rad_s_{0.15};
   double aligned_hold_sec_{0.18};
   double lifter_stroke_duration_sec_{1.2};
+  double gimbal_spin_speed_rad_s_{0.0};
+  double gimbal_spin_startup_delay_sec_{1.0};
+  bool align_gimbal_parallel_in_tunnel_{true};
+  double gimbal_tunnel_yaw_offset_rad_{0.0};
+  double gimbal_tunnel_align_kp_{4.0};
+  double gimbal_tunnel_max_wz_{4.5};
+  double gimbal_tunnel_min_wz_{0.18};
+  double gimbal_tunnel_align_tol_rad_{0.02618};
+  double gimbal_tunnel_hold_sec_{0.06};
+  double gimbal_tunnel_timeout_sec_{2.5};
   double lifter_pos_top_m_{0.0};
   double lifter_pos_bottom_m_{-0.19179};
   double lifter_pos_middle_m_{-0.095895};
@@ -460,6 +650,20 @@ private:
 
   std::mutex mtx_;
   bool align_active_{false};
+  bool override_active_{false};
+  bool odom_ready_{false};
+  rclcpp::Time odom_ready_time_{0, 0, RCL_ROS_TIME};
+  bool gimbal_spin_active_{false};
+  bool has_odom_gimbal_yaw_{false};
+  double odom_gimbal_yaw_rad_{0.0};
+  bool has_tunnel_axis_{false};
+  double tunnel_axis_odom_rad_{0.0};
+  bool has_gimbal_tunnel_target_{false};
+  double gimbal_locked_axis_rad_{0.0};
+  double gimbal_tunnel_target_odom_{0.0};
+  double gimbal_tunnel_hold_accum_{0.0};
+  bool gimbal_tunnel_aligned_{false};
+  rclcpp::Time gimbal_tunnel_align_start_{0, 0, RCL_ROS_TIME};
   double target_angle_deg_{0.0};
   double aligned_hold_accum_{0.0};
   bool tunnel_yaw_aligned_{false};

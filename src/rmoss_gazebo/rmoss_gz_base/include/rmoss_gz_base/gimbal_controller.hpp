@@ -16,9 +16,11 @@
 #define RMOSS_GZ_BASE__GIMBAL_CONTROLLER_HPP_
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 
+#include "example_interfaces/msg/float32.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rmoss_interfaces/msg/gimbal_cmd.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
@@ -51,6 +53,7 @@ public:
 private:
   void gimbal_cb(const rmoss_interfaces::msg::GimbalCmd::SharedPtr msg);
   void gimbal_joint_cb(const sensor_msgs::msg::JointState::SharedPtr msg);
+  void gimbal_spin_cb(const example_interfaces::msg::Float32::SharedPtr msg);
   void update();
   void gimbal_state_timer_cb();
 
@@ -59,6 +62,7 @@ private:
   // ros pub and sub
   rclcpp::Subscription<rmoss_interfaces::msg::GimbalCmd>::SharedPtr rmoss_gimbal_cmd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr ros_gimbal_cmd_sub_;
+  rclcpp::Subscription<example_interfaces::msg::Float32>::SharedPtr gimbal_spin_sub_;
   rclcpp::Publisher<rmoss_interfaces::msg::Gimbal>::SharedPtr rmoss_gimbal_state_pub_;
   rclcpp::TimerBase::SharedPtr controller_timer_;
   rclcpp::TimerBase::SharedPtr gimbal_state_timer_;
@@ -68,6 +72,10 @@ private:
   // target data
   double target_pitch_{0};
   double target_yaw_{0};
+  double target_yaw_vel_{0.0};
+  bool yaw_vel_mode_{false};
+  double spin_watchdog_timeout_sec_{0.5};
+  std::chrono::steady_clock::time_point last_spin_cmd_time_{};
   std::atomic<double> cur_pitch_{0.0};
   std::atomic<double> cur_yaw_{0.0};
   std::atomic<double> chassis_wz_{0.0};

@@ -193,3 +193,16 @@ sim_cboard_emulator:
     aligned_vel_tol_rad_s: 0.28
     aligned_hold_sec: 0.06
     lifter_stroke_duration_sec: 0.75
+    # Continuous world-frame gimbal yaw scan (rad/s) outside tunnels so the tilted 30-deg Mid-360
+    # sweeps 360 deg around the robot; upon tunnel entry aligns strictly FORWARD along the tunnel
+    # centerline (compensating yaw_link.stl -17.542 deg CAD export yaw offset) and locks steady.
+    gimbal_spin_speed_rad_s: 1.5
+    gimbal_spin_startup_delay_sec: 1.0
+    align_gimbal_parallel_in_tunnel: true
+    gimbal_tunnel_yaw_offset_deg: 17.54
+    gimbal_tunnel_align_kp: 4.0
+    gimbal_tunnel_max_wz: 4.5
+    gimbal_tunnel_min_wz: 0.18
+    gimbal_tunnel_align_tol_deg: 1.5
+    gimbal_tunnel_hold_sec: 0.06
+    gimbal_tunnel_timeout_sec: 2.5

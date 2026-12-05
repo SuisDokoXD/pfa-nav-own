@@ -69,6 +69,7 @@ ament_target_dependencies(sim_cboard_emulator_node
   std_msgs
   example_interfaces
   geometry_msgs
+  nav_msgs
   sensor_msgs
   tf2
   tf2_ros

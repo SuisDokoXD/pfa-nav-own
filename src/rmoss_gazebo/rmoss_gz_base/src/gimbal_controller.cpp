@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <cmath>
 
 namespace rmoss_gz_base
 {
@@ -32,9 +33,11 @@ GimbalController::GimbalController(
   declare_pid_parameter(node_, controller_name + ".pitch_pid");
   declare_pid_parameter(node_, controller_name + ".yaw_pid");
   node_->declare_parameter(controller_name + ".yaw_ff_gain", 0.0);
+  node_->declare_parameter(controller_name + ".spin_watchdog_timeout_sec", 0.5);
   get_pid_parameter(node_, controller_name + ".pitch_pid", picth_pid_param_);
   get_pid_parameter(node_, controller_name + ".yaw_pid", yaw_pid_param_);
   node_->get_parameter(controller_name + ".yaw_ff_gain", yaw_ff_gain_);
+  node_->get_parameter(controller_name + ".spin_watchdog_timeout_sec", spin_watchdog_timeout_sec_);
   set_pitch_pid(picth_pid_param_);
   set_yaw_pid(yaw_pid_param_);
   // sensor callback
@@ -48,12 +51,15 @@ GimbalController::GimbalController(
   auto rmoss_gimbal_cmd_topic = "robot_base/gimbal_cmd";
   auto rmoss_gimbal_state_topic = "robot_base/gimbal_state";
   auto gimbal_joint_cmd_topic = "cmd_gimbal_joint";
+  auto gimbal_spin_cmd_topic = "cmd_gimbal_spin";
   rmoss_gimbal_state_pub_ = node_->create_publisher<rmoss_interfaces::msg::Gimbal>(
     rmoss_gimbal_state_topic, 10);
   rmoss_gimbal_cmd_sub_ = node_->create_subscription<rmoss_interfaces::msg::GimbalCmd>(
     rmoss_gimbal_cmd_topic, 10, std::bind(&GimbalController::gimbal_cb, this, _1));
   ros_gimbal_cmd_sub_ = node_->create_subscription<sensor_msgs::msg::JointState>(
     gimbal_joint_cmd_topic, 10, std::bind(&GimbalController::gimbal_joint_cb, this, _1));
+  gimbal_spin_sub_ = node_->create_subscription<example_interfaces::msg::Float32>(
+    gimbal_spin_cmd_topic, 10, std::bind(&GimbalController::gimbal_spin_cb, this, _1));
   // timer
   int pid_rate = 100;
   pid_period_ = std::chrono::milliseconds(1000 / pid_rate);
@@ -72,10 +78,31 @@ void GimbalController::update()
   // pid for pitch
   double pitch_err = cur_pitch_.load(std::memory_order_relaxed) - target_pitch_;
   cmd.pitch = picth_pid_.Update(pitch_err, pid_period_);
-  // pid + chassis yaw-rate feedforward for yaw (decouples gimbal from chassis spin & impacts)
-  double yaw_err = cur_yaw_.load(std::memory_order_relaxed) - target_yaw_;
-  double yaw_cmd = yaw_pid_.Update(yaw_err, pid_period_) -
-    yaw_ff_gain_ * chassis_wz_.load(std::memory_order_relaxed);
+  // Watchdog: if velocity commands stop arriving (e.g. Nav2/emulator exits), freeze at current
+  // world yaw so subsequent Point-LIO IMU_init always runs on a stationary gimbal.
+  if (yaw_vel_mode_ && spin_watchdog_timeout_sec_ > 0.0) {
+    const double age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_spin_cmd_time_).count();
+    if (age > spin_watchdog_timeout_sec_) {
+      target_yaw_ = cur_yaw_.load(std::memory_order_relaxed);
+      target_yaw_vel_ = 0.0;
+      yaw_vel_mode_ = false;
+      yaw_pid_.Reset();
+    }
+  }
+  const double cur_yaw = cur_yaw_.load(std::memory_order_relaxed);
+  const double chassis_wz = chassis_wz_.load(std::memory_order_relaxed);
+  double yaw_cmd = 0.0;
+  if (yaw_vel_mode_) {
+    // Continuous world-frame gimbal spin: JointController tracks exact joint velocity in sim-time
+    // while chassis_wz feedforward cancels chassis rotation; keep target_yaw_ synced for bumpless stop.
+    target_yaw_ = cur_yaw;
+    yaw_cmd = target_yaw_vel_ - yaw_ff_gain_ * chassis_wz;
+  } else {
+    // pid + chassis yaw-rate feedforward for yaw (decouples gimbal from chassis spin & impacts)
+    double yaw_err = cur_yaw - target_yaw_;
+    yaw_cmd = yaw_pid_.Update(yaw_err, pid_period_) - yaw_ff_gain_ * chassis_wz;
+  }
   cmd.yaw = std::clamp(yaw_cmd, yaw_pid_param_.cmdmin, yaw_pid_param_.cmdmax);
   // set CMD
   gimbal_vel_actuator_->set(cmd);
@@ -101,6 +128,8 @@ void GimbalController::gimbal_joint_cb(const sensor_msgs::msg::JointState::Share
     if (msg->name[i] == "gimbal_pitch_joint") {
       target_pitch_ = msg->position[i];
     } else if (msg->name[i] == "gimbal_yaw_joint") {
+      yaw_vel_mode_ = false;
+      target_yaw_vel_ = 0.0;
       target_yaw_ = msg->position[i];
     }
   }
@@ -123,11 +152,45 @@ void GimbalController::gimbal_cb(const rmoss_interfaces::msg::GimbalCmd::SharedP
   target_pitch_ = std::max(target_pitch_, -1.0);
   // for yaw
   if (msg->yaw_type == msg->ABSOLUTE_ANGLE) {
+    yaw_vel_mode_ = false;
+    target_yaw_vel_ = 0.0;
     target_yaw_ = msg->position.yaw;
   } else if (msg->yaw_type == msg->RELATIVE_ANGLE) {
+    yaw_vel_mode_ = false;
+    target_yaw_vel_ = 0.0;
     target_yaw_ = cur_yaw_.load(std::memory_order_relaxed) + msg->position.yaw;
+  } else if (msg->yaw_type == msg->VELOCITY) {
+    last_spin_cmd_time_ = std::chrono::steady_clock::now();
+    if (std::abs(msg->velocity.yaw) > 1e-4) {
+      target_yaw_vel_ = msg->velocity.yaw;
+      yaw_vel_mode_ = true;
+    } else {
+      if (yaw_vel_mode_) {
+        target_yaw_ = cur_yaw_.load(std::memory_order_relaxed);
+        yaw_pid_.Reset();
+      }
+      target_yaw_vel_ = 0.0;
+      yaw_vel_mode_ = false;
+    }
   } else {
     RCLCPP_WARN(node_->get_logger(), "yaw cmd type[%d] isn't supported!", msg->yaw_type);
+  }
+}
+
+void GimbalController::gimbal_spin_cb(const example_interfaces::msg::Float32::SharedPtr msg)
+{
+  const double wz = static_cast<double>(msg->data);
+  last_spin_cmd_time_ = std::chrono::steady_clock::now();
+  if (std::abs(wz) > 1e-4) {
+    target_yaw_vel_ = wz;
+    yaw_vel_mode_ = true;
+  } else {
+    if (yaw_vel_mode_) {
+      target_yaw_ = cur_yaw_.load(std::memory_order_relaxed);
+      yaw_pid_.Reset();
+    }
+    target_yaw_vel_ = 0.0;
+    yaw_vel_mode_ = false;
   }
 }
 
@@ -155,6 +218,9 @@ void GimbalController::reset()
 {
   target_pitch_ = 0;
   target_yaw_ = 0;
+  target_yaw_vel_ = 0.0;
+  yaw_vel_mode_ = false;
+  yaw_pid_.Reset();
 }
 
 }  // namespace rmoss_gz_base

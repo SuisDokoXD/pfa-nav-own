@@ -14,6 +14,9 @@
 
 #include "fake_vel_transform/fake_vel_transform.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -162,14 +165,21 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
 {
   std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
   has_odom_ = true;
+  current_robot_base_angle_ = tf2::getYaw(msg->pose.pose.orientation);
+  current_robot_base_wz_ = std::clamp(msg->twist.twist.angular.z, -10.0, 10.0);
+  last_odom_stamp_ = rclcpp::Time(msg->header.stamp, this->get_clock()->get_clock_type());
+}
 
-  // Keep gimbal yaw fresh when controller is idle OR when override/align mode is active
-  if (
-    override_active_ || align_wz_active_ ||
-    (rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT)
-  {
-    current_robot_base_angle_ = tf2::getYaw(msg->pose.pose.orientation);
+double FakeVelTransform::liveRobotBaseAngleLocked()
+{
+  double angle = current_robot_base_angle_;
+  if (has_odom_ && std::abs(current_robot_base_wz_) > 1e-3 && last_odom_stamp_.nanoseconds() > 0) {
+    const double dt = (this->get_clock()->now() - last_odom_stamp_).seconds();
+    if (dt > 0.0 && dt < 0.25) {
+      angle += current_robot_base_wz_ * std::min(dt, 0.15);
+    }
   }
+  return angle;
 }
 
 void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -185,7 +195,7 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
     (rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT) {
     // If received velocity cannot be synchronized, publish it directly
     auto aft_tf_vel =
-      transformVelocity(*msg, static_cast<float>(current_robot_base_angle_), !align_wz_active_);
+      transformVelocity(*msg, static_cast<float>(liveRobotBaseAngleLocked()), !align_wz_active_);
     if (align_wz_active_) {
       aft_tf_vel.angular.z = align_wz_;
     }
@@ -206,7 +216,12 @@ void FakeVelTransform::syncCallback(
   const nav_msgs::msg::Path::ConstSharedPtr & /*local_plan_msg*/)
 {
   std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
-  current_robot_base_angle_ = tf2::getYaw(odom_msg->pose.pose.orientation);
+  const rclcpp::Time odom_stamp(odom_msg->header.stamp, this->get_clock()->get_clock_type());
+  if (!has_odom_ || last_odom_stamp_.nanoseconds() == 0 || odom_stamp >= last_odom_stamp_) {
+    current_robot_base_angle_ = tf2::getYaw(odom_msg->pose.pose.orientation);
+    current_robot_base_wz_ = std::clamp(odom_msg->twist.twist.angular.z, -10.0, 10.0);
+    last_odom_stamp_ = odom_stamp;
+  }
   has_odom_ = true;
 
   if (override_active_) {
@@ -216,7 +231,7 @@ void FakeVelTransform::syncCallback(
     return;
   }
 
-  float yaw_diff = static_cast<float>(current_robot_base_angle_);
+  float yaw_diff = static_cast<float>(liveRobotBaseAngleLocked());
   geometry_msgs::msg::Twist aft_tf_vel =
     transformVelocity(*latest_cmd_vel_, yaw_diff, !align_wz_active_);
   if (align_wz_active_) {
@@ -244,7 +259,7 @@ void FakeVelTransform::publishActiveCommandLocked()
   }
 
   auto aft_tf_vel =
-    transformVelocity(base_twist, static_cast<float>(current_robot_base_angle_), use_spin);
+    transformVelocity(base_twist, static_cast<float>(liveRobotBaseAngleLocked()), use_spin);
   if (align_wz_active_) {
     aft_tf_vel.angular.z = align_wz_;
   }
@@ -259,7 +274,7 @@ void FakeVelTransform::publishTransform()
     if (!has_odom_) {
       return;
     }
-    angle_snapshot = current_robot_base_angle_;
+    angle_snapshot = liveRobotBaseAngleLocked();
 
     const auto now_steady = std::chrono::steady_clock::now();
     if (override_active_) {
@@ -290,6 +305,13 @@ void FakeVelTransform::publishTransform()
       {
         publishActiveCommandLocked();
       }
+    } else if (
+      latest_cmd_vel_ &&
+      std::abs(current_robot_base_wz_) > 0.05 &&
+      (rclcpp::Clock().now() - last_controller_activate_time_).seconds() <= CONTROLLER_TIMEOUT)
+    {
+      // Keep gimbal-frame linear cmd_vel phase-locked at 50 Hz while gimbal_yaw spins continuously.
+      publishActiveCommandLocked();
     }
   }
 
