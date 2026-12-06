@@ -174,7 +174,10 @@ sim_cboard_emulator:
     gimbal_yaw_joint_name: "gimbal_yaw_joint"
     lifter_joint_name: "fl_lift_joint"
     lifter_pos_top_m: 1.234
-    lifter_pos_bottom_m: 0.04
+    # q_cmd=0.13 rad (~q_act=0.10 rad under Gazebo gravity): +11.0 mm belly clearance (clears +7 mm
+    # INNER T1 floor ridges & concave ramp feet; avoids negative belly clearance during BACK_OUT)
+    # while keeping yaw_top=0.2425 m (+17.5 mm T1 center / +9.5 mm worst north-edge roof margin).
+    lifter_pos_bottom_m: 0.13
     # q=0.38 rad: exact 3D STL minimax on RMUC 2027 18.4deg+45deg ramp tunnels (+11.3mm belly & +11.0mm roof)
     lifter_pos_middle_m: 0.38
     lifter_pos_tol_m: 0.06

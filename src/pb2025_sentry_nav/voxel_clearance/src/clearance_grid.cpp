@@ -63,6 +63,9 @@ void ClearanceGrid::reset()
     }
   }
   classified_cells_.clear();
+  has_z_ref_ = false;
+  z_ref_base_z_ = 0.0;
+  z_ref_accum_dxy_ = 0.0;
 }
 
 void ClearanceGrid::setParams(const ClearanceParams & params)
@@ -114,9 +117,65 @@ void ClearanceGrid::setParams(const ClearanceParams & params)
   }
 }
 
+void ClearanceGrid::shiftVerticalFrame(double dz)
+{
+  const int d_iz = static_cast<int>(std::lround(dz * inv_z_res_));
+  for (int sy = 0; sy < grid_width_; ++sy) {
+    const size_t row_off = static_cast<size_t>(sy * row_words_);
+    const size_t col_base = static_cast<size_t>(sy * grid_width_);
+    for (int w = 0; w < row_words_; ++w) {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(w)];
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        const int sx = (w << 6) + b;
+        Column & col = columns_[col_base + static_cast<size_t>(sx)];
+        if (!col.initialized) {
+          continue;
+        }
+        for (auto & bin : col.bins) {
+          bin.iz += d_iz;
+          bin.min_z += dz;
+          bin.max_z += dz;
+        }
+        if (col.last_ground_stamp > -1e8) {
+          col.last_ground_z += dz;
+        }
+      }
+    }
+  }
+}
+
 void ClearanceGrid::updateRobotPose(
   double robot_x, double robot_y, double base_z, double lidar_z_offset)
 {
+  if (pose_initialized_) {
+    const double step_dxy = std::hypot(robot_x - robot_x_, robot_y - robot_y_);
+    if (!has_z_ref_) {
+      z_ref_base_z_ = base_z_;
+      z_ref_accum_dxy_ = 0.0;
+      has_z_ref_ = true;
+    }
+    z_ref_accum_dxy_ += step_dxy;
+    const double dz_ref = base_z - z_ref_base_z_;
+    // Even on a 33 deg ramp, horizontal travel dxy cannot change true terrain Z by > 0.65 * dxy.
+    // A larger vertical step (e.g. Point-LIO Z drop/rebound during a stationary lift or ramp stall)
+    // is a pure vertical frame shift: shift existing bins & ground memory in lockstep to prevent
+    // flat floors from turning into a 1,000-cell false obstacle sea while keeping low beams intact.
+    const double max_phys_dz = 0.65 * z_ref_accum_dxy_ + 0.08;
+    if (std::abs(dz_ref) > max_phys_dz) {
+      shiftVerticalFrame(dz_ref);
+      z_ref_base_z_ = base_z;
+      z_ref_accum_dxy_ = 0.0;
+    } else if (z_ref_accum_dxy_ >= 0.25) {
+      z_ref_base_z_ = base_z;
+      z_ref_accum_dxy_ = 0.0;
+    }
+  } else {
+    has_z_ref_ = true;
+    z_ref_base_z_ = base_z;
+    z_ref_accum_dxy_ = 0.0;
+  }
   robot_x_ = robot_x;
   robot_y_ = robot_y;
   base_z_ = base_z;

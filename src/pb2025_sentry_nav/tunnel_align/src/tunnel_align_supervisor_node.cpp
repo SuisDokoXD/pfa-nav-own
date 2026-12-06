@@ -1663,6 +1663,8 @@ private:
     }
 
     PathTriggerParams trig_cfg = path_trigger_params_;
+    const double straight_max_look = std::max(trig_cfg.max_lookahead_m, 2.50);
+    trig_cfg.max_lookahead_m = straight_max_look;
     if (usingStaticTunnelMaskLocked() && trigger_only_on_tunnel_mask_) {
       trig_cfg.trigger_by_narrow_walls = false;
       trig_cfg.min_low_clearance_hits = std::min(2, std::max(1, trig_cfg.min_low_clearance_hits));
@@ -1692,10 +1694,14 @@ private:
         chk_center.y - doorway_stage_dist_m_ * sh};
       const double stage_dv = std::abs(
         -(stage_pt.x - robot_odom.x) * sh + (stage_pt.y - robot_odom.y) * ch);
-      // Do not interrupt Nav2 too early around 90-deg corners using the exact refined tunnel axis
-      // (prevents triggering at dv=0.90-0.94 m and aborting immediately after mask PCA refinement!).
-      const double max_stage_dv = (trig.dist_along_path_m > 1.35) ? 0.65 : 0.80;
-      trig_los_clear = (stage_dv <= max_stage_dv) && hasClearSegmentOdom(robot_odom, stage_pt, pts);
+      // Do not interrupt Nav2 too early around 90-deg corners using the exact refined tunnel axis,
+      // while allowing straight-ahead aligned approaches (stage_dv <= 0.40 m) up to 2.50 m so
+      // Nav2 does not wander into flanking entrance walls before handoff.
+      trig_los_clear =
+        isTunnelTriggerGeometryValid(
+          trig.dist_along_path_m, stage_dv, path_trigger_params_.max_lookahead_m,
+          straight_max_look, 0.40) &&
+        hasClearSegmentOdom(robot_odom, stage_pt, pts);
     }
     if (trig.triggered && trig_los_clear) {
       ahead_confirm_ticks_++;
@@ -1824,11 +1830,15 @@ private:
     if (next == State::LOWER_CHASSIS) {
       lower_settled_ = false;
       ramp_surge_state_ = 0;
+      bottom_unstick_surge_ = false;
     } else if (next == State::RAISE_CHASSIS) {
       raise_settled_ = false;
       ramp_surge_state_ = 0;
+      bottom_unstick_surge_ = false;
     } else if (next == State::STOP_AND_ALIGN_GIMBAL) {
       has_stop_align_target_ = false;
+      has_prev_stop_align_chassis_ = false;
+      stop_align_rot_stall_sec_ = 0.0;
       mid_traverse_lower_resume_ = false;
       mid_traverse_raise_resume_ = false;
       tried_middle_this_traverse_ = false;
@@ -1837,6 +1847,7 @@ private:
       stall_unstick_active_ = false;
       ramp_surge_state_ = 0;
       ramp_surge_attempts_ = 0;
+      bottom_unstick_surge_ = false;
       target_lower_pos_ = 1U;
     } else if (next == State::IDLE || next == State::BACK_OUT || next == State::RESTORE) {
       mid_traverse_lower_resume_ = false;
@@ -1844,6 +1855,7 @@ private:
       hold_opposing_plan_ticks_ = 0;
       back_out_unwedged_ = false;
       ramp_surge_state_ = 0;
+      bottom_unstick_surge_ = false;
       if (next == State::IDLE || next == State::RESTORE) {
         tried_middle_this_traverse_ = false;
         middle_stalled_this_traverse_ = false;
@@ -2228,6 +2240,59 @@ private:
 
       const bool stopped = (linear_speed <= stop_linear_vel_threshold_);
       const bool aligned = !align_gimbal_first_ || (has_lifter_state_ && tunnel_yaw_aligned_);
+      // Wall-wedged chassis escape during STOP_AND_ALIGN_GIMBAL: if the chassis is pinned against
+      // a single flanking wall (< 0.34 m) and fails to rotate (|wz| < 0.15 rad/s for >= 0.45 s)
+      // after the gimbal has locked, gently nudge 0.22 m/s laterally away from that wall.
+      const double stop_dt = 1.0 / std::max(5.0, control_rate_hz_);
+      double stop_yaw_rate = 0.0;
+      if (has_prev_stop_align_chassis_) {
+        stop_yaw_rate =
+          std::abs(normalizeAngleRad(chassis_odom_rad - prev_stop_align_chassis_rad_)) / stop_dt;
+      }
+      prev_stop_align_chassis_rad_ = chassis_odom_rad;
+      has_prev_stop_align_chassis_ = true;
+      if (align_gimbal_first_ && !aligned && elapsed >= 0.90) {
+        if (stop_yaw_rate < 0.15) {
+          stop_align_rot_stall_sec_ += stop_dt;
+        } else if (stop_yaw_rate >= 0.25) {
+          stop_align_rot_stall_sec_ = 0.0;
+        }
+        if (stop_align_rot_stall_sec_ >= 0.45) {
+          const double ref_h =
+            has_action_seed_heading_ ? action_seed_heading_odom_ : stop_align_target_odom_;
+          const double ch = std::cos(ref_h);
+          const double sh = std::sin(ref_h);
+          const auto & wpts =
+            ((wall_cloud_use_z_band_ || wall_cloud_pre_filtered_) && received_wall_cloud_3d_)
+            ? wall_points_3d_odom_ : wall_points_odom_;
+          double left_min = 1e9;
+          double right_min = 1e9;
+          for (const auto & p : wpts) {
+            const double dx = p.x - robot_odom.x;
+            const double dy = p.y - robot_odom.y;
+            const double u = dx * ch + dy * sh;
+            const double v = -dx * sh + dy * ch;
+            if (std::abs(u) <= 0.42 && std::abs(v) >= 0.15 && std::abs(v) <= 0.55) {
+              if (v > 0.0) {
+                left_min = std::min(left_min, v);
+              } else {
+                right_min = std::min(right_min, -v);
+              }
+            }
+          }
+          double v_nudge = 0.0;
+          if (left_min < 0.34 && right_min > left_min + 0.08) {
+            v_nudge = -0.22;
+          } else if (right_min < 0.34 && left_min > right_min + 0.08) {
+            v_nudge = +0.22;
+          }
+          if (std::abs(v_nudge) > 1e-3) {
+            publishOverride(true, -v_nudge * sh, v_nudge * ch);
+          }
+        }
+      } else {
+        stop_align_rot_stall_sec_ = 0.0;
+      }
       if ((elapsed >= min_stage_settle_sec_ && stopped && aligned) || elapsed >= align_timeout_sec_) {
         if (elapsed >= align_timeout_sec_) {
           RCLCPP_WARN(
@@ -3663,27 +3728,36 @@ private:
         }
         if (ramp_surge_state_ == 1) {
           const double surge_dt = (now() - ramp_surge_start_time_).seconds();
+          const double pull_dur = bottom_unstick_surge_ ? 0.35 : 0.55;
+          const double pull_spd = bottom_unstick_surge_ ? -0.55 : -0.95;
+          const double charge_spd = bottom_unstick_surge_ ? 1.45 : 2.35;
           const bool rear_clear = !isLiveFrontBlockedOdom(
             robot_odom, normalizeAngleRad(locked_tunnel_heading_odom_ + kPi));
-          if (surge_dt >= 0.55 || !rear_clear) {
+          if (surge_dt >= pull_dur || !rear_clear) {
             ramp_surge_state_ = 2;
             ramp_surge_start_time_ = now();
             traverse_progress_odom_ = robot_odom;
             traverse_last_progress_time_ = now();
-            fwd_speed = 2.35;
+            fwd_speed = charge_spd;
             RCLCPP_INFO(
               get_logger(),
-              "TRAVERSE uphill run-up #%d pull-back complete (%.2fs) -> charging forward at 2.35 m/s!",
-              ramp_surge_attempts_, surge_dt);
+              "TRAVERSE %s run-up #%d pull-back complete (%.2fs) -> charging forward at %.2f m/s!",
+              bottom_unstick_surge_ ? "BOTTOM-unstick" : "uphill",
+              ramp_surge_attempts_, surge_dt, charge_spd);
           } else {
-            fwd_speed = -0.95;
+            fwd_speed = pull_spd;
           }
         } else if (ramp_surge_state_ == 2) {
           const double surge_dt = (now() - ramp_surge_start_time_).seconds();
-          if (surge_dt >= 1.50 || (surge_dt >= 0.60 && climb_sin < 0.025)) {
+          const double charge_dur = bottom_unstick_surge_ ? 0.90 : 1.50;
+          const double charge_spd = bottom_unstick_surge_ ? 1.45 : 2.35;
+          if (surge_dt >= charge_dur ||
+              (!bottom_unstick_surge_ && surge_dt >= 0.60 && climb_sin < 0.025))
+          {
             ramp_surge_state_ = 0;
+            bottom_unstick_surge_ = false;
           } else {
-            fwd_speed = std::max(fwd_speed, 2.35);
+            fwd_speed = std::max(fwd_speed, charge_spd);
           }
         }
       }
@@ -3938,6 +4012,28 @@ private:
           enterStateLocked(State::LOWER_CHASSIS);
           publishStatus("TRAVERSE_RAMP_STALL -> MIDDLE");
           return;
+        }
+      }
+      // Ultra-low tunnel 1-shot BOTTOM snag unstick: when stalled >= 1.2s at BOTTOM where lifting
+      // to MIDDLE is unsafe, execute a brief centered 0.35s pull-back + 1.45 m/s momentum surge
+      // to clear floor seams/wheel snags before falling back to the 4.0s BACK_OUT watchdog.
+      if (entry_centered_ && ramp_surge_state_ == 0 && stall_sec >= 1.2 &&
+          lifter_pos_ == 1 && ramp_surge_attempts_ < 1)
+      {
+        const bool rear_clear = !isLiveFrontBlockedOdom(
+          robot_odom, normalizeAngleRad(locked_tunnel_heading_odom_ + kPi));
+        if (rear_clear) {
+          ramp_surge_attempts_++;
+          ramp_surge_state_ = 1;
+          bottom_unstick_surge_ = true;
+          ramp_surge_start_time_ = now();
+          traverse_progress_odom_ = robot_odom;
+          traverse_last_progress_time_ = now();
+          RCLCPP_WARN(
+            get_logger(),
+            "TRAVERSE snagged %.1fs at BOTTOM inside ultra-low tunnel -> 0.35s centered pull-back & surge!",
+            stall_sec);
+          publishStatus("TRAVERSE_BOTTOM_UNSTICK");
         }
       }
       if (entry_centered_ && stall_sec >= 4.0) {
@@ -4525,6 +4621,9 @@ private:
   double locked_chassis_target_odom_{0.0};
   bool has_stop_align_target_{false};
   double stop_align_target_odom_{0.0};
+  bool has_prev_stop_align_chassis_{false};
+  double prev_stop_align_chassis_rad_{0.0};
+  double stop_align_rot_stall_sec_{0.0};
   rclcpp::Time lifter_landed_time_{0, 0, RCL_ROS_TIME};
   Point2D traverse_start_odom_{0.0, 0.0};
   Point2D last_traverse_odom_{0.0, 0.0};
@@ -4538,8 +4637,9 @@ private:
   int stall_unstick_count_{0};
   bool stall_unstick_active_{false};
   Point2D stall_unstick_odom_{0.0, 0.0};
-  int ramp_surge_state_{0};       // 0=normal, 1=pull-back, 2=uphill forward charge
+  int ramp_surge_state_{0};       // 0=normal, 1=pull-back, 2=forward charge
   int ramp_surge_attempts_{0};
+  bool bottom_unstick_surge_{false};
   rclcpp::Time ramp_surge_start_time_{0, 0, RCL_ROS_TIME};
   bool mid_traverse_lower_resume_{false};
   bool mid_traverse_raise_resume_{false};

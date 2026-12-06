@@ -1112,4 +1112,19 @@ TEST(TunnelGeometryTest, ChassisYawDecoupledFromGimbalSlewEliminatesWhip)
   (void)gov_old;
 }
 
+TEST(TunnelGeometryTest, StraightAheadLookaheadAllowsEarlyTriggerWhileBlindCornerRejected)
+{
+  // Reproduces stage1_left_v12 Leg 2: aligned straight-ahead approach at 2.15-2.40 m with tiny
+  // lateral offset (stage_dv <= 0.40 m) triggers cleanly up to 2.50 m so Nav2 never wanders into
+  // flanking entrance walls, while oblique (>0.40 m) and 90-deg blind corners (>0.65 m) stay blocked.
+  EXPECT_TRUE(isTunnelTriggerGeometryValid(2.15, 0.05, 2.10, 2.50, 0.40));
+  EXPECT_TRUE(isTunnelTriggerGeometryValid(2.45, 0.35, 2.10, 2.50, 0.40));
+  EXPECT_FALSE(isTunnelTriggerGeometryValid(2.60, 0.05, 2.10, 2.50, 0.40));
+  EXPECT_FALSE(isTunnelTriggerGeometryValid(2.25, 0.55, 2.10, 2.50, 0.40));
+  EXPECT_FALSE(isTunnelTriggerGeometryValid(2.25, 0.88, 2.10, 2.50, 0.40));
+  EXPECT_FALSE(isTunnelTriggerGeometryValid(1.60, 0.72, 2.10, 2.50, 0.40));
+  EXPECT_TRUE(isTunnelTriggerGeometryValid(1.90, 0.55, 2.10, 2.50, 0.40));
+  EXPECT_TRUE(isTunnelTriggerGeometryValid(1.10, 0.72, 2.10, 2.50, 0.40));
+}
+
 }  // namespace tunnel_align

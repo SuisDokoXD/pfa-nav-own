@@ -220,6 +220,7 @@ private:
 
   int worldToGrid(double v) const;
   int wrapIndex(int idx) const;
+  void shiftVerticalFrame(double dz);
   static void resetColumnPreservingBins(Column & col, int world_ix, int world_iy);
   Column * getOrCreateColumn(int world_ix, int world_iy);
   const Column * findColumn(int world_ix, int world_iy) const;
@@ -254,6 +255,9 @@ private:
   double robot_y_ = 0.0;
   double base_z_ = 0.0;
   double lidar_z_offset_ = -1.0;
+  bool has_z_ref_ = false;
+  double z_ref_base_z_ = 0.0;
+  double z_ref_accum_dxy_ = 0.0;
   int center_ix_ = 0;
   int center_iy_ = 0;
   int center_slot_x_ = 0;

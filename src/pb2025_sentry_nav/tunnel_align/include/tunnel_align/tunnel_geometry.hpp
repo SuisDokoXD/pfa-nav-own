@@ -244,6 +244,16 @@ struct GoalClampResult
   Point2D goal{0.0, 0.0};
 };
 
+/// Validate approach-trigger geometry: blocks premature 90-deg blind-corner triggers
+/// (`stage_dv > 0.65 m` far / `0.80 m` close), while allowing well-aligned straight-ahead
+/// approaches (`stage_dv <= straight_max_dv_m`) to trigger up to `straight_max_lookahead_m`
+/// so Nav2 never drifts into a flanking wall corner right outside the tunnel mouth.
+bool isTunnelTriggerGeometryValid(
+  double dist_along_path_m, double stage_dv_m,
+  double base_max_lookahead_m,
+  double straight_max_lookahead_m = 2.50,
+  double straight_max_dv_m = 0.40);
+
 /// Clamp an out-of-bounds goal along the ray from `start` into `[min_x, max_x] x [min_y, max_y]`
 /// inset by `inset_m`. Goals already inside the costmap bounds are returned untouched.
 /// Prevents ROS 2 Humble SmacPlanner2D from wrapping out-of-bounds SLAM goals modulo map width.

@@ -16,6 +16,8 @@
                          use_expected_heading="true"/>
             <ClearEntireCostmap name="ClearLocalCostmap-PostTunnel"
                                 service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-PostTunnel"
+                                service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
         </ForceFailure>
         <PipelineSequence name="NavigateWithReplanning">

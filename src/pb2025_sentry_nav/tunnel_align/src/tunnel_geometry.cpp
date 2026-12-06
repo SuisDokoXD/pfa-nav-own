@@ -1472,6 +1472,26 @@ GoalClampResult clampGoalToBounds(
   return res;
 }
 
+bool isTunnelTriggerGeometryValid(
+  double dist_along_path_m, double stage_dv_m,
+  double base_max_lookahead_m,
+  double straight_max_lookahead_m,
+  double straight_max_dv_m)
+{
+  if (!std::isfinite(dist_along_path_m) || !std::isfinite(stage_dv_m) || dist_along_path_m < 0.0) {
+    return false;
+  }
+  const double abs_dv = std::abs(stage_dv_m);
+  const double max_stage_dv = (dist_along_path_m > 1.35) ? 0.65 : 0.80;
+  if (abs_dv > max_stage_dv) {
+    return false;
+  }
+  if (dist_along_path_m > base_max_lookahead_m) {
+    return (dist_along_path_m <= straight_max_lookahead_m) && (abs_dv <= straight_max_dv_m);
+  }
+  return true;
+}
+
 CircularOffsetFilter::CircularOffsetFilter(double alpha)
 : alpha_(std::clamp(alpha, 0.01, 1.0))
 {

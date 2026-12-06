@@ -1830,3 +1830,66 @@ TEST(ClearanceGridTest, SameColumnOverheadHardObstacleWipesLatchOnlyForRealLowBl
   grid.classify(3.0);
   EXPECT_EQ(grid.queryCell(0.85, 0.05), CellClass::UNKNOWN);
 }
+
+TEST(ClearanceGridTest, PointLioLargeZJumpShiftsGridFrameWithoutRedSea)
+{
+  // Reproduces stage2_prior_v6 Leg 3: Point-LIO Z drops -0.51 m during stationary LOWER_CHASSIS
+  // (-0.34 -> -0.85) and then rebounds +0.93 m (-0.85 -> +0.08) in 1.5 s.
+  // Vertical frame synchronization must keep flat floor FREE (zero red sea) and preserve the
+  // confirmed LOW_CLEARANCE overhead beam, while normal 20-deg uphill driving never triggers shift.
+  ClearanceParams params;
+  params.xy_resolution = 0.10;
+  params.z_resolution = 0.02;
+  params.decay_time = 1.5;
+  params.ground_memory_time = 60.0;
+  params.max_ground_thickness = 0.12;
+  params.max_step_height = 0.09;
+  params.robot_height_high = 0.330;
+  params.robot_height_low = 0.205;
+  params.clearance_margin_high = 0.030;
+  params.clearance_margin_low = 0.005;
+  params.min_obstacle_confirm_frames = 1;
+  params.min_low_clearance_confirm_frames = 1;
+  params.despeckle_isolated_obstacles = false;
+  params.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(params);
+  grid.updateRobotPose(0.0, 0.0, -0.34, 0.3048);
+  std::vector<Point3D> pts_t1;
+  appendFlatSurface(pts_t1, 0.45, 2.20, -0.55, 0.55, -0.34, 0.05);
+  for (double z = -0.07; z <= 0.12; z += 0.03) {
+    pts_t1.push_back({1.05, 0.05, z});
+  }
+  grid.insertPoints(pts_t1, 1.0);
+  grid.classify(1.0);
+  ASSERT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+  ASSERT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
+
+  // Stationary lift freeze -> unfreeze after -0.51 m Point-LIO Z drop
+  grid.setFrozen(true);
+  grid.setFrozen(false);
+  grid.updateRobotPose(0.0, 0.0, -0.85, 0.2226);
+  std::vector<Point3D> pts_t2;
+  appendFlatSurface(pts_t2, 0.45, 2.20, -0.55, 0.55, -0.85, 0.05);
+  for (double z = -0.58; z <= -0.39; z += 0.03) {
+    pts_t2.push_back({1.05, 0.05, z});
+  }
+  grid.insertPoints(pts_t2, 1.8);
+  grid.classify(1.8);
+  EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
+
+  // Violent +0.93 m Z rebound while nearly stationary -> zero false HARD_OBSTACLE on flat floor!
+  grid.updateRobotPose(0.03, 0.0, +0.08, 0.2226);
+  std::vector<Point3D> pts_t3;
+  appendFlatSurface(pts_t3, 0.45, 2.20, -0.55, 0.55, +0.08, 0.05);
+  for (double z = +0.35; z <= +0.54; z += 0.03) {
+    pts_t3.push_back({1.05, 0.05, z});
+  }
+  grid.insertPoints(pts_t3, 2.2);
+  grid.classify(2.2);
+  EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.85, 0.25), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.lastStats().total_hard, 0U);
+}
