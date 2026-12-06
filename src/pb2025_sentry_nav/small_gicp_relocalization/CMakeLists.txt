@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
 project(small_gicp_relocalization)
 
-## Use C++14
-set(CMAKE_CXX_STANDARD 14)
+## Use C++17 (matches ROS 2 Humble & GTSAM 4.2)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 ## By adding -Wall and -Werror, the compiler does not ignore warnings anymore,
@@ -18,22 +18,60 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(ament_cmake_auto REQUIRED)
 find_package(OpenMP REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(small_gicp REQUIRED)
+find_package(GTSAM REQUIRED)
+find_package(GTSAM_UNSTABLE REQUIRED)
 ament_auto_find_build_dependencies()
 
 ###########
 ## Build ##
 ###########
 
-ament_auto_add_library(${PROJECT_NAME} SHARED
-  DIRECTORY src
+# Pure C++ GTSAM fixed-lag localization smoother (unit-testable without ROS)
+add_library(localization_smoother SHARED
+  src/localization_smoother.cpp
+)
+target_include_directories(localization_smoother
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_include_directories(localization_smoother
+  SYSTEM PUBLIC
+    ${EIGEN3_INCLUDE_DIRS}
+    ${GTSAM_INCLUDE_DIR}
+    ${GTSAM_UNSTABLE_INCLUDE_DIR}
+)
+target_link_libraries(localization_smoother
+  PUBLIC
+    gtsam
+    gtsam_unstable
 )
 
-target_link_libraries(${PROJECT_NAME} OpenMP::OpenMP_CXX small_gicp::small_gicp)
+ament_auto_add_library(${PROJECT_NAME} SHARED
+  src/small_gicp_relocalization.cpp
+)
+target_include_directories(${PROJECT_NAME}
+  SYSTEM PRIVATE
+    ${GTSAM_INCLUDE_DIR}
+    ${GTSAM_UNSTABLE_INCLUDE_DIR}
+)
+target_link_libraries(${PROJECT_NAME}
+  localization_smoother
+  OpenMP::OpenMP_CXX
+  small_gicp::small_gicp
+)
 
 rclcpp_components_register_node(${PROJECT_NAME}
   PLUGIN small_gicp_relocalization::SmallGicpRelocalizationNode
   EXECUTABLE ${PROJECT_NAME}_node
+)
+
+install(TARGETS localization_smoother
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
 )
 
 #############
@@ -41,8 +79,22 @@ rclcpp_components_register_node(${PROJECT_NAME}
 #############
 
 if(BUILD_TESTING)
-set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
-find_package(ament_lint_auto REQUIRED)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_localization_smoother
+    test/test_localization_smoother.cpp
+  )
+  target_link_libraries(test_localization_smoother
+    localization_smoother
+  )
+  target_include_directories(test_localization_smoother
+    SYSTEM PRIVATE
+      ${EIGEN3_INCLUDE_DIRS}
+      ${GTSAM_INCLUDE_DIR}
+      ${GTSAM_UNSTABLE_INCLUDE_DIR}
+  )
+
+  set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
+  find_package(ament_lint_auto REQUIRED)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE
     ament_cmake_uncrustify
     ament_cmake_flake8

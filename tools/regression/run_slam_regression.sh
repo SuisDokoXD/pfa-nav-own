@@ -12,6 +12,7 @@ TAG="slam_reg"
 OUT_DIR="${OUT_DIR:-$WS_ROOT/log/regression}"
 ROUTE="left_tunnel"
 USE_RVIZ="${USE_RVIZ:-False}"
+USE_ISAM2="${USE_ISAM2:-False}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 
 usage() {
@@ -24,6 +25,7 @@ Options:
       --tag NAME       Output file prefix (default: $TAG)
       --route NAME     Test route: left_tunnel | outpost (default: $ROUTE)
       --out-dir DIR    Directory for logs, saved map, preview PNG, and JSON (default: $OUT_DIR)
+      --isam2          Enable Phase 1 loop_closure_3d (GTSAM iSAM2) & export closed/open-loop PCDs
       --rviz           Launch RViz during the test
   -h, --help           Show this help
 
@@ -46,6 +48,10 @@ while [[ $# -gt 0 ]]; do
     --out-dir)
       OUT_DIR="${2:?--out-dir requires a value}"
       shift 2
+      ;;
+    --isam2)
+      USE_ISAM2="True"
+      shift
       ;;
     --rviz)
       USE_RVIZ="True"
@@ -109,11 +115,21 @@ for _ in $(seq 1 25); do
   sleep 1
 done
 
-echo "[$TAG] Launching Nav2 SLAM Mode A (slam:=True, no prior map, no static mask)..."
+echo "[$TAG] Launching Nav2 SLAM Mode A (slam:=True, isam2=$USE_ISAM2, no prior map, no static mask)..."
+slam_extra_args=()
+if [[ "$USE_ISAM2" == "True" ]]; then
+  slam_extra_args+=(
+    use_isam2_loop_closure:=True
+    isam2_output_pcd:="$OUT_DIR/${TAG}_isam2.pcd"
+    isam2_open_loop_pcd:="$OUT_DIR/${TAG}_openloop.pcd"
+    isam2_trajectory_dump:="$OUT_DIR/${TAG}_traj.csv"
+  )
+fi
 setsid ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
   world:=rmuc_2027 robot_model:="$ROBOT_MODEL" slam:=True \
   use_voxel_clearance:=True use_tunnel_align:=True use_rviz:="$USE_RVIZ" \
   auto_save_map:=False auto_save_pcd:=False \
+  "${slam_extra_args[@]}" \
   > "$OUT_DIR/${TAG}_nav.log" 2>&1 &
 NAV_PID=$!
 
@@ -360,6 +376,12 @@ print(
 node.destroy_node()
 rclpy.shutdown()
 PY
+
+if [[ "$USE_ISAM2" == "True" ]]; then
+  echo "[$TAG] Calling /red_standard_robot1/loop_closure_3d/save_optimized_pcd..."
+  timeout 25s ros2 service call /red_standard_robot1/loop_closure_3d/save_optimized_pcd \
+    std_srvs/srv/Trigger "{}" || echo "[$TAG] WARN: save_optimized_pcd call failed"
+fi
 
 echo "=== VOXEL HEALTH + SLAM 2D MAP AUDIT ==="
 python3 "$REG_DIR/voxel_health_audit.py" \

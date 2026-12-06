@@ -14,6 +14,7 @@ Defaults:
   WORLD                   rmuc_2027
   INSTALL_NAME            game
   ROBOT_MODEL             new_sentry_robot (enables voxel_clearance & tunnel_align by default)
+  USE_ISAM2_LOOP_CLOSURE  False (set True to run background iSAM2 3D loop closure & prefer scans_isam2.pcd)
   NAMESPACE               red_standard_robot1
   GAZEBO_STARTUP_SECONDS  8
   SAVE_TIMEOUT            20s
@@ -39,6 +40,7 @@ SIM_PCD_DIR="$BRINGUP_DIR/pcd/simulation"
 NAMESPACE="${NAMESPACE:-red_standard_robot1}"
 WORLD="${WORLD:-rmuc_2027}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
+USE_ISAM2_LOOP_CLOSURE="${USE_ISAM2_LOOP_CLOSURE:-False}"
 INSTALL_NAME="${INSTALL_NAME:-game}"
 MAP_NAME="${MAP_NAME:-}"
 SAVE_TIMEOUT="${SAVE_TIMEOUT:-20s}"
@@ -66,6 +68,8 @@ if [[ -z "$MAP_NAME" ]]; then
 fi
 
 MAP_BASE="$WORK_DIR/$MAP_NAME"
+SESSION_MARKER="$WORK_DIR/.session_start"
+ISAM2_PCD_SAVED=0
 
 launch_args=("$@")
 
@@ -175,7 +179,31 @@ call_save_map() {
     "{map_topic: '$map_topic', map_url: '$MAP_BASE', image_format: 'pgm', map_mode: 'trinary', free_thresh: 0.25, occupied_thresh: 0.65}"
 }
 
+call_save_isam2_pcd() {
+  local service="/${NAMESPACE}/loop_closure_3d/save_optimized_pcd"
+  if [[ -z "$NAMESPACE" ]]; then
+    service="/loop_closure_3d/save_optimized_pcd"
+  fi
+
+  if ! timeout 3s ros2 service list 2>/dev/null | grep -Fxq "$service"; then
+    return 1
+  fi
+
+  log "Saving iSAM2 closed-loop 3D PCD via $service..."
+  if timeout "$SAVE_TIMEOUT" ros2 service call "$service" std_srvs/srv/Trigger "{}"; then
+    ISAM2_PCD_SAVED=1
+    return 0
+  fi
+  return 1
+}
+
 find_latest_pcd() {
+  local isam2_pcd="$POINT_LIO_PCD_DIR/scans_isam2.pcd"
+  if [[ -f "$isam2_pcd" ]] && { [[ "$ISAM2_PCD_SAVED" -eq 1 ]] || { [[ -f "$SESSION_MARKER" ]] && [[ "$isam2_pcd" -nt "$SESSION_MARKER" ]]; }; }; then
+    printf '%s\n' "$isam2_pcd"
+    return
+  fi
+
   if [[ -f "$POINT_LIO_PCD_DIR/scans.pcd" ]]; then
     printf '%s\n' "$POINT_LIO_PCD_DIR/scans.pcd"
     return
@@ -220,6 +248,7 @@ cleanup() {
 
   log "Finishing simulation SLAM session..."
   call_save_map || log "Map save failed; will still try to stop launch and install existing outputs."
+  call_save_isam2_pcd || log "iSAM2 loop closure service not active or save skipped; will check shutdown output / scans.pcd."
 
   stop_process_group "simulation SLAM launch" "${slam_pid:-}"
   stop_process_group "Gazebo launch" "${gazebo_pid:-}"
@@ -249,6 +278,7 @@ EOF
 
 source_ros
 mkdir -p "$WORK_DIR" "$SIM_MAP_DIR" "$SIM_PCD_DIR" "$ROS_LOG_DIR"
+touch "$SESSION_MARKER"
 export ROS_LOG_DIR
 
 gazebo_cmd=(
@@ -271,6 +301,9 @@ if ! has_launch_arg "use_voxel_clearance"; then
 fi
 if ! has_launch_arg "use_tunnel_align"; then
   slam_cmd+=(use_tunnel_align:="$USE_TUNNEL_ALIGN")
+fi
+if ! has_launch_arg "use_isam2_loop_closure"; then
+  slam_cmd+=(use_isam2_loop_closure:="$USE_ISAM2_LOOP_CLOSURE")
 fi
 slam_cmd+=("${launch_args[@]}")
 

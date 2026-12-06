@@ -1,19 +1,89 @@
 loop_closure_3d:
   ros__parameters:
-    # Keyframe selection
-    keyframe_distance_threshold: 2.0      # meters (INCREASED to reduce keyframes)
-    keyframe_rotation_threshold: 0.5      # radians (~29 degrees, INCREASED)
-
-    # Loop detection
-    loop_search_radius: 10.0              # meters
-    loop_closure_score_threshold: 0.5     # Lower is better (GICP error)
-    min_keyframes_for_loop: 10            # Minimum keyframes before attempting loop detection
-    skip_recent_keyframes: 5              # Skip the last N keyframes in loop search
-
-    # Point cloud processing
-    downsample_resolution: 0.5            # meters (INCREASED from 0.3 to reduce computation)
-    num_threads: 4                        # Number of threads for GICP
-
-    # Frame names
+    # Topic & frame wiring (aligned with loam_interface odom frame)
+    cloud_topic: "registered_scan"
+    odom_topic: "lidar_odometry"
+    lifter_state_topic: "lifter_state"
+    tunnel_align_status_topic: "tunnel_align_status"
     map_frame: "map"
     odom_frame: "odom"
+    base_frame: "base_footprint"
+    lidar_frame: "livox_horizontal_link"
+
+    # Keyframe selection (translation-only to avoid duplicate keyframes during top-spin)
+    keyframe_distance_threshold: 0.8      # meters
+    max_accumulated_points: 60000         # cap memory while stationary/spinning
+
+    # Loop detection (calibrated against 180-deg symmetric arenas, map-agnostic)
+    # RMUC 2027 closest 180-deg diagonal pair is 9.22 m (center obstacle min 6.0 m),
+    # so loop_search_radius <= 3.5 m physically blocks symmetric false candidates.
+    loop_search_radius: 3.5               # meters (was 10.0 m -> hit 9.22 m symmetric decoy!)
+    max_candidate_z_diff_m: 0.8           # meters
+    min_keyframes_for_loop: 15
+    skip_recent_keyframes: 12             # ~9.6 m minimum loop traversal
+    submap_half_window: 5                 # [j-5, j+5] target submap in candidate local frame
+    max_candidates: 3
+    min_candidate_spacing: 3
+    skip_loop_when_tilted: true           # defer loop edges to flat hub regions
+
+    # Submap-to-scan small_gicp settings
+    match_leaf_size: 0.25                 # meters (fast GICP matching on cropped local volume)
+    match_max_range_m: 12.0               # meters (drops distant arena skybox clutter from GICP)
+    match_max_z_m: 3.5                    # meters above ground-normalized base
+    export_leaf_size: 0.05                # meters (full-volume high-res closed-loop PCD export)
+    gicp_max_dist_sq: 1.0                 # m^2
+    gicp_max_iterations: 40
+    gicp_num_neighbors: 20
+    num_threads: 2
+    min_source_points: 80
+    min_target_points: 150
+
+    # 4-bar lifter isolation & ground-reference Z normalization (new_sentry_robot stroke: -91.2 mm)
+    freeze_during_lift: true
+    lift_settle_sec: 0.15
+    lidar_z_offset_high: 0.3048
+    lidar_z_offset_low: 0.2136
+
+    # GTSAM iSAM2 solver & tilt-adaptive odometry noise
+    relinearize_threshold: 0.05
+    relinearize_skip: 1
+    extra_loop_updates: 2
+    odom_rot_sigma: 0.01                  # rad
+    odom_xy_sigma: 0.015                  # m
+    odom_z_sigma: 0.015                   # m
+    tilt_threshold_deg: 6.0               # flags >= 6 deg ramps (e.g., 11.8 deg outpost slope)
+    tilted_rp_sigma: 0.04                 # rad (absorbs ramp pitch/roll error upon flat closure)
+    tilted_z_sigma: 0.08                  # m (absorbs ramp Z drift upon flat closure)
+    lift_z_sigma: 0.06                    # m (single edge crossing a lifter stroke)
+
+    # 3-layer loop validation gate (prior innovation + degeneracy + Cauchy robust kernel)
+    max_loop_trans_diff_m: 1.2
+    max_loop_yaw_diff_deg: 20.0
+    min_inlier_ratio: 0.45
+    max_mean_error: 0.60                  # small_gicp regularized plane units (~4.9 cm RMS)
+    min_trans_eigenvalue: 25.0            # rejects sparse void scans
+    min_trans_eig_ratio: 0.01             # rejects parallel-wall narrow tunnel degeneracy
+    info_scale: 0.005                     # scales small_gicp (1e-3) Hessian to realistic variance
+    min_rot_info: 10.0
+    max_rot_info: 10000.0                 # sigma_rot_min ~= 0.57 deg for 360-deg dual-Mid360
+    min_trans_info: 10.0
+    max_trans_info: 2500.0
+    cauchy_scale: 1.0
+
+    # Consecutive confirmation for large loop shifts (> 0.35 m)
+    large_loop_shift_threshold_m: 0.35
+    required_consecutive_large_loops: 2
+    consecutive_kf_window: 4
+    consecutive_consistency_trans_m: 0.30
+    consecutive_consistency_yaw_deg: 8.0
+
+    # Phase 1 safe default: keep static map->odom in slam_launch.py (no TF conflict)
+    publish_map_to_odom_tf: false
+    freeze_tf_in_tunnel: true
+
+    # Closed-loop 3D PCD export (overridden by slam_launch.py to point_lio/PCD/scans_isam2.pcd)
+    save_on_shutdown: true
+    export_in_lidar_init_frame: false
+    output_pcd_path: ""
+    open_loop_pcd_path: ""
+    trajectory_dump_path: ""

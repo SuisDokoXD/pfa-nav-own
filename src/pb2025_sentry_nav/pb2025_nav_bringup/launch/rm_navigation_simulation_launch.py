@@ -57,6 +57,7 @@ def generate_launch_description():
     bringup_dir = get_package_share_directory("pb2025_nav_bringup")
     voxel_clearance_dir = get_package_share_directory("voxel_clearance")
     tunnel_align_dir = get_package_share_directory("tunnel_align")
+    loop_closure_dir = get_package_share_directory("loop_closure_3d")
     launch_dir = os.path.join(bringup_dir, "launch")
     src_bringup_dir = _src_bringup_dir(bringup_dir)
     src_map_simulation_dir = os.path.join(src_bringup_dir, "map", "simulation")
@@ -93,6 +94,11 @@ def generate_launch_description():
     auto_save_map_intervals = LaunchConfiguration("auto_save_map_intervals")
     auto_save_pcd = LaunchConfiguration("auto_save_pcd")
     auto_save_pcd_interval = LaunchConfiguration("auto_save_pcd_interval")
+    use_isam2_loop_closure = LaunchConfiguration("use_isam2_loop_closure")
+    isam2_params_file = LaunchConfiguration("isam2_params_file")
+    isam2_output_pcd = LaunchConfiguration("isam2_output_pcd")
+    isam2_open_loop_pcd = LaunchConfiguration("isam2_open_loop_pcd")
+    isam2_trajectory_dump = LaunchConfiguration("isam2_trajectory_dump")
 
     configured_params = ParameterFile(
         RewrittenYaml(
@@ -247,6 +253,35 @@ def generate_launch_description():
         description="Number of LiDAR frames between point_lio accumulated PCD snapshots.",
     )
 
+    default_isam2_pcd = os.path.normpath(
+        os.path.join(src_bringup_dir, "..", "point_lio", "PCD", "scans_isam2.pcd")
+    )
+    declare_use_isam2_loop_closure_cmd = DeclareLaunchArgument(
+        "use_isam2_loop_closure",
+        default_value="False",
+        description="Run background GTSAM iSAM2 3D loop closure node during SLAM to export scans_isam2.pcd.",
+    )
+    declare_isam2_params_file_cmd = DeclareLaunchArgument(
+        "isam2_params_file",
+        default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
+        description="Full path to loop_closure_3d YAML parameter file.",
+    )
+    declare_isam2_output_pcd_cmd = DeclareLaunchArgument(
+        "isam2_output_pcd",
+        default_value=default_isam2_pcd,
+        description="Destination path for iSAM2 closed-loop 3D PCD export.",
+    )
+    declare_isam2_open_loop_pcd_cmd = DeclareLaunchArgument(
+        "isam2_open_loop_pcd",
+        default_value="",
+        description="Optional destination path for unoptimized open-loop keyframe PCD export.",
+    )
+    declare_isam2_trajectory_dump_cmd = DeclareLaunchArgument(
+        "isam2_trajectory_dump",
+        default_value="",
+        description="Optional CSV path dumping open-loop vs iSAM2-optimized keyframe poses.",
+    )
+
     declare_use_voxel_clearance_cmd = DeclareLaunchArgument(
         "use_voxel_clearance",
         default_value="False",
@@ -365,6 +400,11 @@ def generate_launch_description():
             "auto_save_map_intervals": auto_save_map_intervals,
             "auto_save_pcd": auto_save_pcd,
             "auto_save_pcd_interval": auto_save_pcd_interval,
+            "use_isam2_loop_closure": use_isam2_loop_closure,
+            "isam2_params_file": isam2_params_file,
+            "isam2_output_pcd": isam2_output_pcd,
+            "isam2_open_loop_pcd": isam2_open_loop_pcd,
+            "isam2_trajectory_dump": isam2_trajectory_dump,
         }.items(),
     )
 
@@ -404,6 +444,11 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_map_intervals_cmd)
     ld.add_action(declare_auto_save_pcd_cmd)
     ld.add_action(declare_auto_save_pcd_interval_cmd)
+    ld.add_action(declare_use_isam2_loop_closure_cmd)
+    ld.add_action(declare_isam2_params_file_cmd)
+    ld.add_action(declare_isam2_output_pcd_cmd)
+    ld.add_action(declare_isam2_open_loop_pcd_cmd)
+    ld.add_action(declare_isam2_trajectory_dump_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)

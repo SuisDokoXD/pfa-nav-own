@@ -30,6 +30,7 @@ from nav2_common.launch import RewrittenYaml
 def generate_launch_description():
     # Getting directories and launch-files
     bringup_dir = get_package_share_directory("pb2025_nav_bringup")
+    loop_closure_dir = get_package_share_directory("loop_closure_3d")
 
     # Input parameters declaration
     namespace = LaunchConfiguration("namespace")
@@ -43,6 +44,11 @@ def generate_launch_description():
     auto_save_map_intervals = LaunchConfiguration("auto_save_map_intervals")
     auto_save_pcd = LaunchConfiguration("auto_save_pcd")
     auto_save_pcd_interval = LaunchConfiguration("auto_save_pcd_interval")
+    use_isam2_loop_closure = LaunchConfiguration("use_isam2_loop_closure")
+    isam2_params_file = LaunchConfiguration("isam2_params_file")
+    isam2_output_pcd = LaunchConfiguration("isam2_output_pcd")
+    isam2_open_loop_pcd = LaunchConfiguration("isam2_open_loop_pcd")
+    isam2_trajectory_dump = LaunchConfiguration("isam2_trajectory_dump")
 
     # Variables
     lifecycle_nodes = ["map_saver"]
@@ -55,6 +61,16 @@ def generate_launch_description():
             source_file=params_file,
             root_key=namespace,
             param_rewrites=param_substitutions,
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
+
+    configured_isam2_params = ParameterFile(
+        RewrittenYaml(
+            source_file=isam2_params_file,
+            root_key=namespace,
+            param_rewrites={"use_sim_time": use_sim_time},
             convert_types=True,
         ),
         allow_substs=True,
@@ -127,6 +143,35 @@ def generate_launch_description():
         "auto_save_pcd_interval",
         default_value="300",
         description="Number of LiDAR frames between point_lio accumulated PCD snapshots.",
+    )
+
+    default_isam2_pcd = os.path.join(
+        workspace_root, "src", "pb2025_sentry_nav", "point_lio", "PCD", "scans_isam2.pcd"
+    )
+    declare_use_isam2_loop_closure_cmd = DeclareLaunchArgument(
+        "use_isam2_loop_closure",
+        default_value="False",
+        description="Run background GTSAM iSAM2 3D loop closure node to export closed-loop scans_isam2.pcd.",
+    )
+    declare_isam2_params_file_cmd = DeclareLaunchArgument(
+        "isam2_params_file",
+        default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
+        description="Full path to loop_closure_3d YAML parameter file.",
+    )
+    declare_isam2_output_pcd_cmd = DeclareLaunchArgument(
+        "isam2_output_pcd",
+        default_value=default_isam2_pcd,
+        description="Destination path for iSAM2 closed-loop 3D PCD export.",
+    )
+    declare_isam2_open_loop_pcd_cmd = DeclareLaunchArgument(
+        "isam2_open_loop_pcd",
+        default_value="",
+        description="Optional destination path to export matched unoptimized open-loop keyframe PCD.",
+    )
+    declare_isam2_trajectory_dump_cmd = DeclareLaunchArgument(
+        "isam2_trajectory_dump",
+        default_value="",
+        description="Optional CSV path dumping open-loop vs iSAM2-optimized keyframe poses.",
     )
 
     start_map_saver_server_cmd = Node(
@@ -268,6 +313,28 @@ def generate_launch_description():
         arguments=["--ros-args", "--log-level", log_level],
     )
 
+    # Optional Phase 1 GTSAM iSAM2 3D closed-loop mapping backend (publish_map_to_odom_tf=False)
+    start_loop_closure_3d_node = Node(
+        package="loop_closure_3d",
+        executable="loop_closure_node_exe",
+        name="loop_closure_3d",
+        output="screen",
+        condition=IfCondition(use_isam2_loop_closure),
+        respawn=use_respawn,
+        respawn_delay=2.0,
+        parameters=[
+            configured_isam2_params,
+            {
+                "use_sim_time": use_sim_time,
+                "publish_map_to_odom_tf": False,
+                "output_pcd_path": isam2_output_pcd,
+                "open_loop_pcd_path": isam2_open_loop_pcd,
+                "trajectory_dump_path": isam2_trajectory_dump,
+            },
+        ],
+        arguments=["--ros-args", "--log-level", log_level],
+    )
+
     ld = LaunchDescription()
 
     # Declare the launch options
@@ -282,6 +349,11 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_map_intervals_cmd)
     ld.add_action(declare_auto_save_pcd_cmd)
     ld.add_action(declare_auto_save_pcd_interval_cmd)
+    ld.add_action(declare_use_isam2_loop_closure_cmd)
+    ld.add_action(declare_isam2_params_file_cmd)
+    ld.add_action(declare_isam2_output_pcd_cmd)
+    ld.add_action(declare_isam2_open_loop_pcd_cmd)
+    ld.add_action(declare_isam2_trajectory_dump_cmd)
 
     # Running Map Saver Server
     ld.add_action(start_map_saver_server_cmd)
@@ -296,5 +368,6 @@ def generate_launch_description():
     # Add localization-related nodes needed in SLAM mode
     ld.add_action(start_loam_interface_node)
     ld.add_action(start_sensor_scan_generation_node)
+    ld.add_action(start_loop_closure_3d_node)
 
     return ld

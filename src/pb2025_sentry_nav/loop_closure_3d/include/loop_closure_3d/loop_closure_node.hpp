@@ -15,103 +15,183 @@
 #ifndef LOOP_CLOSURE_3D__LOOP_CLOSURE_NODE_HPP_
 #define LOOP_CLOSURE_3D__LOOP_CLOSURE_NODE_HPP_
 
-#include <memory>
-#include <vector>
-#include <deque>
-#include <thread>
-#include <mutex>
 #include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
-#include "rclcpp/rclcpp.hpp"
-#include "sensor_msgs/msg/point_cloud2.hpp"
-#include "nav_msgs/msg/odometry.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
-#include "visualization_msgs/msg/marker_array.hpp"
-#include "tf2_ros/transform_broadcaster.h"
-#include "tf2_ros/buffer.h"
-#include "tf2_ros/transform_listener.h"
-
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
-#include <Eigen/Dense>
+
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "loop_closure_3d/pose_graph_optimizer.hpp"
+#include "nav_msgs/msg/odometry.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/int32_multi_array.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "std_srvs/srv/trigger.hpp"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/transform_broadcaster.h"
+#include "tf2_ros/transform_listener.h"
+#include "visualization_msgs/msg/marker_array.hpp"
 
 namespace loop_closure_3d
 {
 
 struct KeyFrame
 {
-  int id;
-  rclcpp::Time timestamp;
-  Eigen::Isometry3d pose;  // odom frame
-  pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+  std::uint64_t id = 0;
+  double stamp_sec = 0.0;
+  Eigen::Isometry3d odom_pose = Eigen::Isometry3d::Identity();  // ground-normalized in odom frame
+  bool is_tilted = false;
+  int lifter_pos = 0;  // 0=TOP, 1=BOTTOM, 2=MIDDLE
+  double lidar_z_offset = 0.0;
+  pcl::PointCloud<pcl::PointXYZ>::ConstPtr cloud_match;   // local frame, coarse for GICP
+  pcl::PointCloud<pcl::PointXYZ>::ConstPtr cloud_export;  // local frame, dense for PCD export
+};
+
+struct StampedPose
+{
+  double stamp_sec = 0.0;
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
 };
 
 class LoopClosureNode : public rclcpp::Node
 {
 public:
   explicit LoopClosureNode(const rclcpp::NodeOptions & options);
-  ~LoopClosureNode();
+  ~LoopClosureNode() override;
 
 private:
-  void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
-  void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
+  void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
+  void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg);
+  void tunnelStatusCallback(const std_msgs::msg::String::ConstSharedPtr msg);
+  void saveOptimizedPcdCallback(
+    const std_srvs::srv::Trigger::Request::SharedPtr req,
+    std_srvs::srv::Trigger::Response::SharedPtr res);
 
-  void detectAndCorrectLoop();
-  void detectAndCorrectLoopAsync();  // Background thread version
-  bool detectLoopClosure(
-    const KeyFrame & current_kf,
-    KeyFrame & matched_kf,
-    Eigen::Isometry3d & relative_pose);
+  bool lookupClosestOdomLocked(double stamp_sec, Eigen::Isometry3d & out_pose) const;
+  bool shouldAddKeyFrameLocked(const Eigen::Isometry3d & current_pose) const;
 
-  void updateMapToOdomTransform(
-    const KeyFrame & current_kf,
-    const KeyFrame & matched_kf,
-    const Eigen::Isometry3d & relative_pose);
+  void triggerLoopDetectionAsync(std::uint64_t target_kf_id);
+  void runLoopDetectionWorker(std::uint64_t target_kf_id);
 
+  bool saveOptimizedMapFiles(std::string & message);
   void publishTransform();
-  void publishVisualization();
-
-  bool shouldAddKeyFrame(const Eigen::Isometry3d & current_pose);
+  void publishDiag();
+  void publishVisualizationLocked();
 
   // ROS interfaces
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tunnel_status_sub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_pcd_srv_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
   rclcpp::TimerBase::SharedPtr tf_timer_;
+  rclcpp::TimerBase::SharedPtr diag_timer_;
 
-  // Parameters
+  // Topic & frame parameters
+  std::string cloud_topic_;
+  std::string odom_topic_;
+  std::string lifter_state_topic_;
+  std::string tunnel_align_status_topic_;
+  std::string map_frame_;
+  std::string odom_frame_;
+  std::string base_frame_;
+  std::string lidar_frame_;
+
+  // Keyframe & loop search parameters
   double keyframe_distance_threshold_;
-  double keyframe_rotation_threshold_;
   double loop_search_radius_;
-  double loop_closure_score_threshold_;
-  double downsample_resolution_;
+  double max_candidate_z_diff_m_;
+  double match_leaf_size_;
+  double match_max_range_m_;
+  double match_max_z_m_;
+  double export_leaf_size_;
+  double gicp_max_dist_sq_;
+  int gicp_max_iterations_;
+  int gicp_num_neighbors_;
   int num_threads_;
   int min_keyframes_for_loop_;
   int skip_recent_keyframes_;
+  int submap_half_window_;
+  int max_candidates_;
+  int min_candidate_spacing_;
+  int max_accumulated_points_;
+  int min_source_points_;
+  int min_target_points_;
+  bool skip_loop_when_tilted_;
 
-  std::string map_frame_;
-  std::string odom_frame_;
+  // Lifter ground-reference normalization
+  bool freeze_during_lift_;
+  double lift_settle_sec_;
+  double lidar_z_offset_high_;
+  double lidar_z_offset_low_;
 
-  // State
+  // TF publishing (Phase 1 default: false to avoid conflicting with static map->odom)
+  bool publish_map_to_odom_tf_;
+  bool freeze_tf_in_tunnel_;
+
+  // PCD export parameters
+  std::string output_pcd_path_;
+  std::string open_loop_pcd_path_;
+  std::string trajectory_dump_path_;
+  bool save_on_shutdown_;
+  bool export_in_lidar_init_frame_;
+
+  // Backend optimizer
+  OptimizerParams opt_params_;
+  std::unique_ptr<PoseGraphOptimizer> optimizer_;
+
+  // Thread-safe state (all protected by data_mtx_)
+  mutable std::mutex data_mtx_;
   std::deque<KeyFrame> keyframes_;
-  int next_keyframe_id_;
-  Eigen::Isometry3d last_keyframe_pose_;
-  Eigen::Isometry3d map_to_odom_;
+  std::deque<StampedPose> odom_history_;
+  std::uint64_t next_keyframe_id_ = 0;
+  double latest_odom_stamp_sec_ = 0.0;
+  bool has_odom_ = false;
+  Eigen::Isometry3d last_keyframe_pose_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d map_to_odom_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d init_lidar_to_base_ = Eigen::Isometry3d::Identity();
+  bool has_init_lidar_tf_ = false;
 
   pcl::PointCloud<pcl::PointXYZ>::Ptr accumulated_cloud_;
-  nav_msgs::msg::Odometry::SharedPtr latest_odom_;
 
-  bool has_loop_correction_;
-  std::vector<std::pair<int, int>> loop_pairs_;  // For visualization
+  // Lifter & tunnel state
+  bool lifter_transformable_ = true;
+  int lifter_pos_ = 0;  // 0=TOP, 1=BOTTOM, 2=MIDDLE
+  double current_lidar_z_offset_ = 0.3048;
+  double lift_settled_since_sec_ = -1.0;
+  bool crossed_lift_pending_ = false;
+  bool in_tunnel_state_ = false;
 
-  // Thread safety for async loop detection
-  std::mutex map_to_odom_mutex_;
-  std::atomic<bool> loop_detection_running_;
+  // Diagnostics & bookkeeping
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> loop_pairs_;
+  std::size_t loops_accepted_ = 0;
+  std::size_t loops_rejected_ = 0;
+  std::size_t loops_pending_ = 0;
+  std::size_t dropped_lift_scans_ = 0;
+  bool saved_since_last_kf_ = false;
+
+  // Background loop detection thread
+  std::atomic<bool> loop_detection_running_{false};
+  std::atomic<bool> shutting_down_{false};
+  std::mutex thread_mtx_;
   std::thread loop_detection_thread_;
 };
 

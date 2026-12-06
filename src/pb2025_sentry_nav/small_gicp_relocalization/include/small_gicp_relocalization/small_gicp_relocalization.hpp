@@ -15,12 +15,15 @@
 #ifndef SMALL_GICP_RELOCALIZATION__SMALL_GICP_RELOCALIZATION_HPP_
 #define SMALL_GICP_RELOCALIZATION__SMALL_GICP_RELOCALIZATION_HPP_
 
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "Eigen/Geometry"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "pcl/io/pcd_io.h"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
@@ -29,6 +32,8 @@
 #include "small_gicp/pcl/pcl_point.hpp"
 #include "small_gicp/registration/reduction_omp.hpp"
 #include "small_gicp/registration/registration.hpp"
+#include "small_gicp_relocalization/localization_smoother.hpp"
+#include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
 #include "tf2_ros/transform_listener.h"
@@ -43,49 +48,95 @@ public:
 
 private:
   void registeredPcdCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+  void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
+  void lifterStateCallback(const std_msgs::msg::Int32MultiArray::SharedPtr msg);
   Eigen::Affine3d poseVectorToAffine(const std::vector<double> & pose) const;
   void loadGlobalMap(const std::string & file_name);
   void performRegistration();
   void publishTransform();
+  void publishDiagnostics();
   void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
 
   int num_threads_;
   int num_neighbors_;
+  int max_iterations_;
   float global_leaf_size_;
   float registered_leaf_size_;
   float max_dist_sq_;
+  float warmup_max_dist_sq_;
+  bool freeze_during_lift_;
+  double lift_settle_sec_;
+  bool use_isam2_smoother_;
+  int max_accumulated_points_;
   std::vector<double> init_pose_;
   std::vector<double> old_lidar_pose_;
 
   std::string map_frame_;
   std::string odom_frame_;
+  std::string odom_topic_;
+  std::string lifter_state_topic_;
   std::string prior_pcd_file_;
   std::string base_frame_;
   std::string robot_base_frame_;
   std::string lidar_frame_;
+
+  // Thread safety across scan/odom/lifter/initialpose callbacks and timers
+  mutable std::mutex data_mtx_;
+  mutable std::mutex result_mtx_;
+
   std::string current_scan_frame_id_;
   rclcpp::Time last_scan_time_;
+  bool has_scan_time_;
+  bool has_odom_;
+  Eigen::Isometry3d latest_odom_body_;
+  double latest_odom_stamp_sec_;
+
+  bool lifter_transformable_;
+  int lifter_pos_;
+  double lift_settled_since_sec_;
+  bool crossed_lift_pending_;
+
   bool registration_enabled_;
+  bool smoother_reset_pending_;
   Eigen::Isometry3d result_t_;
   Eigen::Isometry3d previous_result_t_;
 
-  pcl::PointCloud<pcl::PointXYZ>::Ptr global_map_;
-  pcl::PointCloud<pcl::PointXYZ>::Ptr registered_scan_;
+  SmootherParams smoother_params_;
+  std::unique_ptr<LocalizationSmoother> smoother_;
+
   pcl::PointCloud<pcl::PointXYZ>::Ptr accumulated_cloud_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr target_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr source_;
 
   std::shared_ptr<small_gicp::KdTree<pcl::PointCloud<pcl::PointCovariance>>> target_tree_;
-  std::shared_ptr<small_gicp::KdTree<pcl::PointCloud<pcl::PointCovariance>>> source_tree_;
   std::shared_ptr<
     small_gicp::Registration<small_gicp::GICPFactor, small_gicp::ParallelReductionOMP>>
     register_;
 
+  // Periodic diagnostics
+  std::size_t reg_total_ = 0;
+  std::size_t reg_accepted_ = 0;
+  std::size_t reg_odom_only_ = 0;
+  std::size_t reg_degen_steps_ = 0;
+  std::size_t reg_rej_inlier_ = 0;
+  std::size_t reg_rej_error_ = 0;
+  std::size_t reg_rej_innov_ = 0;
+  std::size_t dropped_lift_scans_ = 0;
+  double reg_ms_sum_ = 0.0;
+  double smooth_ms_sum_ = 0.0;
+  double last_inlier_ratio_ = 0.0;
+  double last_mean_error_ = 0.0;
+  double last_lambda_min_t_ = 0.0;
+  double last_lambda_max_t_ = 0.0;
+
   rclcpp::TimerBase::SharedPtr transform_timer_;
   rclcpp::TimerBase::SharedPtr register_timer_;
+  rclcpp::TimerBase::SharedPtr diag_timer_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

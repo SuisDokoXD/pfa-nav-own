@@ -1,0 +1,248 @@
+// Copyright 2025 Lihan Chen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+
+#include "small_gicp_relocalization/localization_smoother.hpp"
+
+namespace small_gicp_relocalization
+{
+namespace
+{
+
+constexpr double kDeg = M_PI / 180.0;
+
+Eigen::Isometry3d makePose(double x, double y, double z, double r, double p, double yaw)
+{
+  Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+  T.translation() << x, y, z;
+  T.linear() = (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+                Eigen::AngleAxisd(p, Eigen::Vector3d::UnitY()) *
+                Eigen::AngleAxisd(r, Eigen::Vector3d::UnitX()))
+                 .toRotationMatrix();
+  return T;
+}
+
+Eigen::Matrix<double, 6, 6> makeIsoHessian(double h_rot = 2e5, double h_trans = 2e5)
+{
+  Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+  H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * h_rot;
+  H.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * h_trans;
+  return H;
+}
+
+TEST(LocalizationSmootherTest, LocksLateralAxisWhilePropagatingDegenerateTunnelAxis)
+{
+  SmootherParams params;
+  params.lag_sec = 5.0;
+  params.warmup_frames = 2;
+  LocalizationSmoother smoother(params);
+
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  // Two open-hub warmup frames establishing exact pose
+  for (int k = 1; k <= 2; ++k) {
+    GicpMeasurement m;
+    m.valid = true;
+    m.converged = true;
+    m.T_map_body = makePose(0.5 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    m.H = makeIsoHessian();
+    m.inlier_ratio = 0.85;
+    m.mean_error = 0.05;
+    auto res = smoother.update(0.5 * k, m.T_map_body, m);
+    ASSERT_TRUE(res.priorAccepted());
+  }
+
+  // Enter narrow tunnel for 10 frames (5.0 s): X is degenerate (false +0.35 m longitudinal bias),
+  // while Y & Z have crisp parallel wall/floor constraints correcting a slow +0.01 m/step odom Y drift.
+  Eigen::Matrix<double, 6, 6> H_tunnel = Eigen::Matrix<double, 6, 6>::Zero();
+  H_tunnel.diagonal() << 2e5, 2e5, 2e5, 500.0, 3e5, 3.5e5;
+
+  for (int k = 3; k <= 12; ++k) {
+    const double true_x = 0.5 * k;
+    const double odom_y = 0.01 * (k - 2);  // accumulates +0.10 m lateral drift in odom
+    const Eigen::Isometry3d odom = makePose(true_x, odom_y, 0.0, 0.0, 0.0, 0.0);
+
+    GicpMeasurement m;
+    m.valid = true;
+    m.converged = true;
+    m.T_map_body = makePose(true_x + 0.35, 0.0, 0.0, 0.0, 0.0, 0.0);
+    m.H = H_tunnel;
+    m.inlier_ratio = 0.78;
+    m.mean_error = 0.08;
+
+    auto res = smoother.update(0.5 * k, odom, m);
+    ASSERT_TRUE(res.priorAccepted());
+    EXPECT_EQ(res.degenerate_trans_axes, 1);
+    // Longitudinal X resists the +0.35 m degenerate GICP bias
+    EXPECT_LT(std::abs(res.T_map_body_opt.translation().x() - true_x), 0.03);
+    // Lateral Y stays tightly anchored to tunnel walls (< 0.02 m) despite +0.10 m odom drift
+    EXPECT_LT(std::abs(res.T_map_body_opt.translation().y()), 0.02);
+  }
+}
+
+TEST(LocalizationSmootherTest, Rejects2mOutlierSpikeWithoutJump)
+{
+  SmootherParams params;
+  params.warmup_frames = 2;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.4 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.85, 0.05};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Inject a 2.0 m single-frame GICP outlier spike
+  const auto odom5 = makePose(2.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement spike{true, true, makePose(4.0, 0.0, 0.0, 0.0, 0.0, 0.0), makeIsoHessian(),
+                        0.90, 0.05};
+  auto res = smoother.update(2.5, odom5, spike);
+  EXPECT_EQ(res.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+  EXPECT_LT((res.T_map_body_opt.translation() - odom5.translation()).norm(), 0.01);
+
+  // Also test a moderate 0.25 m transient outlier (passes 0.8 m hard gate, damped by Huber + window)
+  const auto odom6 = makePose(2.4, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement mild{true, true, makePose(2.65, 0.0, 0.0, 0.0, 0.0, 0.0), makeIsoHessian(),
+                       0.80, 0.10};
+  auto res6 = smoother.update(3.0, odom6, mild);
+  EXPECT_TRUE(res6.priorAccepted());
+  EXPECT_LT(std::abs(res6.T_map_body_opt.translation().x() - 2.4), 0.05);
+}
+
+TEST(LocalizationSmootherTest, RejectsYawOutlierAndBadQualityMeasurements)
+{
+  SmootherParams params;
+  params.warmup_frames = 1;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  GicpMeasurement good{true, true, makePose(0.5, 0.0, 0.0, 0.0, 0.0, 0.0), makeIsoHessian(),
+                       0.9,  0.05};
+  ASSERT_TRUE(smoother.update(0.5, good.T_map_body, good).priorAccepted());
+
+  const auto odom2 = makePose(1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement bad_yaw{
+    true, true, makePose(1.0, 0.0, 0.0, 0.0, 0.0, 40.0 * kDeg), makeIsoHessian(), 0.9, 0.05};
+  EXPECT_EQ(
+    smoother.update(1.0, odom2, bad_yaw).prior_status, PriorStatus::REJECTED_INNOVATION_YAW);
+
+  GicpMeasurement low_inl{true, true, odom2, makeIsoHessian(), 0.15, 0.05};
+  EXPECT_EQ(
+    smoother.update(1.5, odom2, low_inl).prior_status, PriorStatus::REJECTED_LOW_INLIER_RATIO);
+
+  GicpMeasurement hi_err{true, true, odom2, makeIsoHessian(), 0.80, 2.0};
+  EXPECT_EQ(
+    smoother.update(2.0, odom2, hi_err).prior_status, PriorStatus::REJECTED_HIGH_MEAN_ERROR);
+}
+
+TEST(LocalizationSmootherTest, Survives6ConsecutiveNonConvergedFramesAndRecoversSmoothly)
+{
+  SmootherParams params;
+  params.lag_sec = 5.0;
+  params.warmup_frames = 1;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  GicpMeasurement m0{true, true, makePose(0.5, 0.0, 0.0, 0.0, 0.0, 0.0), makeIsoHessian(),
+                     0.9,  0.05};
+  ASSERT_TRUE(smoother.update(0.5, m0.T_map_body, m0).priorAccepted());
+
+  // 6 consecutive frames (3.0 s) where GICP does not converge
+  for (int k = 2; k <= 7; ++k) {
+    const auto odom = makePose(0.5 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement fail;
+    fail.valid = true;
+    fail.converged = false;
+    auto res = smoother.update(0.5 * k, odom, fail);
+    EXPECT_EQ(res.prior_status, PriorStatus::REJECTED_NOT_CONVERGED);
+    EXPECT_FALSE(res.solver_recovered);
+    EXPECT_NEAR(res.T_map_body_opt.translation().x(), 0.5 * k, 1e-4);
+  }
+
+  // Recover smoothly when GICP converges again across fixed-lag marginalization (> 5.0 s)
+  for (int k = 8; k <= 18; ++k) {
+    const auto odom = makePose(0.5 * k, 0.05, 0.0, 0.0, 0.0, 0.0);
+    const auto gt = makePose(0.5 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement ok{true, true, gt, makeIsoHessian(), 0.85, 0.05};
+    auto res = smoother.update(0.5 * k, odom, ok);
+    EXPECT_TRUE(res.priorAccepted());
+    EXPECT_FALSE(res.solver_recovered);
+  }
+  EXPECT_LT(std::abs(smoother.latestMapToOdom().translation().y() + 0.05), 0.01);
+}
+
+TEST(LocalizationSmootherTest, ResetsCleanlyOnInitialPoseAndWarmupSnaps)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.warmup_snap_trans_m = 0.25;
+  LocalizationSmoother smoother(params);
+
+  // Start near origin, then teleport via /initialpose to (10, -5)
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+  const auto new_m2o = makePose(10.0, -5.0, 0.0, 0.0, 0.0, 0.5);
+  const auto odom = makePose(1.0, 2.0, 0.0, 0.0, 0.0, 0.0);
+  smoother.reset(new_m2o, odom, 10.0);
+  EXPECT_TRUE(smoother.inWarmup());
+  EXPECT_LT((smoother.latestMapToOdom().translation() - new_m2o.translation()).norm(), 1e-9);
+
+  // First GICP match corrects a 0.60 m initial offset immediately via warmup snap
+  const auto true_body = new_m2o * odom * makePose(0.60, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement m{true, true, true_body, makeIsoHessian(), 0.88, 0.04};
+  auto res = smoother.update(10.5, odom, m);
+  EXPECT_EQ(res.prior_status, PriorStatus::ACCEPTED_WARMUP_SNAP);
+  EXPECT_LT((res.T_map_body_opt.translation() - true_body.translation()).norm(), 1e-6);
+}
+
+TEST(LocalizationSmootherTest, HandlesNonMonotonicTimestampsAndRotatedDegeneracy)
+{
+  SmootherParams params;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 10.0);
+
+  // Backward timestamp should not crash IncrementalFixedLagSmoother
+  const auto p1 = makePose(0.2, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement m1{true, true, p1, makeIsoHessian(), 0.9, 0.05};
+  auto res = smoother.update(9.5, p1, m1);
+  EXPECT_TRUE(res.priorAccepted());
+  EXPECT_FALSE(res.solver_recovered);
+
+  // 45-deg rotated tunnel degeneracy preserves exact eigenvector orientation
+  const double c = std::cos(M_PI / 4.0);
+  const double s = std::sin(M_PI / 4.0);
+  Eigen::Matrix3d R45;
+  R45 << c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0;
+  Eigen::Matrix3d D = Eigen::Vector3d(400.0, 2e5, 3e5).asDiagonal();
+  Eigen::Matrix<double, 6, 6> H_rot = Eigen::Matrix<double, 6, 6>::Zero();
+  H_rot.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+  H_rot.bottomRightCorner<3, 3>() = R45 * D * R45.transpose();
+
+  int degen_cnt = 0;
+  const auto H_spd =
+    LocalizationSmoother::shapeInformationMatrix(H_rot, params, nullptr, nullptr, &degen_cnt);
+  EXPECT_EQ(degen_cnt, 1);
+
+  const Eigen::Matrix3d H_tt = H_spd.bottomRightCorner<3, 3>();
+  const Eigen::Vector3d along(c, s, 0.0);
+  const Eigen::Vector3d across(-s, c, 0.0);
+  EXPECT_NEAR((along.transpose() * H_tt * along)(0, 0), params.degenerate_trans_info, 1e-4);
+  EXPECT_GT((across.transpose() * H_tt * across)(0, 0), 500.0);
+}
+
+}  // namespace
+}  // namespace small_gicp_relocalization

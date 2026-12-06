@@ -1,0 +1,371 @@
+// Copyright 2025 Lihan Chen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "small_gicp_relocalization/localization_smoother.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+
+#include "gtsam/geometry/Pose3.h"
+#include "gtsam/geometry/Rot3.h"
+#include "gtsam/inference/Symbol.h"
+#include "gtsam/linear/NoiseModel.h"
+#include "gtsam/nonlinear/NonlinearFactorGraph.h"
+#include "gtsam/nonlinear/Values.h"
+#include "gtsam/slam/BetweenFactor.h"
+#include "gtsam/slam/PriorFactor.h"
+#include "gtsam_unstable/nonlinear/IncrementalFixedLagSmoother.h"
+
+namespace small_gicp_relocalization
+{
+namespace
+{
+
+constexpr double kDegToRad = M_PI / 180.0;
+constexpr double kRadToDeg = 180.0 / M_PI;
+constexpr double kMinStampStepSec = 1e-3;
+
+inline gtsam::Key poseKey(std::uint64_t id) { return gtsam::Symbol('x', id); }
+
+inline gtsam::Pose3 toGtsamPose(const Eigen::Isometry3d & T)
+{
+  return gtsam::Pose3(gtsam::Rot3(T.rotation()), gtsam::Point3(T.translation()));
+}
+
+inline Eigen::Isometry3d fromGtsamPose(const gtsam::Pose3 & p)
+{
+  Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+  T.linear() = p.rotation().matrix();
+  T.translation() = p.translation();
+  return T;
+}
+
+}  // namespace
+
+const char * priorStatusToString(PriorStatus status)
+{
+  switch (status) {
+    case PriorStatus::ACCEPTED:
+      return "ACCEPTED";
+    case PriorStatus::ACCEPTED_WARMUP_SNAP:
+      return "ACCEPTED_WARMUP_SNAP";
+    case PriorStatus::SKIPPED_NO_MEASUREMENT:
+      return "SKIPPED_NO_MEASUREMENT";
+    case PriorStatus::REJECTED_NOT_CONVERGED:
+      return "REJECTED_NOT_CONVERGED";
+    case PriorStatus::REJECTED_NON_FINITE:
+      return "REJECTED_NON_FINITE";
+    case PriorStatus::REJECTED_LOW_INLIER_RATIO:
+      return "REJECTED_LOW_INLIER_RATIO";
+    case PriorStatus::REJECTED_HIGH_MEAN_ERROR:
+      return "REJECTED_HIGH_MEAN_ERROR";
+    case PriorStatus::REJECTED_INNOVATION_TRANS:
+      return "REJECTED_INNOVATION_TRANS";
+    case PriorStatus::REJECTED_INNOVATION_YAW:
+      return "REJECTED_INNOVATION_YAW";
+    case PriorStatus::REJECTED_FULLY_DEGENERATE:
+      return "REJECTED_FULLY_DEGENERATE";
+  }
+  return "UNKNOWN";
+}
+
+LocalizationSmoother::LocalizationSmoother(const SmootherParams & params) : params_(params) {}
+
+LocalizationSmoother::~LocalizationSmoother() = default;
+
+void LocalizationSmoother::clear()
+{
+  smoother_.reset();
+  initialized_ = false;
+  next_key_id_ = 0;
+  last_key_id_ = 0;
+  step_count_ = 0;
+  accepted_priors_since_reset_ = 0;
+  last_stamp_sec_ = 0.0;
+  last_odom_body_ = Eigen::Isometry3d::Identity();
+  last_map_body_opt_ = Eigen::Isometry3d::Identity();
+  latest_map_to_odom_ = Eigen::Isometry3d::Identity();
+}
+
+void LocalizationSmoother::reset(
+  const Eigen::Isometry3d & T_map_odom, const Eigen::Isometry3d & T_odom_body, double stamp_sec)
+{
+  initInternal(T_map_odom * T_odom_body, T_odom_body, stamp_sec, true);
+}
+
+void LocalizationSmoother::initInternal(
+  const Eigen::Isometry3d & T_map_body, const Eigen::Isometry3d & T_odom_body, double stamp_sec,
+  bool reset_warmup)
+{
+  gtsam::ISAM2Params isam_params;
+  isam_params.relinearizeThreshold = params_.relinearize_threshold;
+  isam_params.relinearizeSkip = std::max(1, params_.relinearize_skip);
+  isam_params.findUnusedFactorSlots = true;
+
+  smoother_ = std::make_unique<gtsam::IncrementalFixedLagSmoother>(
+    std::max(0.5, params_.lag_sec), isam_params);
+
+  next_key_id_ = 0;
+  last_key_id_ = next_key_id_++;
+  if (reset_warmup) {
+    accepted_priors_since_reset_ = 0;
+  }
+  last_stamp_sec_ = std::isfinite(stamp_sec) ? stamp_sec : 0.0;
+
+  gtsam::Vector6 sigmas;
+  sigmas << params_.init_prior_rot_sigma, params_.init_prior_rot_sigma,
+    params_.init_prior_rot_sigma, params_.init_prior_trans_sigma, params_.init_prior_trans_sigma,
+    params_.init_prior_trans_sigma;
+  auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+
+  const gtsam::Pose3 p0 = toGtsamPose(T_map_body);
+  gtsam::NonlinearFactorGraph graph;
+  gtsam::Values init_vals;
+  gtsam::FixedLagSmoother::KeyTimestampMap stamps;
+  graph.add(gtsam::PriorFactor<gtsam::Pose3>(poseKey(last_key_id_), p0, prior_noise));
+  init_vals.insert(poseKey(last_key_id_), p0);
+  stamps[poseKey(last_key_id_)] = last_stamp_sec_;
+
+  smoother_->update(graph, init_vals, stamps);
+
+  last_odom_body_ = T_odom_body;
+  last_map_body_opt_ = T_map_body;
+  latest_map_to_odom_ = T_map_body * T_odom_body.inverse();
+  initialized_ = true;
+}
+
+Eigen::Isometry3d LocalizationSmoother::predictMapBody(const Eigen::Isometry3d & T_odom_body) const
+{
+  if (!initialized_) {
+    return latest_map_to_odom_ * T_odom_body;
+  }
+  const Eigen::Isometry3d rel_odom = last_odom_body_.inverse() * T_odom_body;
+  return last_map_body_opt_ * rel_odom;
+}
+
+SmootherStepResult LocalizationSmoother::update(
+  double stamp_sec, const Eigen::Isometry3d & T_odom_body, const GicpMeasurement & measurement,
+  bool is_tilted, bool crossed_lift)
+{
+  SmootherStepResult out;
+  if (!initialized_) {
+    initInternal(latest_map_to_odom_ * T_odom_body, T_odom_body, stamp_sec, true);
+  }
+
+  // Fixed-lag smoother requires strictly non-decreasing timestamps for safe marginalization
+  double safe_stamp = std::isfinite(stamp_sec) ? stamp_sec : (last_stamp_sec_ + kMinStampStepSec);
+  if (safe_stamp <= last_stamp_sec_) {
+    safe_stamp = last_stamp_sec_ + kMinStampStepSec;
+  }
+
+  const Eigen::Isometry3d rel_odom = last_odom_body_.inverse() * T_odom_body;
+  const Eigen::Isometry3d T_pred = last_map_body_opt_ * rel_odom;
+
+  // Validate optional GICP prior measurement
+  bool attach_prior = false;
+  Eigen::Matrix<double, 6, 6> H_shaped = Eigen::Matrix<double, 6, 6>::Zero();
+  const bool warmup = inWarmup();
+
+  if (!measurement.valid) {
+    out.prior_status = PriorStatus::SKIPPED_NO_MEASUREMENT;
+  } else if (!measurement.converged) {
+    out.prior_status = PriorStatus::REJECTED_NOT_CONVERGED;
+  } else if (
+    !measurement.T_map_body.matrix().allFinite() || !measurement.H.allFinite() ||
+    !std::isfinite(measurement.inlier_ratio) || !std::isfinite(measurement.mean_error)) {
+    out.prior_status = PriorStatus::REJECTED_NON_FINITE;
+  } else if (measurement.inlier_ratio < params_.min_inlier_ratio) {
+    out.prior_status = PriorStatus::REJECTED_LOW_INLIER_RATIO;
+  } else if (measurement.mean_error > params_.max_mean_error || measurement.mean_error < 0.0) {
+    out.prior_status = PriorStatus::REJECTED_HIGH_MEAN_ERROR;
+  } else {
+    const Eigen::Isometry3d T_err = T_pred.inverse() * measurement.T_map_body;
+    out.innovation_trans_m = T_err.translation().norm();
+    out.innovation_yaw_deg =
+      std::abs(yawDifferenceRad(T_pred.rotation(), measurement.T_map_body.rotation())) * kRadToDeg;
+
+    const double max_dt =
+      warmup ? params_.init_max_trans_innovation_m : params_.max_trans_innovation_m;
+    const double max_dyaw =
+      warmup ? params_.init_max_yaw_innovation_deg : params_.max_yaw_innovation_deg;
+
+    if (out.innovation_trans_m > max_dt) {
+      out.prior_status = PriorStatus::REJECTED_INNOVATION_TRANS;
+    } else if (out.innovation_yaw_deg > max_dyaw) {
+      out.prior_status = PriorStatus::REJECTED_INNOVATION_YAW;
+    } else {
+      H_shaped = shapeInformationMatrix(
+        measurement.H, params_, &out.lambda_min_t, &out.lambda_max_t, &out.degenerate_trans_axes);
+      if (out.degenerate_trans_axes >= 3) {
+        out.prior_status = PriorStatus::REJECTED_FULLY_DEGENERATE;
+      } else {
+        attach_prior = true;
+        out.prior_status = PriorStatus::ACCEPTED;
+      }
+    }
+  }
+
+  // Fast startup convergence: snap-reanchor on first accepted large correction after reset
+  if (
+    attach_prior && warmup && accepted_priors_since_reset_ == 0 &&
+    out.innovation_trans_m > params_.warmup_snap_trans_m && out.degenerate_trans_axes == 0) {
+    initInternal(measurement.T_map_body, T_odom_body, safe_stamp, false);
+    accepted_priors_since_reset_ = 1;
+    ++step_count_;
+    out.prior_status = PriorStatus::ACCEPTED_WARMUP_SNAP;
+    out.T_map_body_opt = last_map_body_opt_;
+    out.T_map_odom_opt = latest_map_to_odom_;
+    return out;
+  }
+
+  // Distance-, tilt-, and lift-adaptive odometry BetweenFactor noise
+  const double step_dist = rel_odom.translation().norm();
+  const double sigma_xy =
+    std::hypot(params_.odom_xy_sigma, params_.odom_dist_noise_ratio * step_dist);
+  double sigma_z = is_tilted
+                     ? params_.tilted_z_sigma
+                     : std::hypot(params_.odom_z_sigma, params_.odom_dist_noise_ratio * step_dist);
+  if (crossed_lift) {
+    sigma_z = std::hypot(sigma_z, params_.lift_z_sigma);
+  }
+  const double sigma_rp = is_tilted ? params_.tilted_rp_sigma : params_.odom_rot_sigma;
+
+  gtsam::Vector6 odom_sigmas;
+  odom_sigmas << sigma_rp, sigma_rp, params_.odom_rot_sigma, sigma_xy, sigma_xy, sigma_z;
+  auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(odom_sigmas);
+
+  const std::uint64_t new_id = next_key_id_++;
+  gtsam::NonlinearFactorGraph new_factors;
+  gtsam::Values new_values;
+  gtsam::FixedLagSmoother::KeyTimestampMap new_stamps;
+
+  new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+    poseKey(last_key_id_), poseKey(new_id), toGtsamPose(rel_odom), odom_noise));
+  new_values.insert(poseKey(new_id), toGtsamPose(T_pred));
+  new_stamps[poseKey(new_id)] = safe_stamp;
+
+  if (attach_prior) {
+    auto gaussian = gtsam::noiseModel::Gaussian::Information(H_shaped);
+    auto robust = gtsam::noiseModel::Robust::Create(
+      gtsam::noiseModel::mEstimator::Huber::Create(params_.huber_k), gaussian);
+    new_factors.add(gtsam::PriorFactor<gtsam::Pose3>(
+      poseKey(new_id), toGtsamPose(measurement.T_map_body), robust));
+  }
+
+  try {
+    smoother_->update(new_factors, new_values, new_stamps);
+    const gtsam::Pose3 est = smoother_->calculateEstimate<gtsam::Pose3>(poseKey(new_id));
+    last_map_body_opt_ = fromGtsamPose(est);
+    last_key_id_ = new_id;
+    last_stamp_sec_ = safe_stamp;
+    last_odom_body_ = T_odom_body;
+    latest_map_to_odom_ = last_map_body_opt_ * T_odom_body.inverse();
+    if (attach_prior) {
+      ++accepted_priors_since_reset_;
+    }
+  } catch (const std::exception &) {
+    // Recover seamlessly anchored at predicted pose so relocalization never crashes mid-match
+    initInternal(T_pred, T_odom_body, safe_stamp, false);
+    out.solver_recovered = true;
+  }
+
+  ++step_count_;
+  out.T_map_body_opt = last_map_body_opt_;
+  out.T_map_odom_opt = latest_map_to_odom_;
+  return out;
+}
+
+bool LocalizationSmoother::isPoseTilted(const Eigen::Isometry3d & pose, double tilt_threshold_deg)
+{
+  const double cos_tilt = std::clamp(pose.rotation()(2, 2), -1.0, 1.0);
+  return cos_tilt < std::cos(tilt_threshold_deg * kDegToRad);
+}
+
+double LocalizationSmoother::yawDifferenceRad(
+  const Eigen::Matrix3d & R_a, const Eigen::Matrix3d & R_b)
+{
+  const Eigen::Matrix3d R_rel = R_a.transpose() * R_b;
+  return std::atan2(R_rel(1, 0), R_rel(0, 0));
+}
+
+Eigen::Matrix<double, 6, 6> LocalizationSmoother::shapeInformationMatrix(
+  const Eigen::Matrix<double, 6, 6> & H_raw, const SmootherParams & params,
+  double * out_lambda_min_t, double * out_lambda_max_t, int * out_degenerate_trans_axes)
+{
+  const Eigen::Matrix<double, 6, 6> H_sym = 0.5 * (H_raw + H_raw.transpose());
+
+  const Eigen::Matrix3d H_tt = H_sym.bottomRightCorner<3, 3>();
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(H_tt);
+  double lambda_min_t = 0.0;
+  double lambda_max_t = 0.0;
+  if (eig_t.info() == Eigen::Success) {
+    lambda_min_t = eig_t.eigenvalues().minCoeff();
+    lambda_max_t = eig_t.eigenvalues().maxCoeff();
+  }
+  if (out_lambda_min_t != nullptr) {
+    *out_lambda_min_t = lambda_min_t;
+  }
+  if (out_lambda_max_t != nullptr) {
+    *out_lambda_max_t = lambda_max_t;
+  }
+
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(H_sym);
+  if (eig.info() != Eigen::Success) {
+    if (out_degenerate_trans_axes != nullptr) {
+      *out_degenerate_trans_axes = 3;
+    }
+    Eigen::Matrix<double, 6, 6> fallback = Eigen::Matrix<double, 6, 6>::Zero();
+    fallback.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * params.degenerate_rot_info;
+    fallback.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * params.degenerate_trans_info;
+    return fallback;
+  }
+
+  const Eigen::Matrix<double, 6, 6> & V = eig.eigenvectors();
+  Eigen::Matrix<double, 6, 1> evals = eig.eigenvalues();
+  int degen_t = 0;
+
+  for (int i = 0; i < 6; ++i) {
+    const double w_rot = V.col(i).head<3>().squaredNorm();
+    const double w_trans = V.col(i).tail<3>().squaredNorm();
+    const double raw = std::isfinite(evals(i)) ? evals(i) : 0.0;
+
+    if (w_trans >= 0.5) {
+      const bool abs_degen = raw < params.degenerate_trans_eig_thresh;
+      const bool rel_degen =
+        (lambda_max_t > 1e-9) && (raw < params.degenerate_trans_eig_ratio * lambda_max_t);
+      if (abs_degen || rel_degen) {
+        evals(i) = params.degenerate_trans_info;
+        ++degen_t;
+        continue;
+      }
+    } else if (raw < params.degenerate_rot_eig_thresh) {
+      evals(i) = params.degenerate_rot_info;
+      continue;
+    }
+
+    const double lo = w_rot * params.min_rot_info + w_trans * params.min_trans_info;
+    const double hi = w_rot * params.max_rot_info + w_trans * params.max_trans_info;
+    evals(i) = std::clamp(params.info_scale * raw, lo, std::max(lo, hi));
+  }
+
+  if (out_degenerate_trans_axes != nullptr) {
+    *out_degenerate_trans_axes = degen_t;
+  }
+
+  Eigen::Matrix<double, 6, 6> H_spd = V * evals.asDiagonal() * V.transpose();
+  return 0.5 * (H_spd + H_spd.transpose());
+}
+
+}  // namespace small_gicp_relocalization

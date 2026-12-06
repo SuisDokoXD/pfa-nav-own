@@ -72,6 +72,7 @@ sudo apt-get install -y \
   ros-humble-nav2-bringup \
   ros-humble-nav2-smac-planner \
   ros-humble-slam-toolbox \
+  ros-humble-gtsam \
   ros-humble-serial-driver \
   ros-humble-joint-state-publisher \
   ros-humble-joy \

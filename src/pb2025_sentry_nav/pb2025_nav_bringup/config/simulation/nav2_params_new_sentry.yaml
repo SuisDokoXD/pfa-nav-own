@@ -171,11 +171,20 @@ small_gicp_relocalization:
     use_sim_time: True
     num_threads: 4
     num_neighbors: 20
+    max_iterations: 20
     global_leaf_size: 0.1
-    registered_leaf_size: 0.05
-    max_dist_sq: 3.0
+    registered_leaf_size: 0.12
+    max_dist_sq: 1.0
+    warmup_max_dist_sq: 2.5
+    freeze_during_lift: True
+    lift_settle_sec: 0.15
+    use_isam2_smoother: True
+    smoother_lag_sec: 5.0
+    smoother_degenerate_trans_eig_ratio: 0.04
     map_frame: "map"
     odom_frame: "odom"
+    odom_topic: "lidar_odometry"
+    lifter_state_topic: "lifter_state"
     base_frame: "base_footprint"
     robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"           # pi/6 0.523599 ，pi/3 1.047198
