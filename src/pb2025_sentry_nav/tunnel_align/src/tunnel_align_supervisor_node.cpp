@@ -3689,11 +3689,11 @@ private:
       }
 
       // Only trigger front_blocked from fresh/live scans (<=0.5s) when actually pushing forward,
-      // and give 0.35s grace right after a stationary lifter stroke so fresh low/high scans replace
-      // any frozen pre-lift beam/wall points.
+      // and give 0.50s grace right after a stationary lifter stroke so fresh low/high scans replace
+      // any frozen pre-lift beam/wall points (exceeds voxel_clearance's 0.40s is_live window).
       const bool post_lifter_grace =
         (lifter_landed_time_.nanoseconds() > 0) &&
-        ((now() - lifter_landed_time_).seconds() < 0.35);
+        ((now() - lifter_landed_time_).seconds() < 0.50);
       const bool live_front_blocked =
         !post_lifter_grace && isLiveFrontBlockedOdom(robot_odom, locked_tunnel_heading_odom_);
       if (live_front_blocked && fwd_speed > 0.05) {
@@ -3724,10 +3724,34 @@ private:
           return;
         }
         // Hold aligned at zero velocity (do NOT resume spinning inside a tight tunnel!).
+        int blk_hits = 0;
+        double blk_min_lx = 1e9;
+        double blk_min_ly = 0.0;
+        const auto & blk_pts =
+          ((wall_cloud_use_z_band_ || wall_cloud_pre_filtered_) && received_wall_cloud_3d_)
+          ? live_wall_points_3d_odom_ : wall_points_odom_;
+        for (const auto & p : blk_pts) {
+          const double dx = p.x - robot_odom.x;
+          const double dy = p.y - robot_odom.y;
+          const double lx = dx * c_trav + dy * s_trav;
+          const double ly = -dx * s_trav + dy * c_trav;
+          if (lx >= est_params_.front_obstacle_min_x &&
+              lx <= est_params_.front_obstacle_check_dist &&
+              std::abs(ly) <= est_params_.front_obstacle_half_width)
+          {
+            ++blk_hits;
+            if (lx < blk_min_lx) {
+              blk_min_lx = lx;
+              blk_min_ly = ly;
+            }
+          }
+        }
         RCLCPP_WARN(
           get_logger(),
-          "Live front obstacle detected inside corridor during TRAVERSE (odom=(%.2f,%.2f)) -> HOLD_ALIGNED (spin kept off).",
-          robot_odom.x, robot_odom.y);
+          "Live front obstacle detected inside corridor during TRAVERSE (odom=(%.2f,%.2f) hits=%d near=(%.2f,%.2f) pos=%d tilt=%.1fdeg) -> HOLD_ALIGNED (spin kept off).",
+          robot_odom.x, robot_odom.y, blk_hits,
+          std::isfinite(blk_min_lx) && blk_hits > 0 ? blk_min_lx : 0.0,
+          blk_min_ly, lifter_pos_, robot_tilt_rad_ * 180.0 / kPi);
         publishOverride(true, 0.0, 0.0);
         blocked_clear_started_ = false;
         enterStateLocked(State::HOLD_ALIGNED);
@@ -4308,7 +4332,9 @@ private:
             : pending_action_msg_;
         }
         RCLCPP_INFO(
-          get_logger(), "Restored normal navigation (spin=%.2f rad/s).", resume_spin_speed_);
+          get_logger(), "Restored normal navigation (spin=%.2f rad/s%s).",
+          spin_suppressed_in_tight_space_ ? 0.0 : resume_spin_speed_,
+          spin_suppressed_in_tight_space_ ? ", suppressed in tight corridor" : "");
       }
       publishStatus("RESTORE");
     }

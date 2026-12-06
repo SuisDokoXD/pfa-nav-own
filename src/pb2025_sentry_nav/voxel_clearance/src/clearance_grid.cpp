@@ -1032,8 +1032,15 @@ void ClearanceGrid::classify(
       // passed through empty air beneath it -> guaranteed overhead!
       // Guard against uphill ramps AND solid curbs resting on higher highland terraces (e.g. a
       // 0.12 m curb at z=0.461 on a z=0.341 terrace viewed from a z=0.141 lower tunnel floor!).
+      const double lowered_z_ray_min =
+        base_z_ + lidar_z_offset_ - dis_robot * tan_min_vert_angle_;
+      const bool clear_of_lower_fov =
+        (col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.005) ||
+        (dis_robot >= 0.40 &&
+         col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.025 &&
+         col->cluster0_min_z >= lowered_z_ray_min + 0.030);
       if (lidar_z_offset_ > 0.0 && lidar_z_offset_ < 0.26 && dis_robot <= 2.5 &&
-          col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.005 &&
+          clear_of_lower_fov &&
           (col->cluster0_min_z - base_z_) >= h_req_low_eff)
       {
         bool connected_to_ramp_ground = false;
@@ -1825,12 +1832,17 @@ void ClearanceGrid::classify(
       if (col->consecutive_hard_frames < min_confirm) {
         col->classification = col->has_ground ? CellClass::FREE : CellClass::UNKNOWN;
       } else {
-        // Clear confirmed_low_clearance when a genuine floor-band blocker (< last_ground_z + h_req_low)
+        // Clear confirmed_low_clearance when a genuine floor-band blocker (< ref_floor_z + h_req_low)
         // or non-ground-memorized solid wall is confirmed; never wipe a proven tunnel beam solely
-        // because an elevated ramp/FOV view saw only the high beam points (>= last_ground_z + h_req_low).
+        // because an elevated ramp/FOV view saw only the high beam points (>= ref_floor_z + h_req_low)
+        // or because a same-column ground+overhead cell used cluster0_min_z (the floor itself!).
+        const bool has_same_col_floor = col->has_ground && !col->is_step_obstacle;
+        const double obs_min_z =
+          (has_same_col_floor && col->has_overhead) ? col->overhead_min_z : col->cluster0_min_z;
+        const double ref_floor_z = has_same_col_floor ? col->surface_z : col->last_ground_z;
         const bool real_floor_blocker =
-          !col->has_ground_memory ||
-          ((col->cluster0_min_z - col->last_ground_z) < h_req_low_clear);
+          (!has_same_col_floor && !col->has_ground_memory) ||
+          ((obs_min_z - ref_floor_z) < h_req_low_clear);
         if (real_floor_blocker) {
           col->low_clearance_latch_until = -1.0;
           col->confirmed_low_clearance = false;
@@ -1915,14 +1927,52 @@ void ClearanceGrid::classify(
       double all_sx = 0.0;
       double all_sy = 0.0;
       uint64_t all_cnt = 0;
-      double latest_bin_stamp = -1e18;
+      const bool has_same_col_floor = col->has_ground && !col->is_step_obstacle;
+      double live_floor_z = base_z_;
+      if (has_same_col_floor) {
+        live_floor_z = col->surface_z;
+      } else {
+        // Anchor chassis-band freshness to the closest live traversable ground neighbor (<= 0.22 m)
+        // so descending toward a sunken tunnel beam or recovering from a post-lift Point-LIO Z
+        // rebound evaluates the obstacle height in the current Z frame rather than stale memory.
+        double best_nb_z = -std::numeric_limits<double>::infinity();
+        int best_d2 = 999;
+        for (int dy = -2; dy <= 2; ++dy) {
+          for (int dx = -2; dx <= 2; ++dx) {
+            const int d2 = dx * dx + dy * dy;
+            if (d2 == 0 || d2 > 5 || d2 > best_d2) {
+              continue;
+            }
+            const Column * nb = findColumn(col->world_ix + dx, col->world_iy + dy);
+            if (!nb || !nb->is_traversable_ground) {
+              continue;
+            }
+            if (d2 < best_d2 || nb->surface_z > best_nb_z) {
+              best_d2 = d2;
+              best_nb_z = nb->surface_z;
+            }
+          }
+        }
+        if (std::isfinite(best_nb_z)) {
+          live_floor_z = best_nb_z;
+        } else if (col->has_ground_memory && std::abs(col->last_ground_z - base_z_) <= 0.25) {
+          live_floor_z = std::min(base_z_, col->last_ground_z);
+        }
+      }
+      const double live_obs_min_z = live_floor_z + 0.055;
+      const double live_obs_max_z = live_floor_z + std::max(0.14, h_req_low_clear - 0.020);
+      uint64_t fresh_low_pts = 0;
       const double floor_z = col->has_ground
         ? std::min(col->surface_z, col->bins.front().min_z)
         : col->bins.front().min_z;
       const double wall_z_thresh = floor_z + 0.06;
       const double wall_z_max = floor_z + wall_z_max_off;
       for (const auto & b : col->bins) {
-        latest_bin_stamp = std::max(latest_bin_stamp, b.last_stamp);
+        if ((now_sec - b.last_stamp) <= 0.40 &&
+            b.max_z >= live_obs_min_z && b.min_z < live_obs_max_z)
+        {
+          fresh_low_pts += b.count;
+        }
         all_sx += b.sum_x;
         all_sy += b.sum_y;
         all_cnt += b.count;
@@ -1937,7 +1987,11 @@ void ClearanceGrid::classify(
           }
         }
       }
-      out.is_live = ((now_sec - latest_bin_stamp) <= 0.40);
+      // Require >= 2 fresh (<= 0.40 s) points strictly inside the chassis collision band
+      // [floor + 0.055, floor + h_req_low - 0.020) so neither pure high overhead beams nor stale
+      // pre-lift Z-drift ghost bins masquerade as live front blockers inside narrow tunnels,
+      // while genuine ground-level obstacles (enemy robots, walls, curbs) flag live immediately.
+      out.is_live = (fresh_low_pts >= 2U);
       if (low_cnt > 0) {
         out.x = low_sx / static_cast<double>(low_cnt);
         out.y = low_sy / static_cast<double>(low_cnt);
