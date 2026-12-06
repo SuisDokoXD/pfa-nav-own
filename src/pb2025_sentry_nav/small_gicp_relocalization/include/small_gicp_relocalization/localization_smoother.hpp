@@ -187,6 +187,10 @@ private:
   Eigen::Isometry3d last_odom_body_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d last_map_body_opt_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d latest_map_to_odom_ = Eigen::Isometry3d::Identity();
+
+  // Consecutive high-quality prior consistency tracker for recovering from abrupt odom Z/slip jumps
+  int relock_confirm_count_ = 0;
+  Eigen::Isometry3d relock_ref_map_to_odom_ = Eigen::Isometry3d::Identity();
 };
 
 }  // namespace small_gicp_relocalization

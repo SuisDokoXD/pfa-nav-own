@@ -98,11 +98,11 @@ public:
     imu_yaw_offset_rad_ = declare_parameter<double>("imu_yaw_offset_deg", 0.0) * kPi / 180.0;
 
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
-    yaw_kp_ = declare_parameter<double>("yaw_kp", 4.5);
-    yaw_kd_ = declare_parameter<double>("yaw_kd", 0.65);
-    yaw_max_decel_ = declare_parameter<double>("yaw_max_decel", 7.5);
-    max_wz_ = declare_parameter<double>("max_wz", 4.0);
-    min_align_wz_ = declare_parameter<double>("min_align_wz", 0.16);
+    yaw_kp_ = declare_parameter<double>("yaw_kp", 6.5);
+    yaw_kd_ = declare_parameter<double>("yaw_kd", 0.18);
+    yaw_max_decel_ = declare_parameter<double>("yaw_max_decel", 18.0);
+    max_wz_ = declare_parameter<double>("max_wz", 4.8);
+    min_align_wz_ = declare_parameter<double>("min_align_wz", 0.28);
     aligned_angle_tol_rad_ = declare_parameter<double>("aligned_angle_tol_deg", 2.5) * kPi / 180.0;
     aligned_vel_tol_rad_s_ = declare_parameter<double>("aligned_vel_tol_rad_s", 0.15);
     aligned_hold_sec_ = declare_parameter<double>("aligned_hold_sec", 0.18);
@@ -113,16 +113,16 @@ public:
       declare_parameter<bool>("align_gimbal_parallel_in_tunnel", true);
     gimbal_tunnel_yaw_offset_rad_ =
       declare_parameter<double>("gimbal_tunnel_yaw_offset_deg", 0.0) * kPi / 180.0;
-    gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 3.5);
-    gimbal_tunnel_align_kd_ = declare_parameter<double>("gimbal_tunnel_align_kd", 0.35);
-    gimbal_tunnel_max_decel_ = declare_parameter<double>("gimbal_tunnel_max_decel", 6.5);
-    gimbal_tunnel_max_wz_ = declare_parameter<double>("gimbal_tunnel_max_wz", 4.5);
-    gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.16);
+    gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 5.5);
+    gimbal_tunnel_align_kd_ = declare_parameter<double>("gimbal_tunnel_align_kd", 0.08);
+    gimbal_tunnel_max_decel_ = declare_parameter<double>("gimbal_tunnel_max_decel", 18.0);
+    gimbal_tunnel_max_wz_ = declare_parameter<double>("gimbal_tunnel_max_wz", 5.5);
+    gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.28);
     gimbal_tunnel_align_tol_rad_ =
       declare_parameter<double>("gimbal_tunnel_align_tol_deg", 1.5) * kPi / 180.0;
-    gimbal_tunnel_hold_sec_ = declare_parameter<double>("gimbal_tunnel_hold_sec", 0.06);
+    gimbal_tunnel_hold_sec_ = declare_parameter<double>("gimbal_tunnel_hold_sec", 0.04);
     gimbal_tunnel_timeout_sec_ = declare_parameter<double>("gimbal_tunnel_timeout_sec", 2.5);
-    gimbal_lock_settle_sec_ = declare_parameter<double>("gimbal_lock_settle_sec", 0.15);
+    gimbal_lock_settle_sec_ = declare_parameter<double>("gimbal_lock_settle_sec", 0.10);
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -485,7 +485,7 @@ private:
                 pred_dyaw += cmd_spin_history_[i].second * seg_dt;
               }
             }
-            pred_dyaw = std::clamp(0.85 * pred_dyaw, -0.65, 0.65);
+            pred_dyaw = std::clamp(0.75 * pred_dyaw, -0.65, 0.65);
           }
         }
         const double pred_g_yaw = normalizeAngleRad(raw_g_yaw + pred_dyaw);
@@ -502,14 +502,15 @@ private:
         const double g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - pred_g_yaw);
         const double abs_g_err = std::abs(g_err);
         const double g_elapsed = (t_now - gimbal_tunnel_align_start_).seconds();
-        const double gimbal_wz_odom =
+        // Use measured odom_gimbal_wz_ only (do NOT self-feed last_cmd_spin_ into -kd, which
+        // combined with pred_dyaw double-damped the last 10 deg into a 1.0 s snail crawl!).
+        const double gimbal_wz =
           (has_odom_gimbal_yaw_ && (t_now - last_odom_gimbal_stamp_).seconds() <= 0.35)
           ? odom_gimbal_wz_ : 0.0;
-        const double gimbal_wz = 0.45 * gimbal_wz_odom + 0.55 * last_cmd_spin_;
         const bool g_in_tol =
           (std::abs(raw_g_err) <= gimbal_tunnel_align_tol_rad_) &&
           (abs_g_err <= gimbal_tunnel_align_tol_rad_) &&
-          (std::abs(gimbal_wz_odom) <= 0.45);
+          (std::abs(gimbal_wz) <= 0.80);
         if (g_in_tol) {
           gimbal_tunnel_hold_accum_ += dt;
         } else {
@@ -538,12 +539,12 @@ private:
             const double fine_band =
               std::max(gimbal_tunnel_align_tol_rad_ * 4.0, 6.0 * kPi / 180.0);
             const double eff_min = (abs_g_err < fine_band)
-              ? (0.06 + (gimbal_tunnel_min_wz_ - 0.06) *
+              ? (0.12 + (gimbal_tunnel_min_wz_ - 0.12) *
                  ((abs_g_err - gimbal_tunnel_align_tol_rad_) /
                   std::max(fine_band - gimbal_tunnel_align_tol_rad_, 1e-4)))
               : gimbal_tunnel_min_wz_;
             gwz = applyBreakawayFloor1D(
-              g_err, gwz, gimbal_wz, eff_min, gimbal_tunnel_align_tol_rad_, 0.12);
+              g_err, gwz, gimbal_wz, eff_min, gimbal_tunnel_align_tol_rad_, 0.22);
           }
           cmd_spin = static_cast<float>(gwz);
           gimbal_aligning_to_tunnel = true;
@@ -628,11 +629,11 @@ private:
       if (abs_err > aligned_angle_tol_rad_) {
         const double fine_band = std::max(aligned_angle_tol_rad_ * 2.5, 6.0 * kPi / 180.0);
         const double eff_min_wz = (abs_err < fine_band)
-          ? (0.06 + (min_align_wz_ - 0.06) * ((abs_err - aligned_angle_tol_rad_) /
+          ? (0.12 + (min_align_wz_ - 0.12) * ((abs_err - aligned_angle_tol_rad_) /
              std::max(fine_band - aligned_angle_tol_rad_, 1e-4)))
           : min_align_wz_;
         wz = applyBreakawayFloor1D(
-          err_rad, wz, active_chassis_wz, eff_min_wz, aligned_angle_tol_rad_, 0.12);
+          err_rad, wz, active_chassis_wz, eff_min_wz, aligned_angle_tol_rad_, 0.22);
       }
       example_interfaces::msg::Float32 wz_msg;
       wz_msg.data = static_cast<float>(wz);

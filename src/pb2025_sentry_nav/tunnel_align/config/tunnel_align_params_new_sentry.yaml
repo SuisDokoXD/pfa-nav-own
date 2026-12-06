@@ -67,7 +67,7 @@ tunnel_align_supervisor:
     lateral_kd: 0.30
     lateral_max_decel: 1.8
     max_lateral_speed: 0.60
-    min_entry_lateral_speed: 0.12
+    min_entry_lateral_speed: 0.16
     entry_centering_timeout_sec: 0.85
     lateral_ema_alpha: 0.55
     lateral_deadband_m: 0.002
@@ -97,9 +97,9 @@ tunnel_align_supervisor:
     enable_doorway_approach: true
     doorway_stage_dist_m: 0.65
     approach_speed: 1.00
-    approach_kp: 2.3
-    approach_kd: 0.32
-    approach_max_decel: 1.1
+    approach_kp: 2.8
+    approach_kd: 0.25
+    approach_max_decel: 1.6
     approach_timeout_sec: 8.0
     approach_settle_wait_sec: 0.08
     discovery_roi_max_x: 5.0
@@ -107,7 +107,7 @@ tunnel_align_supervisor:
     # Nav2 BT auto-trigger along /plan: conservative thresholds so open ramps & wide corridors
     # NEVER stop chassis spin, while genuine 0.795 m / low-beam tunnels trigger reliably!
     auto_trigger_min_lookahead_m: 0.25
-    auto_trigger_max_lookahead_m: 2.45
+    auto_trigger_max_lookahead_m: 2.10
     auto_trigger_sample_step_m: 0.08
     auto_trigger_min_remaining_m: 0.55
     auto_trigger_max_width_m: 0.86
@@ -185,14 +185,14 @@ sim_cboard_emulator:
     imu_yaw_offset_deg: 0.0
 
     control_rate_hz: 50.0
-    yaw_kp: 4.5
-    yaw_kd: 0.65
-    yaw_max_decel: 7.5
-    max_wz: 4.0
-    min_align_wz: 0.16
+    yaw_kp: 6.5
+    yaw_kd: 0.18
+    yaw_max_decel: 18.0
+    max_wz: 4.8
+    min_align_wz: 0.28
     aligned_angle_tol_deg: 3.5
-    aligned_vel_tol_rad_s: 0.28
-    aligned_hold_sec: 0.06
+    aligned_vel_tol_rad_s: 0.35
+    aligned_hold_sec: 0.04
     lifter_stroke_duration_sec: 0.75
     # Continuous world-frame gimbal yaw scan (rad/s) outside tunnels so the tilted 30-deg Mid-360
     # sweeps 360 deg around the robot; upon tunnel entry aligns strictly FORWARD along the tunnel
@@ -201,12 +201,12 @@ sim_cboard_emulator:
     gimbal_spin_startup_delay_sec: 1.0
     align_gimbal_parallel_in_tunnel: true
     gimbal_tunnel_yaw_offset_deg: 17.54
-    gimbal_tunnel_align_kp: 3.5
-    gimbal_tunnel_align_kd: 0.35
-    gimbal_tunnel_max_decel: 6.5
-    gimbal_tunnel_max_wz: 4.5
-    gimbal_tunnel_min_wz: 0.16
+    gimbal_tunnel_align_kp: 5.5
+    gimbal_tunnel_align_kd: 0.08
+    gimbal_tunnel_max_decel: 18.0
+    gimbal_tunnel_max_wz: 5.5
+    gimbal_tunnel_min_wz: 0.28
     gimbal_tunnel_align_tol_deg: 1.5
-    gimbal_tunnel_hold_sec: 0.06
+    gimbal_tunnel_hold_sec: 0.04
     gimbal_tunnel_timeout_sec: 2.5
-    gimbal_lock_settle_sec: 0.15
+    gimbal_lock_settle_sec: 0.10

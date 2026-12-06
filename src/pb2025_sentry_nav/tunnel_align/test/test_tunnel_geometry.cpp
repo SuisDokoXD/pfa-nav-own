@@ -929,6 +929,35 @@ TEST(TunnelGeometryTest, InnerLaneCurbPreferredOverLongerArenaPerimeterWall)
   EXPECT_NEAR(est.lateral_offset_m, 0.00, 0.05);
 }
 
+TEST(TunnelGeometryTest, SingleWallChamferDoesNotTiltAxis)
+{
+  // Reproduces stage2_prior_v2 EP8/EP12 regression: straight 0.80 m tunnel along 0 deg (x in [0, 3])
+  // with a 3-slice 0.14 m inward chamfer / mouth artifact at x in [0.0, 0.45] on the left wall.
+  // selectInnerWallRefY MUST require a clear separate-wall gap (>= 0.35 m) so it does not split
+  // the single wall and tilt the fitted axis by 5-7 deg into the wall!
+  std::vector<Point2D> pts;
+  for (double x = 0.0; x <= 3.0; x += 0.12) {
+    const double ly = (x < 0.48) ? (0.26 + 0.30 * x) : 0.40;
+    pts.push_back({x, ly});
+    pts.push_back({x, -0.40});
+  }
+  TunnelEstimatorParams p;
+  p.roi_min_x = -0.7;
+  p.roi_max_x = 3.5;
+  p.min_half_width = 0.05;
+  p.max_half_width = 0.95;
+  p.min_corridor_width = 0.68;
+  p.max_corridor_width = 1.12;
+  p.slice_length = 0.18;
+  p.wall_inlier_band = 0.25;
+  p.min_slices_per_side = 3;
+
+  const TunnelEstimate est = estimateTunnelFromWalls(pts, {0.0, 0.0}, 0.0, p, false);
+  ASSERT_TRUE(est.valid);
+  EXPECT_LT(std::abs(rad2deg(est.axis_heading_rad)), 1.5);
+  EXPECT_NEAR(est.corridor_width_m, 0.80, 0.05);
+}
+
 TEST(TunnelGeometryTest, LongitudinalDividerWallInsideWideSpanRejected)
 {
   // Two outer walls 1.48 m apart (y = +-0.74 m) with a sparse longitudinal dividing curb running

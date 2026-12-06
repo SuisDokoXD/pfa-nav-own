@@ -281,9 +281,15 @@ TunnelEstimate evaluateSingleHeadingRel(
       return is_left ? (a < b) : (a > b);
     });
     const double med_abs = std::abs(med);
+    // Require a clear empty gap (>= 0.35 m) between an inner lane curb and a separate outer wall
+    // (e.g. y=7.34 curb vs y=8.02 arena wall = 0.68 m) so normal wall chamfers / flares never
+    // split a single corridor wall into a short tilted 3-slice line!
+    const double min_wall_sep = std::max(0.35, 1.5 * params.wall_inlier_band);
+    const int min_inner_cnt = std::max(4, params.min_slices_per_side + 1);
+    const double min_inner_span = std::max(0.60, req_wall_len_pre);
     for (size_t i = 0; i < n; ++i) {
       const double cand = ys[i];
-      if (std::abs(cand) >= med_abs - 0.5 * params.wall_inlier_band) {
+      if (std::abs(cand) > med_abs - min_wall_sep) {
         break;
       }
       int cnt = 0;
@@ -307,8 +313,8 @@ TunnelEstimate evaluateSingleHeadingRel(
         }
       }
       if (
-        cnt >= params.min_slices_per_side &&
-        (max_x - min_x) >= req_wall_len_pre &&
+        cnt >= min_inner_cnt &&
+        (max_x - min_x) >= min_inner_span &&
         (!require_forward_walls || fwd >= min_fwd_pre))
       {
         return sum_y / static_cast<double>(cnt);

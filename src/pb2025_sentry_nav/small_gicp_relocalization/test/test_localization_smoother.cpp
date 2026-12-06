@@ -244,5 +244,39 @@ TEST(LocalizationSmootherTest, HandlesNonMonotonicTimestampsAndRotatedDegeneracy
   EXPECT_GT((across.transpose() * H_tt * across)(0, 0), 500.0);
 }
 
+TEST(LocalizationSmootherTest, ConsistentThreeFramePriorRelocksAfterOdomZJump)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.max_trans_innovation_m = 0.80;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.3 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.92, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+  ASSERT_FALSE(smoother.inWarmup());
+
+  // Simulate abrupt Point-LIO Z jump of +1.50 m after a ramp bump while GICP stays locked to map.
+  // Frames 1 and 2 must remain REJECTED (guarding against transient spikes); frame 3 confirms and
+  // cleanly re-anchors map->odom instead of starving in odom-only mode forever.
+  for (int k = 1; k <= 3; ++k) {
+    const double x = 1.2 + 0.2 * k;
+    const auto odom_jumped = makePose(x, 0.0, 1.50, 0.0, 0.0, 0.0);
+    const auto gicp_true = makePose(x, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, gicp_true, makeIsoHessian(), 0.96, 0.05};
+    const auto res = smoother.update(2.0 + 0.5 * k, odom_jumped, m);
+    if (k < 3) {
+      EXPECT_EQ(res.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+    } else {
+      EXPECT_EQ(res.prior_status, PriorStatus::ACCEPTED_WARMUP_SNAP);
+      EXPECT_NEAR(res.T_map_body_opt.translation().z(), 0.0, 1e-4);
+      EXPECT_NEAR(res.T_map_odom_opt.translation().z(), -1.50, 1e-4);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization

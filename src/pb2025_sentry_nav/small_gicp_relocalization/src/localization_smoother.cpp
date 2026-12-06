@@ -143,6 +143,8 @@ void LocalizationSmoother::initInternal(
   last_odom_body_ = T_odom_body;
   last_map_body_opt_ = T_map_body;
   latest_map_to_odom_ = T_map_body * T_odom_body.inverse();
+  relock_confirm_count_ = 0;
+  relock_ref_map_to_odom_ = latest_map_to_odom_;
   initialized_ = true;
 }
 
@@ -203,9 +205,53 @@ SmootherStepResult LocalizationSmoother::update(
 
     if (out.innovation_trans_m > max_dt) {
       out.prior_status = PriorStatus::REJECTED_INNOVATION_TRANS;
+      // Recover cleanly if >= 3 consecutive high-quality, non-degenerate GICP priors agree on
+      // a consistent new map->odom shift (e.g. abrupt Point-LIO Z jump after a ramp impact),
+      // while continuing to reject single-frame outliers and symmetric 180-deg yaw flips.
+      if (
+        !warmup && out.innovation_yaw_deg <= max_dyaw && measurement.inlier_ratio >= 0.70 &&
+        measurement.mean_error <= 0.15) {
+        shapeInformationMatrix(
+          measurement.H, params_, &out.lambda_min_t, &out.lambda_max_t, &out.degenerate_trans_axes);
+        if (out.degenerate_trans_axes == 0) {
+          const Eigen::Isometry3d cand_m2o = measurement.T_map_body * T_odom_body.inverse();
+          if (relock_confirm_count_ == 0) {
+            relock_ref_map_to_odom_ = cand_m2o;
+            relock_confirm_count_ = 1;
+          } else {
+            const double diff_t =
+              (cand_m2o.translation() - relock_ref_map_to_odom_.translation()).norm();
+            const double diff_yaw =
+              std::abs(yawDifferenceRad(cand_m2o.rotation(), relock_ref_map_to_odom_.rotation())) *
+              kRadToDeg;
+            if (diff_t <= 0.25 && diff_yaw <= 5.0) {
+              relock_ref_map_to_odom_ = cand_m2o;
+              ++relock_confirm_count_;
+            } else {
+              relock_ref_map_to_odom_ = cand_m2o;
+              relock_confirm_count_ = 1;
+            }
+          }
+          if (relock_confirm_count_ >= 3) {
+            initInternal(measurement.T_map_body, T_odom_body, safe_stamp, false);
+            ++accepted_priors_since_reset_;
+            ++step_count_;
+            out.prior_status = PriorStatus::ACCEPTED_WARMUP_SNAP;
+            out.T_map_body_opt = last_map_body_opt_;
+            out.T_map_odom_opt = latest_map_to_odom_;
+            return out;
+          }
+        } else {
+          relock_confirm_count_ = 0;
+        }
+      } else {
+        relock_confirm_count_ = 0;
+      }
     } else if (out.innovation_yaw_deg > max_dyaw) {
+      relock_confirm_count_ = 0;
       out.prior_status = PriorStatus::REJECTED_INNOVATION_YAW;
     } else {
+      relock_confirm_count_ = 0;
       H_shaped = shapeInformationMatrix(
         measurement.H, params_, &out.lambda_min_t, &out.lambda_max_t, &out.degenerate_trans_axes);
       if (out.degenerate_trans_axes >= 3) {
