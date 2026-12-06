@@ -15,6 +15,7 @@ Defaults:
   INSTALL_NAME            game
   ROBOT_MODEL             new_sentry_robot (enables voxel_clearance & tunnel_align by default)
   USE_ISAM2_LOOP_CLOSURE  False (set True to run background iSAM2 3D loop closure & prefer scans_isam2.pcd)
+  ISAM2_PUBLISH_TF        False (Stage 3: set True with USE_ISAM2_LOOP_CLOSURE=True for live TF + 2D /map)
   NAMESPACE               red_standard_robot1
   GAZEBO_STARTUP_SECONDS  8
   SAVE_TIMEOUT            20s
@@ -41,6 +42,7 @@ NAMESPACE="${NAMESPACE:-red_standard_robot1}"
 WORLD="${WORLD:-rmuc_2027}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 USE_ISAM2_LOOP_CLOSURE="${USE_ISAM2_LOOP_CLOSURE:-False}"
+ISAM2_PUBLISH_TF="${ISAM2_PUBLISH_TF:-False}"
 INSTALL_NAME="${INSTALL_NAME:-game}"
 MAP_NAME="${MAP_NAME:-}"
 SAVE_TIMEOUT="${SAVE_TIMEOUT:-20s}"
@@ -304,6 +306,9 @@ if ! has_launch_arg "use_tunnel_align"; then
 fi
 if ! has_launch_arg "use_isam2_loop_closure"; then
   slam_cmd+=(use_isam2_loop_closure:="$USE_ISAM2_LOOP_CLOSURE")
+fi
+if ! has_launch_arg "isam2_publish_tf"; then
+  slam_cmd+=(isam2_publish_tf:="$ISAM2_PUBLISH_TF")
 fi
 slam_cmd+=("${launch_args[@]}")
 

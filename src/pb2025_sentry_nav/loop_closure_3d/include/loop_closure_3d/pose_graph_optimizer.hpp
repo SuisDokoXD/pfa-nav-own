@@ -162,6 +162,11 @@ public:
   /// Compute full map -> base pose for an arbitrary odom pose using the latest map -> odom.
   Eigen::Isometry3d latestMapToOdom(const Eigen::Isometry3d & current_odom_pose) const;
 
+  /// Retrieve the latest keyframe's (optimized_map_pose, odom_pose) pair for lever-arm-free 2D TF.
+  bool latestKeyFramePoses(
+    Eigen::Isometry3d & out_map_pose,
+    Eigen::Isometry3d & out_odom_pose) const;
+
   const OptimizerParams & params() const { return params_; }
 
   // Map-agnostic geometric utility helpers

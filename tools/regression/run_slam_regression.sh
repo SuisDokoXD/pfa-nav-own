@@ -13,6 +13,7 @@ OUT_DIR="${OUT_DIR:-$WS_ROOT/log/regression}"
 ROUTE="left_tunnel"
 USE_RVIZ="${USE_RVIZ:-False}"
 USE_ISAM2="${USE_ISAM2:-False}"
+ISAM2_PUBLISH_TF="${ISAM2_PUBLISH_TF:-False}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 
 usage() {
@@ -26,6 +27,7 @@ Options:
       --route NAME     Test route: left_tunnel | outpost (default: $ROUTE)
       --out-dir DIR    Directory for logs, saved map, preview PNG, and JSON (default: $OUT_DIR)
       --isam2          Enable Phase 1 loop_closure_3d (GTSAM iSAM2) & export closed/open-loop PCDs
+      --isam2-tf       Enable Stage 3 live slew-limited 2D map->odom TF & async 2D /map (implies --isam2)
       --rviz           Launch RViz during the test
   -h, --help           Show this help
 
@@ -51,6 +53,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --isam2)
       USE_ISAM2="True"
+      shift
+      ;;
+    --isam2-tf)
+      USE_ISAM2="True"
+      ISAM2_PUBLISH_TF="True"
       shift
       ;;
     --rviz)
@@ -115,11 +122,12 @@ for _ in $(seq 1 25); do
   sleep 1
 done
 
-echo "[$TAG] Launching Nav2 SLAM Mode A (slam:=True, isam2=$USE_ISAM2, no prior map, no static mask)..."
+echo "[$TAG] Launching Nav2 SLAM Mode A (slam:=True, isam2=$USE_ISAM2, isam2_tf=$ISAM2_PUBLISH_TF, no prior map, no static mask)..."
 slam_extra_args=()
 if [[ "$USE_ISAM2" == "True" ]]; then
   slam_extra_args+=(
     use_isam2_loop_closure:=True
+    isam2_publish_tf:="$ISAM2_PUBLISH_TF"
     isam2_output_pcd:="$OUT_DIR/${TAG}_isam2.pcd"
     isam2_open_loop_pcd:="$OUT_DIR/${TAG}_openloop.pcd"
     isam2_trajectory_dump:="$OUT_DIR/${TAG}_traj.csv"
@@ -153,9 +161,10 @@ from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
+from tf2_msgs.msg import TFMessage
 import tf2_ros
 
 NS = "/red_standard_robot1"
@@ -190,14 +199,53 @@ class SlamRegNode(Node):
         self.recording = False
         self.shift0 = None
         self.max_drift = 0.0
+        self.map_msg_count = 0
+        self.prev_m2o = None
+        self.idle_m2o_max_dxy = 0.0
+        self.idle_m2o_max_dyaw_deg = 0.0
+        self.tunnel_m2o_max_dxy = 0.0
+        self.tunnel_m2o_max_dyaw_deg = 0.0
+        self.m2o_samples = 0
+        self.tunnel_m2o_samples = 0
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.create_subscription(Odometry, f"{NS}/chassis_odometry_gt", lambda m: setattr(self, "gt", m), qos_profile_sensor_data)
         self.create_subscription(Odometry, f"{NS}/odometry", lambda m: setattr(self, "odom", m), qos_profile_sensor_data)
-        self.create_subscription(OccupancyGrid, f"{NS}/map", lambda m: setattr(self, "map_msg", m), 5)
+        map_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(OccupancyGrid, f"{NS}/map", self._on_map, map_qos)
+        self.create_subscription(TFMessage, f"{NS}/tf", self._on_tf, 50)
         self.create_subscription(JointState, f"{NS}/joint_states", self._on_js, qos_profile_sensor_data)
         self.create_subscription(String, f"{NS}/tunnel_align_status", self._on_st, 50)
         self.nav = ActionClient(self, NavigateToPose, f"{NS}/navigate_to_pose")
+
+    def _on_map(self, msg):
+        self.map_msg = msg
+        self.map_msg_count += 1
+
+    def _on_tf(self, msg):
+        for tr in msg.transforms:
+            if tr.header.frame_id == "map" and tr.child_frame_id == "odom":
+                t = tr.transform.translation
+                q = tr.transform.rotation
+                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                cur = (t.x, t.y, yaw)
+                self.m2o_samples += 1
+                if self.prev_m2o is not None:
+                    dxy = math.hypot(cur[0] - self.prev_m2o[0], cur[1] - self.prev_m2o[1])
+                    dy = abs(math.atan2(math.sin(cur[2] - self.prev_m2o[2]), math.cos(cur[2] - self.prev_m2o[2]))) * 180.0 / math.pi
+                    in_tunnel = bool(self.status) and not self.status.startswith("IDLE")
+                    if in_tunnel:
+                        self.tunnel_m2o_samples += 1
+                        self.tunnel_m2o_max_dxy = max(self.tunnel_m2o_max_dxy, dxy)
+                        self.tunnel_m2o_max_dyaw_deg = max(self.tunnel_m2o_max_dyaw_deg, dy)
+                    else:
+                        self.idle_m2o_max_dxy = max(self.idle_m2o_max_dxy, dxy)
+                        self.idle_m2o_max_dyaw_deg = max(self.idle_m2o_max_dyaw_deg, dy)
+                self.prev_m2o = cur
 
     def _on_js(self, msg):
         for n, p in zip(msg.name, msg.position):
@@ -239,11 +287,19 @@ class SlamRegNode(Node):
                 self.spin_for(2.0)
                 g = self.gt.pose.pose.position
                 o = self.odom.pose.pose.position
-                self.shift0 = (g.x - o.x, g.y - o.y)
+                try:
+                    tf = self.tf_buffer.lookup_transform("map", "base_footprint", rclpy.time.Time())
+                    mx, my = tf.transform.translation.x, tf.transform.translation.y
+                except Exception:
+                    mx, my = o.x, o.y
+                self.shift0 = (g.x - mx, g.y - my)
+                map_pubs = [p.node_name for p in self.get_publishers_info_by_topic(f"{NS}/map")]
+                static_tf_pubs = [p.node_name for p in self.get_publishers_info_by_topic(f"{NS}/tf_static")]
                 print(
-                    f"[READY] gt0=({g.x:+.2f},{g.y:+.2f}) odom0=({o.x:+.2f},{o.y:+.2f}) "
+                    f"[READY] gt0=({g.x:+.2f},{g.y:+.2f}) map0=({mx:+.2f},{my:+.2f}) "
                     f"shift0=({self.shift0[0]:+.2f},{self.shift0[1]:+.2f}) "
-                    f"map={self.map_msg.info.width}x{self.map_msg.info.height}",
+                    f"map={self.map_msg.info.width}x{self.map_msg.info.height} "
+                    f"map_pubs={map_pubs} static_tf_pubs={static_tf_pubs}",
                     flush=True,
                 )
                 return True
@@ -325,7 +381,7 @@ class SlamRegNode(Node):
         }
 
 
-rclpy.init()
+rclpy.init(args=["--ros-args", "-r", f"/tf:={NS}/tf", "-r", f"/tf_static:={NS}/tf_static"])
 node = SlamRegNode()
 if not node.wait_ready():
     sys.exit(2)
@@ -334,6 +390,8 @@ report = {
     "tag": run_tag,
     "route": route_name,
     "shift0": [round(node.shift0[0], 3), round(node.shift0[1], 3)],
+    "map_publishers": sorted({p.node_name for p in node.get_publishers_info_by_topic(f"{NS}/map")}),
+    "tf_static_publishers": sorted({p.node_name for p in node.get_publishers_info_by_topic(f"{NS}/tf_static")}),
     "legs": [],
 }
 for name, wx, wy, to, tol in ROUTES[route_name]:
@@ -352,8 +410,17 @@ r = subprocess.run(
 )
 print(f"[SAVE_MAP] rc={r.returncode} {r.stdout.strip()} {r.stderr.strip()}", flush=True)
 report["map_saved"] = (r.returncode == 0)
+report["map_msg_count"] = node.map_msg_count
 report["final_drift_m"] = round(node.current_drift(), 3)
 report["max_drift_m"] = round(node.max_drift, 3)
+report["m2o_tf_audit"] = {
+    "samples": node.m2o_samples,
+    "tunnel_samples": node.tunnel_m2o_samples,
+    "idle_max_dxy_m": round(node.idle_m2o_max_dxy, 4),
+    "idle_max_dyaw_deg": round(node.idle_m2o_max_dyaw_deg, 3),
+    "tunnel_max_dxy_m": round(node.tunnel_m2o_max_dxy, 4),
+    "tunnel_max_dyaw_deg": round(node.tunnel_m2o_max_dyaw_deg, 3),
+}
 
 with open(out_json, "w", encoding="utf-8") as f:
     json.dump(report, f, indent=2)

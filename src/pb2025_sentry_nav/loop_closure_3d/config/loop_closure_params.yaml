@@ -3,6 +3,9 @@ loop_closure_3d:
     # Topic & frame wiring (aligned with loam_interface odom frame)
     cloud_topic: "registered_scan"
     odom_topic: "lidar_odometry"
+    terrain_map_topic: "terrain_map_ext"
+    map_topic: "map"
+    map_metadata_topic: "map_metadata"
     lifter_state_topic: "lifter_state"
     tunnel_align_status_topic: "tunnel_align_status"
     map_frame: "map"
@@ -77,9 +80,21 @@ loop_closure_3d:
     consecutive_consistency_trans_m: 0.30
     consecutive_consistency_yaw_deg: 8.0
 
-    # Phase 1 safe default: keep static map->odom in slam_launch.py (no TF conflict)
+    # Phase 1 safe default: keep static map->odom & slam_toolbox in slam_launch.py (no TF/map conflict).
+    # Stage 3 activates both publish_map_to_odom_tf and publish_2d_map via isam2_publish_tf:=True.
     publish_map_to_odom_tf: false
+    publish_2d_map: false
     freeze_tf_in_tunnel: true
+    tf_future_offset_sec: 0.10
+    tf_max_trans_step_m: 0.08             # <= 0.08 m per 20 Hz tick (1.6 m/s smooth catch-up)
+    tf_max_yaw_step_deg: 2.0              # <= 2.0 deg per 20 Hz tick (40 deg/s)
+    map_resolution: 0.05                  # 5 cm 2D OccupancyGrid matching Nav2 costmaps
+    map_max_range_m: 10.0                 # matches voxel_clearance terrain_map_ext radius
+    map_near_range_m: 5.0                 # higher weight for crisp near-field walls
+    map_publish_period_sec: 0.5           # 2 Hz incremental 2D /map refresh
+    map_reproject_trans_thresh_m: 0.05    # full async re-rasterization on loop shift > 5 cm
+    map_reproject_yaw_thresh_deg: 1.0     # full async re-rasterization on loop shift > 1 deg
+    clear_global_costmap_on_reproject: true
 
     # Closed-loop 3D PCD export (overridden by slam_launch.py to point_lio/PCD/scans_isam2.pcd)
     save_on_shutdown: true

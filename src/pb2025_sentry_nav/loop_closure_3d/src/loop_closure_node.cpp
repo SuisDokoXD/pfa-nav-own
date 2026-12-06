@@ -43,6 +43,77 @@ namespace
 {
 
 constexpr std::size_t kMaxOdomHistory = 120;
+constexpr double kDegToRad = M_PI / 180.0;
+constexpr double kRadToDeg = 180.0 / M_PI;
+
+std::vector<RawPoint2DI> extractRawPoints2DI(const sensor_msgs::msg::PointCloud2 & msg)
+{
+  std::vector<RawPoint2DI> pts;
+  const std::size_t n = static_cast<std::size_t>(msg.width) * static_cast<std::size_t>(msg.height);
+  if (n == 0) {
+    return pts;
+  }
+
+  bool has_intensity = false;
+  for (const auto & field : msg.fields) {
+    if (field.name == "intensity") {
+      has_intensity = true;
+      break;
+    }
+  }
+
+  pts.reserve(n);
+  sensor_msgs::PointCloud2ConstIterator<float> iter_x(msg, "x");
+  sensor_msgs::PointCloud2ConstIterator<float> iter_y(msg, "y");
+  if (has_intensity) {
+    sensor_msgs::PointCloud2ConstIterator<float> iter_i(msg, "intensity");
+    for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_i) {
+      if (std::isfinite(*iter_x) && std::isfinite(*iter_y) && std::isfinite(*iter_i)) {
+        pts.push_back(RawPoint2DI{*iter_x, *iter_y, *iter_i});
+      }
+    }
+  } else {
+    for (; iter_x != iter_x.end(); ++iter_x, ++iter_y) {
+      if (std::isfinite(*iter_x) && std::isfinite(*iter_y)) {
+        pts.push_back(RawPoint2DI{*iter_x, *iter_y, 1.0f});
+      }
+    }
+  }
+  return pts;
+}
+
+std::shared_ptr<const LocalScan2D> reframeLocalScan2D(
+  const std::shared_ptr<const LocalScan2D> & src,
+  const Pose2D & src_odom_pose,
+  const Pose2D & dst_odom_pose)
+{
+  if (!src || src->empty()) {
+    return src;
+  }
+  const Pose2D rel = dst_odom_pose.inverse().compose(src_odom_pose);
+  if (std::hypot(rel.x, rel.y) < 0.01 && std::abs(rel.yaw) < 0.005) {
+    return src;
+  }
+  auto dst = std::make_shared<LocalScan2D>();
+  dst->cells.reserve(src->cells.size());
+  for (const auto & cell : src->cells) {
+    double nx = 0.0;
+    double ny = 0.0;
+    rel.transformPoint(
+      static_cast<double>(cell.x_mm) * 1e-3,
+      static_cast<double>(cell.y_mm) * 1e-3,
+      nx, ny);
+    if (std::abs(nx) > 32.0 || std::abs(ny) > 32.0) {
+      continue;
+    }
+    dst->cells.push_back(LocalObs2D{
+      static_cast<std::int16_t>(std::llround(nx * 1000.0)),
+      static_cast<std::int16_t>(std::llround(ny * 1000.0)),
+      cell.kind,
+      cell.weight});
+  }
+  return dst;
+}
 
 void appendFinitePoints(
   const sensor_msgs::msg::PointCloud2 & msg,
@@ -173,6 +244,9 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   // Topics & frames (aligned with loam_interface odom frame by default)
   cloud_topic_ = this->declare_parameter<std::string>("cloud_topic", "registered_scan");
   odom_topic_ = this->declare_parameter<std::string>("odom_topic", "lidar_odometry");
+  terrain_map_topic_ = this->declare_parameter<std::string>("terrain_map_topic", "terrain_map_ext");
+  map_topic_ = this->declare_parameter<std::string>("map_topic", "map");
+  map_metadata_topic_ = this->declare_parameter<std::string>("map_metadata_topic", "map_metadata");
   lifter_state_topic_ = this->declare_parameter<std::string>("lifter_state_topic", "lifter_state");
   tunnel_align_status_topic_ =
     this->declare_parameter<std::string>("tunnel_align_status_topic", "tunnel_align_status");
@@ -211,9 +285,32 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   lidar_z_offset_low_ = this->declare_parameter<double>("lidar_z_offset_low", 0.2136);
   current_lidar_z_offset_ = lidar_z_offset_high_;
 
-  // TF publishing (disabled by default in Phase 1)
+  // Stage 3: Live 2D TF publishing & asynchronous 2D /map re-rasterization (disabled in Phase 1)
   publish_map_to_odom_tf_ = this->declare_parameter<bool>("publish_map_to_odom_tf", false);
+  publish_2d_map_ = this->declare_parameter<bool>("publish_2d_map", false);
   freeze_tf_in_tunnel_ = this->declare_parameter<bool>("freeze_tf_in_tunnel", true);
+  tf_future_offset_sec_ = this->declare_parameter<double>("tf_future_offset_sec", 0.1);
+  slew_tf_params_.max_trans_step_m =
+    this->declare_parameter<double>("tf_max_trans_step_m", slew_tf_params_.max_trans_step_m);
+  const double tf_max_yaw_step_deg =
+    this->declare_parameter<double>("tf_max_yaw_step_deg", 2.0);
+  slew_tf_params_.max_yaw_step_rad = std::max(0.05, tf_max_yaw_step_deg) * kDegToRad;
+  tf_smoother_.setParams(slew_tf_params_);
+
+  map_raster_params_.resolution =
+    this->declare_parameter<double>("map_resolution", map_raster_params_.resolution);
+  map_raster_params_.max_range_m =
+    this->declare_parameter<double>("map_max_range_m", map_raster_params_.max_range_m);
+  map_raster_params_.near_range_m =
+    this->declare_parameter<double>("map_near_range_m", map_raster_params_.near_range_m);
+  map_raster_params_.reproject_trans_thresh_m = this->declare_parameter<double>(
+    "map_reproject_trans_thresh_m", map_raster_params_.reproject_trans_thresh_m);
+  map_raster_params_.reproject_yaw_thresh_deg = this->declare_parameter<double>(
+    "map_reproject_yaw_thresh_deg", map_raster_params_.reproject_yaw_thresh_deg);
+  map_publish_period_sec_ =
+    std::max(0.1, this->declare_parameter<double>("map_publish_period_sec", 0.5));
+  clear_global_costmap_on_reproject_ =
+    this->declare_parameter<bool>("clear_global_costmap_on_reproject", true);
 
   // Export configuration
   output_pcd_path_ = this->declare_parameter<std::string>("output_pcd_path", "");
@@ -304,6 +401,25 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(
     "loop_closure_markers", 5);
 
+  if (publish_2d_map_) {
+    const auto latched_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+    map_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>(map_topic_, latched_qos);
+    map_meta_pub_ = this->create_publisher<nav_msgs::msg::MapMetaData>(
+      map_metadata_topic_, latched_qos);
+    terrain_map_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+      terrain_map_topic_, rclcpp::SensorDataQoS(),
+      std::bind(&LoopClosureNode::terrainMapCallback, this, std::placeholders::_1));
+    if (clear_global_costmap_on_reproject_) {
+      clear_global_costmap_client_ = this->create_client<nav2_msgs::srv::ClearEntireCostmap>(
+        "global_costmap/clear_entirely_global_costmap");
+    }
+    map_worker_thread_ = std::thread(&LoopClosureNode::mapWorkerLoop, this);
+    const auto period_ms = std::chrono::milliseconds(
+      static_cast<int>(std::llround(map_publish_period_sec_ * 1000.0)));
+    map_timer_ = this->create_wall_timer(
+      period_ms, std::bind(&LoopClosureNode::mapRefreshTimerCallback, this));
+  }
+
   save_pcd_srv_ = this->create_service<std_srvs::srv::Trigger>(
     "~/save_optimized_pcd",
     std::bind(
@@ -323,10 +439,14 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   RCLCPP_INFO(
     this->get_logger(),
     "loop_closure_3d (GTSAM iSAM2) initialized: cloud='%s' odom='%s' kf_dist=%.2fm "
-    "radius=%.2fm skip=%d match_leaf=%.2fm export_leaf=%.2fm publish_tf=%s out='%s'",
+    "radius=%.2fm skip=%d match_leaf=%.2fm export_leaf=%.2fm publish_tf=%s publish_2d_map=%s "
+    "slew=(%.2fm,%.1fdeg) reproj_thresh=(%.2fm,%.1fdeg) out='%s'",
     cloud_topic_.c_str(), odom_topic_.c_str(), keyframe_distance_threshold_,
     loop_search_radius_, skip_recent_keyframes_, match_leaf_size_, export_leaf_size_,
     publish_map_to_odom_tf_ ? "true" : "false",
+    publish_2d_map_ ? "true" : "false",
+    slew_tf_params_.max_trans_step_m, slew_tf_params_.max_yaw_step_rad * kRadToDeg,
+    map_raster_params_.reproject_trans_thresh_m, map_raster_params_.reproject_yaw_thresh_deg,
     output_pcd_path_.empty() ? "<disabled>" : output_pcd_path_.c_str());
 }
 
@@ -338,6 +458,13 @@ LoopClosureNode::~LoopClosureNode()
     if (loop_detection_thread_.joinable()) {
       loop_detection_thread_.join();
     }
+  }
+  {
+    std::lock_guard<std::mutex> mlock(map_cv_mtx_);
+    map_cv_.notify_all();
+  }
+  if (map_worker_thread_.joinable()) {
+    map_worker_thread_.join();
   }
 
   bool need_save = false;
@@ -376,6 +503,7 @@ void LoopClosureNode::odometryCallback(const nav_msgs::msg::Odometry::ConstShare
   pose.linear() = q.toRotationMatrix();
 
   const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+  const rclcpp::Time stamp_time(msg->header.stamp, this->get_clock()->get_clock_type());
 
   std::lock_guard<std::mutex> lock(data_mtx_);
   if (export_in_lidar_init_frame_ && !has_init_lidar_tf_) {
@@ -395,7 +523,85 @@ void LoopClosureNode::odometryCallback(const nav_msgs::msg::Odometry::ConstShare
     odom_history_.pop_front();
   }
   latest_odom_stamp_sec_ = stamp_sec;
+  latest_odom_time_ = stamp_time;
+  latest_odom_pose_2d_ = Pose2D::fromIsometry3d(pose);
   has_odom_ = true;
+}
+
+void LoopClosureNode::terrainMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if (!publish_2d_map_ || shutting_down_.load()) {
+    return;
+  }
+
+  const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+  const double now_sec = this->now().seconds();
+
+  Pose2D odom_pose_2d = Pose2D::identity();
+  {
+    std::lock_guard<std::mutex> lock(data_mtx_);
+    if (!has_odom_) {
+      return;
+    }
+    if (freeze_during_lift_) {
+      if (!lifter_transformable_) {
+        return;
+      }
+      if (lift_settled_since_sec_ >= 0.0 && (now_sec - lift_settled_since_sec_) < lift_settle_sec_) {
+        return;
+      }
+    }
+    const bool needs_kf_backfill =
+      !keyframes_.empty() && (!keyframes_.back().scan_2d || keyframes_.back().scan_2d->empty());
+    const double min_extract_dt = std::min(0.35, 0.7 * map_publish_period_sec_);
+    if (has_published_initial_map_ && !needs_kf_backfill &&
+        last_terrain_extract_sec_ >= 0.0 && (now_sec - last_terrain_extract_sec_) < min_extract_dt)
+    {
+      return;
+    }
+    Eigen::Isometry3d lidar_pose = Eigen::Isometry3d::Identity();
+    if (!lookupClosestOdomLocked(stamp_sec, lidar_pose)) {
+      return;
+    }
+    odom_pose_2d = Pose2D::fromIsometry3d(lidar_pose);
+    last_terrain_extract_sec_ = now_sec;
+  }
+
+  auto raw_pts = extractRawPoints2DI(*msg);
+  if (raw_pts.empty()) {
+    return;
+  }
+  auto local_scan = Map2DRasterizer::extractLocalScan2D(raw_pts, odom_pose_2d, map_raster_params_);
+  if (!local_scan || local_scan->empty()) {
+    return;
+  }
+
+  bool trigger_initial_map = false;
+  {
+    std::lock_guard<std::mutex> lock(data_mtx_);
+    latest_terrain_scan_ = local_scan;
+    latest_terrain_odom_pose_2d_ = odom_pose_2d;
+    latest_terrain_stamp_sec_ = stamp_sec;
+    has_terrain_scan_ = true;
+    live_terrain_dirty_ = true;
+
+    // Backfill the newest keyframe (e.g. KF 0 created before voxel_clearance warmup finished)
+    // if it does not yet have a 2D scan and the robot is still within 0.50 m of it.
+    if (!keyframes_.empty() && (!keyframes_.back().scan_2d || keyframes_.back().scan_2d->empty())) {
+      const Pose2D kf_pose_2d = Pose2D::fromIsometry3d(keyframes_.back().odom_pose);
+      if (std::hypot(odom_pose_2d.x - kf_pose_2d.x, odom_pose_2d.y - kf_pose_2d.y) <= 0.50) {
+        keyframes_.back().scan_2d = reframeLocalScan2D(local_scan, odom_pose_2d, kf_pose_2d);
+        map_kfs_dirty_ = true;
+      }
+    }
+    if (!has_published_initial_map_) {
+      trigger_initial_map = true;
+    }
+  }
+
+  if (trigger_initial_map) {
+    requestMapRebuild(false);
+  }
 }
 
 void LoopClosureNode::lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg)
@@ -441,8 +647,55 @@ void LoopClosureNode::tunnelStatusCallback(const std_msgs::msg::String::ConstSha
 {
   const std::string & s = msg->data;
   const bool idle = s.empty() || s.rfind("IDLE", 0) == 0;
-  std::lock_guard<std::mutex> lock(data_mtx_);
-  in_tunnel_state_ = !idle;
+  bool entered_tunnel = false;
+  bool exited_tunnel = false;
+  bool run_deferred_reproject = false;
+  Pose2D frozen_pub = Pose2D::identity();
+  Pose2D pending_tgt = Pose2D::identity();
+
+  {
+    std::lock_guard<std::mutex> lock(data_mtx_);
+    const bool was_in_tunnel = in_tunnel_state_;
+    in_tunnel_state_ = !idle;
+    entered_tunnel = !was_in_tunnel && in_tunnel_state_;
+    exited_tunnel = was_in_tunnel && !in_tunnel_state_;
+    frozen_pub = tf_smoother_.published();
+    pending_tgt = tf_smoother_.target();
+    if (exited_tunnel && deferred_loop_map_reproject_) {
+      deferred_loop_map_reproject_ = false;
+      run_deferred_reproject = true;
+    }
+  }
+
+  if (publish_map_to_odom_tf_ && freeze_tf_in_tunnel_) {
+    if (entered_tunnel) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "[LC3D_TF] Tunnel entered (status='%s') -> freezing map->odom TF at (%.3f, %.3f, %.2fdeg)",
+        s.c_str(), frozen_pub.x, frozen_pub.y, frozen_pub.yaw * kRadToDeg);
+    } else if (exited_tunnel) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "[LC3D_TF] Tunnel exited (status='%s') -> unfreezing map->odom TF "
+        "pub=(%.3f, %.3f, %.2fdeg) tgt=(%.3f, %.3f, %.2fdeg)",
+        s.c_str(), frozen_pub.x, frozen_pub.y, frozen_pub.yaw * kRadToDeg,
+        pending_tgt.x, pending_tgt.y, pending_tgt.yaw * kRadToDeg);
+    }
+  }
+
+  if (run_deferred_reproject && publish_2d_map_) {
+    requestMapRebuild(true);
+  }
+}
+
+void LoopClosureNode::updateTargetTfLocked()
+{
+  map_to_odom_ = optimizer_->latestMapToOdom();
+  Eigen::Isometry3d T_map_last = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d T_odom_last = Eigen::Isometry3d::Identity();
+  if (optimizer_->latestKeyFramePoses(T_map_last, T_odom_last)) {
+    tf_smoother_.setTarget(computeMapToOdom2D(T_map_last, T_odom_last));
+  }
 }
 
 bool LoopClosureNode::lookupClosestOdomLocked(
@@ -576,15 +829,20 @@ void LoopClosureNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSh
     kf.lidar_z_offset = loff_snap;
     kf.cloud_match = cloud_match;
     kf.cloud_export = cloud_export;
+    if (publish_2d_map_ && has_terrain_scan_ &&
+        std::abs(stamp_sec - latest_terrain_stamp_sec_) <= 1.5)
+    {
+      kf.scan_2d = reframeLocalScan2D(
+        latest_terrain_scan_, latest_terrain_odom_pose_2d_, Pose2D::fromIsometry3d(kf_pose));
+      map_kfs_dirty_ = true;
+    }
     keyframes_.push_back(std::move(kf));
 
     last_keyframe_pose_ = kf_pose;
     saved_since_last_kf_ = false;
     total_kfs = keyframes_.size();
 
-    if (!(freeze_tf_in_tunnel_ && in_tunnel_state_)) {
-      map_to_odom_ = optimizer_->latestMapToOdom();
-    }
+    updateTargetTfLocked();
 
     should_trigger_loop =
       static_cast<int>(total_kfs) >= min_keyframes_for_loop_ &&
@@ -782,8 +1040,25 @@ void LoopClosureNode::runLoopDetectionWorker(std::uint64_t target_kf_id)
 
     // Phase C: apply 3-layer gate and iSAM2 update under lock
     LoopDecision decision;
+    PoseShiftSummary map_shift;
+    bool trigger_map_reproject = false;
+    bool defer_map_reproject = false;
     {
       std::lock_guard<std::mutex> lock(data_mtx_);
+      std::vector<std::pair<std::uint64_t, Pose2D>> before_poses;
+      if (publish_2d_map_) {
+        if (!last_rasterized_poses_.empty()) {
+          before_poses = last_rasterized_poses_;
+        } else {
+          before_poses.reserve(keyframes_.size());
+          for (const auto & kf : keyframes_) {
+            if (optimizer_->hasKeyFrame(kf.id)) {
+              before_poses.emplace_back(kf.id, Pose2D::fromIsometry3d(optimizer_->optimizedPose(kf.id)));
+            }
+          }
+        }
+      }
+
       decision = optimizer_->tryAddLoopFactor(
         cand.id, target_kf_id, result.T_target_source, result.H,
         inlier_ratio, mean_error, result.converged);
@@ -792,8 +1067,28 @@ void LoopClosureNode::runLoopDetectionWorker(std::uint64_t target_kf_id)
         ++loops_accepted_;
         loop_pairs_.emplace_back(cand.id, target_kf_id);
         saved_since_last_kf_ = false;
-        if (!(freeze_tf_in_tunnel_ && in_tunnel_state_)) {
-          map_to_odom_ = optimizer_->latestMapToOdom();
+        updateTargetTfLocked();
+
+        if (publish_2d_map_ && !before_poses.empty()) {
+          std::vector<std::pair<std::uint64_t, Pose2D>> after_poses;
+          after_poses.reserve(keyframes_.size());
+          for (const auto & kf : keyframes_) {
+            if (optimizer_->hasKeyFrame(kf.id)) {
+              after_poses.emplace_back(kf.id, Pose2D::fromIsometry3d(optimizer_->optimizedPose(kf.id)));
+            }
+          }
+          map_shift = Map2DRasterizer::computeMaxPoseShift(
+            before_poses, after_poses,
+            map_raster_params_.reproject_trans_thresh_m,
+            map_raster_params_.reproject_yaw_thresh_deg);
+          if (map_shift.exceeds_threshold) {
+            if (freeze_tf_in_tunnel_ && in_tunnel_state_) {
+              deferred_loop_map_reproject_ = true;
+              defer_map_reproject = true;
+            } else {
+              trigger_map_reproject = true;
+            }
+          }
         }
         publishVisualizationLocked();
       } else if (decision.reason == LoopRejectReason::PENDING_CONFIRMATION) {
@@ -814,6 +1109,18 @@ void LoopClosureNode::runLoopDetectionWorker(std::uint64_t target_kf_id)
         cand.id, target_kf_id, cand.dist_m, result.num_inliers, source->size(),
         inlier_ratio, mean_error, decision.prior_trans_diff_m, decision.prior_yaw_diff_deg,
         decision.lambda_min_t, decision.lambda_max_t, decision.correction_trans_m, elapsed_ms);
+      if (trigger_map_reproject) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "[LC3D_MAP] Loop shift max_dt=%.3fm max_dyaw=%.2fdeg -> triggering async 2D /map re-rasterization",
+          map_shift.max_trans_m, map_shift.max_yaw_deg);
+        requestMapRebuild(true);
+      } else if (defer_map_reproject) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "[LC3D_MAP] Loop shift max_dt=%.3fm max_dyaw=%.2fdeg deferred until tunnel exit (IDLE)",
+          map_shift.max_trans_m, map_shift.max_yaw_deg);
+      }
       // Accept at most one loop edge per keyframe to keep the graph sparse & well-conditioned
       return;
     }
@@ -970,38 +1277,249 @@ bool LoopClosureNode::saveOptimizedMapFiles(std::string & message)
   return true;
 }
 
+void LoopClosureNode::requestMapRebuild(bool from_loop_closure)
+{
+  if (!publish_2d_map_ || shutting_down_.load()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(map_cv_mtx_);
+    map_rebuild_pending_ = true;
+    if (from_loop_closure) {
+      map_rebuild_from_loop_ = true;
+    }
+  }
+  map_cv_.notify_one();
+}
+
+void LoopClosureNode::mapRefreshTimerCallback()
+{
+  if (!publish_2d_map_ || shutting_down_.load()) {
+    return;
+  }
+  const double now_sec = this->now().seconds();
+  bool should_refresh = false;
+  {
+    std::lock_guard<std::mutex> lock(data_mtx_);
+    if (freeze_tf_in_tunnel_ && in_tunnel_state_ && deferred_loop_map_reproject_) {
+      // Keep pre-loop /map aligned with frozen map->odom TF until tunnel exits.
+      return;
+    }
+    const double moved_since_pub = std::hypot(
+      latest_odom_pose_2d_.x - last_map_publish_odom_2d_.x,
+      latest_odom_pose_2d_.y - last_map_publish_odom_2d_.y);
+    const bool stationary_heartbeat =
+      live_terrain_dirty_ &&
+      (last_map_publish_sec_ < 0.0 || (now_sec - last_map_publish_sec_) >= 2.0);
+    should_refresh =
+      !has_published_initial_map_ ||
+      map_kfs_dirty_ ||
+      (live_terrain_dirty_ && moved_since_pub >= 0.05) ||
+      stationary_heartbeat;
+  }
+  if (should_refresh) {
+    requestMapRebuild(false);
+  }
+}
+
+void LoopClosureNode::clearGlobalCostmapAsync()
+{
+  if (!clear_global_costmap_on_reproject_ || !clear_global_costmap_client_) {
+    return;
+  }
+  if (!clear_global_costmap_client_->service_is_ready()) {
+    return;
+  }
+  auto req = std::make_shared<nav2_msgs::srv::ClearEntireCostmap::Request>();
+  clear_global_costmap_client_->async_send_request(req);
+}
+
+void LoopClosureNode::mapWorkerLoop()
+{
+  while (!shutting_down_.load()) {
+    bool is_loop_reproj = false;
+    {
+      std::unique_lock<std::mutex> lock(map_cv_mtx_);
+      map_cv_.wait(lock, [this]() {
+        return shutting_down_.load() || map_rebuild_pending_;
+      });
+      if (shutting_down_.load()) {
+        break;
+      }
+      is_loop_reproj = map_rebuild_from_loop_;
+      map_rebuild_pending_ = false;
+      map_rebuild_from_loop_ = false;
+    }
+
+    // Snapshot immutable keyframe poses + 2D local scans + optional live scan under data_mtx_.
+    std::vector<Frame2D> kf_frames;
+    std::vector<std::pair<std::uint64_t, Pose2D>> pose_snapshot;
+    Frame2D live_frame;
+    bool use_live = false;
+    bool frozen_now = false;
+
+    {
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      frozen_now = freeze_tf_in_tunnel_ && in_tunnel_state_;
+      if (frozen_now && deferred_loop_map_reproject_) {
+        continue;
+      }
+
+      kf_frames.reserve(keyframes_.size());
+      pose_snapshot.reserve(keyframes_.size());
+      for (const auto & kf : keyframes_) {
+        if (!optimizer_->hasKeyFrame(kf.id)) {
+          continue;
+        }
+        const Pose2D p2d = Pose2D::fromIsometry3d(optimizer_->optimizedPose(kf.id));
+        pose_snapshot.emplace_back(kf.id, p2d);
+        if (kf.scan_2d && !kf.scan_2d->empty()) {
+          kf_frames.push_back(Frame2D{p2d, kf.scan_2d});
+        }
+      }
+
+      if (has_terrain_scan_ && latest_terrain_scan_ && !latest_terrain_scan_->empty() &&
+          (!has_odom_ || std::abs(latest_odom_stamp_sec_ - latest_terrain_stamp_sec_) <= 2.0))
+      {
+        const Pose2D m2o = frozen_now ? tf_smoother_.published() : tf_smoother_.target();
+        live_frame.map_pose = m2o.compose(latest_terrain_odom_pose_2d_);
+        live_frame.scan = latest_terrain_scan_;
+        use_live = true;
+      }
+
+      map_kfs_dirty_ = false;
+      live_terrain_dirty_ = false;
+    }
+
+    if (kf_frames.empty() && !use_live) {
+      continue;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const OccupancyGrid2D grid = Map2DRasterizer::rasterize(
+      kf_frames, use_live ? &live_frame : nullptr, map_raster_params_);
+    const double raster_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+
+    if (grid.empty() || shutting_down_.load()) {
+      continue;
+    }
+
+    const rclcpp::Time stamp = this->now();
+    nav_msgs::msg::OccupancyGrid msg;
+    msg.header.stamp = stamp;
+    msg.header.frame_id = map_frame_;
+    msg.info.map_load_time = stamp;
+    msg.info.resolution = static_cast<float>(grid.resolution);
+    msg.info.width = grid.width;
+    msg.info.height = grid.height;
+    msg.info.origin.position.x = grid.origin_x;
+    msg.info.origin.position.y = grid.origin_y;
+    msg.info.origin.position.z = 0.0;
+    msg.info.origin.orientation.w = 1.0;
+    msg.data = grid.data;
+
+    if (map_pub_) {
+      map_pub_->publish(msg);
+    }
+    if (map_meta_pub_) {
+      map_meta_pub_->publish(msg.info);
+    }
+
+    std::size_t pub_cnt = 0;
+    std::size_t reproj_cnt = 0;
+    {
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      has_published_initial_map_ = true;
+      last_map_publish_sec_ = this->now().seconds();
+      last_map_publish_odom_2d_ = latest_odom_pose_2d_;
+      last_rasterized_poses_ = std::move(pose_snapshot);
+      last_raster_ms_ = raster_ms;
+      ++map_publish_count_;
+      pub_cnt = map_publish_count_;
+      if (is_loop_reproj) {
+        ++map_reproject_count_;
+      }
+      reproj_cnt = map_reproject_count_;
+    }
+
+    if (is_loop_reproj) {
+      if (!frozen_now) {
+        clearGlobalCostmapAsync();
+      }
+      RCLCPP_INFO(
+        this->get_logger(),
+        "[LC3D_MAP] Re-rasterized 2D /map #%zu (pub=%zu): %ux%u kfs=%zu occ=%zu free=%zu "
+        "despeck=%zu (%.1f ms)",
+        reproj_cnt, pub_cnt, grid.width, grid.height, kf_frames.size(),
+        grid.occupied_count, grid.free_count, grid.despeckled_count, raster_ms);
+    } else if (pub_cnt == 1) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "[LC3D_MAP] Initial 2D /map published: %ux%u origin=(%.2f,%.2f) occ=%zu free=%zu (%.1f ms)",
+        grid.width, grid.height, grid.origin_x, grid.origin_y,
+        grid.occupied_count, grid.free_count, raster_ms);
+    }
+  }
+}
+
 void LoopClosureNode::publishTransform()
 {
   if (!publish_map_to_odom_tf_ || !tf_broadcaster_) {
     return;
   }
 
-  Eigen::Isometry3d m2o = Eigen::Isometry3d::Identity();
-  double stamp_sec = 0.0;
-  bool have_stamp = false;
+  SlewStepResult step;
+  rclcpp::Time base_stamp = this->now();
+  bool have_odom = false;
+  rclcpp::Time odom_time(0, 0, this->get_clock()->get_clock_type());
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
-    m2o = map_to_odom_;
-    stamp_sec = latest_odom_stamp_sec_;
-    have_stamp = has_odom_;
+    const bool frozen = freeze_tf_in_tunnel_ && in_tunnel_state_;
+    step = tf_smoother_.step(frozen, latest_odom_pose_2d_);
+    if (frozen) {
+      ++tf_frozen_ticks_;
+    } else if (step.moved) {
+      ++tf_slew_steps_;
+      tf_max_step_trans_m_ = std::max(tf_max_step_trans_m_, step.robot_trans_step_m);
+      tf_max_step_yaw_deg_ = std::max(
+        tf_max_step_yaw_deg_, step.robot_yaw_step_rad * kRadToDeg);
+    }
+    have_odom = has_odom_;
+    odom_time = latest_odom_time_;
+  }
+
+  if (have_odom && odom_time.nanoseconds() > 0 && odom_time > base_stamp) {
+    base_stamp = odom_time;
+  }
+  if (base_stamp.nanoseconds() == 0) {
+    return;
   }
 
   geometry_msgs::msg::TransformStamped tf_msg;
-  tf_msg.header.stamp = have_stamp
-    ? rclcpp::Time(static_cast<std::int64_t>(stamp_sec * 1e9))
-    : this->now();
+  tf_msg.header.stamp = base_stamp + rclcpp::Duration::from_seconds(tf_future_offset_sec_);
   tf_msg.header.frame_id = map_frame_;
   tf_msg.child_frame_id = odom_frame_;
 
-  const Eigen::Quaterniond q(m2o.rotation());
-  tf_msg.transform.translation.x = m2o.translation().x();
-  tf_msg.transform.translation.y = m2o.translation().y();
-  tf_msg.transform.translation.z = m2o.translation().z();
-  tf_msg.transform.rotation.x = q.x();
-  tf_msg.transform.rotation.y = q.y();
-  tf_msg.transform.rotation.z = q.z();
-  tf_msg.transform.rotation.w = q.w();
+  // Strictly planar 2D (x, y, yaw) transform for Nav2; full 6-DoF stays inside iSAM2 & 3D PCD.
+  const double half_yaw = 0.5 * step.published_m2o.yaw;
+  tf_msg.transform.translation.x = step.published_m2o.x;
+  tf_msg.transform.translation.y = step.published_m2o.y;
+  tf_msg.transform.translation.z = 0.0;
+  tf_msg.transform.rotation.x = 0.0;
+  tf_msg.transform.rotation.y = 0.0;
+  tf_msg.transform.rotation.z = std::sin(half_yaw);
+  tf_msg.transform.rotation.w = std::cos(half_yaw);
   tf_broadcaster_->sendTransform(tf_msg);
+
+  if (step.moved && (step.robot_trans_step_m >= 0.005 || step.robot_yaw_step_rad >= 0.002)) {
+    RCLCPP_INFO_THROTTLE(
+      this->get_logger(), *this->get_clock(), 500,
+      "[LC3D_TF] Slew step dxy=%.3fm dyaw=%.2fdeg | rem=(%.3fm,%.2fdeg) | pub=(%.3f,%.3f,%.2fdeg)",
+      step.robot_trans_step_m, step.robot_yaw_step_rad * kRadToDeg,
+      step.remaining_trans_m, step.remaining_yaw_rad * kRadToDeg,
+      step.published_m2o.x, step.published_m2o.y, step.published_m2o.yaw * kRadToDeg);
+  }
 }
 
 void LoopClosureNode::publishDiag()
@@ -1011,10 +1529,19 @@ void LoopClosureNode::publishDiag()
   std::size_t n_rej = 0;
   std::size_t n_pend = 0;
   std::size_t n_drop = 0;
+  std::size_t map_pub = 0;
+  std::size_t map_reproj = 0;
+  std::size_t tf_steps = 0;
+  std::size_t tf_frozen = 0;
+  double raster_ms = 0.0;
+  double tf_max_t = 0.0;
+  double tf_max_y = 0.0;
   int pos = 0;
   bool xfm = true;
   bool in_tun = false;
   Eigen::Vector3d corr = Eigen::Vector3d::Zero();
+  Pose2D pub_2d = Pose2D::identity();
+  Pose2D tgt_2d = Pose2D::identity();
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
     n_kf = keyframes_.size();
@@ -1022,18 +1549,41 @@ void LoopClosureNode::publishDiag()
     n_rej = loops_rejected_;
     n_pend = loops_pending_;
     n_drop = dropped_lift_scans_;
+    map_pub = map_publish_count_;
+    map_reproj = map_reproject_count_;
+    raster_ms = last_raster_ms_;
+    tf_steps = tf_slew_steps_;
+    tf_frozen = tf_frozen_ticks_;
+    tf_max_t = tf_max_step_trans_m_;
+    tf_max_y = tf_max_step_yaw_deg_;
     pos = lifter_pos_;
     xfm = lifter_transformable_;
     in_tun = in_tunnel_state_;
     corr = optimizer_->latestMapToOdom().translation();
+    pub_2d = tf_smoother_.published();
+    tgt_2d = tf_smoother_.target();
   }
 
-  RCLCPP_INFO(
-    this->get_logger(),
-    "[DIAG] kfs=%zu loops_acc=%zu loops_pend=%zu loops_rej=%zu drop_lift=%zu "
-    "pos=%d xfm=%d tun=%d m2o_t=(%.3f,%.3f,%.3f)",
-    n_kf, n_acc, n_pend, n_rej, n_drop, pos, static_cast<int>(xfm),
-    static_cast<int>(in_tun), corr.x(), corr.y(), corr.z());
+  if (publish_map_to_odom_tf_ || publish_2d_map_) {
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[DIAG] kfs=%zu loops_acc=%zu loops_pend=%zu loops_rej=%zu drop_lift=%zu "
+      "pos=%d xfm=%d tun=%d m2o_t=(%.3f,%.3f,%.3f) pub2d=(%.3f,%.3f,%.2fdeg) "
+      "tgt2d=(%.3f,%.3f,%.2fdeg) tf_slew=%zu(max=%.3fm,%.2fdeg) tf_frz=%zu "
+      "map_pub=%zu reproj=%zu raster=%.1fms",
+      n_kf, n_acc, n_pend, n_rej, n_drop, pos, static_cast<int>(xfm),
+      static_cast<int>(in_tun), corr.x(), corr.y(), corr.z(),
+      pub_2d.x, pub_2d.y, pub_2d.yaw * kRadToDeg,
+      tgt_2d.x, tgt_2d.y, tgt_2d.yaw * kRadToDeg,
+      tf_steps, tf_max_t, tf_max_y, tf_frozen, map_pub, map_reproj, raster_ms);
+  } else {
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[DIAG] kfs=%zu loops_acc=%zu loops_pend=%zu loops_rej=%zu drop_lift=%zu "
+      "pos=%d xfm=%d tun=%d m2o_t=(%.3f,%.3f,%.3f)",
+      n_kf, n_acc, n_pend, n_rej, n_drop, pos, static_cast<int>(xfm),
+      static_cast<int>(in_tun), corr.x(), corr.y(), corr.z());
+  }
 }
 
 void LoopClosureNode::publishVisualizationLocked()

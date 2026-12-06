@@ -18,9 +18,9 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 from launch_ros.parameter_descriptions import ParameterValue
@@ -45,10 +45,23 @@ def generate_launch_description():
     auto_save_pcd = LaunchConfiguration("auto_save_pcd")
     auto_save_pcd_interval = LaunchConfiguration("auto_save_pcd_interval")
     use_isam2_loop_closure = LaunchConfiguration("use_isam2_loop_closure")
+    isam2_publish_tf = LaunchConfiguration("isam2_publish_tf")
     isam2_params_file = LaunchConfiguration("isam2_params_file")
     isam2_output_pcd = LaunchConfiguration("isam2_output_pcd")
     isam2_open_loop_pcd = LaunchConfiguration("isam2_open_loop_pcd")
     isam2_trajectory_dump = LaunchConfiguration("isam2_trajectory_dump")
+
+    # Stage 3 live closed-loop 2D TF + async 2D /map re-rasterizer activates only when BOTH
+    # use_isam2_loop_closure:=True and isam2_publish_tf:=True.
+    use_isam2_tf = PythonExpression(
+        [
+            "'true' if ('",
+            use_isam2_loop_closure,
+            "'.lower() == 'true' and '",
+            isam2_publish_tf,
+            "'.lower() == 'true') else 'false'",
+        ]
+    )
 
     # Variables
     lifecycle_nodes = ["map_saver"]
@@ -153,6 +166,15 @@ def generate_launch_description():
         default_value="False",
         description="Run background GTSAM iSAM2 3D loop closure node to export closed-loop scans_isam2.pcd.",
     )
+    declare_isam2_publish_tf_cmd = DeclareLaunchArgument(
+        "isam2_publish_tf",
+        default_value="False",
+        description=(
+            "Stage 3: when True together with use_isam2_loop_closure:=True, loop_closure_3d "
+            "publishes slew-limited 2D map->odom TF (frozen in tunnels) and async re-rasterized 2D /map, "
+            "disabling static map->odom TF and slam_toolbox to keep a single TF and /map owner."
+        ),
+    )
     declare_isam2_params_file_cmd = DeclareLaunchArgument(
         "isam2_params_file",
         default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
@@ -214,6 +236,7 @@ def generate_launch_description():
         executable="pointcloud_to_laserscan_node",
         name="pointcloud_to_laserscan",
         output="screen",
+        condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
         parameters=[configured_params],
@@ -229,6 +252,7 @@ def generate_launch_description():
         executable="async_slam_toolbox_node",
         name="slam_toolbox",
         output="screen",
+        condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
         parameters=[configured_params],
@@ -269,6 +293,7 @@ def generate_launch_description():
         executable="static_transform_publisher",
         name="static_transform_publisher_map2odom",
         output="screen",
+        condition=UnlessCondition(use_isam2_tf),
         arguments=[
             "--x",
             "0.0",
@@ -313,7 +338,7 @@ def generate_launch_description():
         arguments=["--ros-args", "--log-level", log_level],
     )
 
-    # Optional Phase 1 GTSAM iSAM2 3D closed-loop mapping backend (publish_map_to_odom_tf=False)
+    # Optional GTSAM iSAM2 3D closed-loop mapping backend (Phase 1 offline PCD / Stage 3 live TF + 2D /map)
     start_loop_closure_3d_node = Node(
         package="loop_closure_3d",
         executable="loop_closure_node_exe",
@@ -326,7 +351,8 @@ def generate_launch_description():
             configured_isam2_params,
             {
                 "use_sim_time": use_sim_time,
-                "publish_map_to_odom_tf": False,
+                "publish_map_to_odom_tf": ParameterValue(use_isam2_tf, value_type=bool),
+                "publish_2d_map": ParameterValue(use_isam2_tf, value_type=bool),
                 "output_pcd_path": isam2_output_pcd,
                 "open_loop_pcd_path": isam2_open_loop_pcd,
                 "trajectory_dump_path": isam2_trajectory_dump,
@@ -350,6 +376,7 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_pcd_cmd)
     ld.add_action(declare_auto_save_pcd_interval_cmd)
     ld.add_action(declare_use_isam2_loop_closure_cmd)
+    ld.add_action(declare_isam2_publish_tf_cmd)
     ld.add_action(declare_isam2_params_file_cmd)
     ld.add_action(declare_isam2_output_pcd_cmd)
     ld.add_action(declare_isam2_open_loop_pcd_cmd)

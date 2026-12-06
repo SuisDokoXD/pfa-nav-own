@@ -376,6 +376,18 @@ Eigen::Isometry3d PoseGraphOptimizer::latestMapToOdom(
   return latestMapToOdom();
 }
 
+bool PoseGraphOptimizer::latestKeyFramePoses(
+  Eigen::Isometry3d & out_map_pose,
+  Eigen::Isometry3d & out_odom_pose) const
+{
+  if (!has_last_kf_) {
+    return false;
+  }
+  out_map_pose = optimizedPose(last_kf_id_);
+  out_odom_pose = last_odom_pose_;
+  return true;
+}
+
 bool PoseGraphOptimizer::isPoseTilted(const Eigen::Isometry3d & pose, double tilt_threshold_deg)
 {
   // Dot product between body Z axis and world Z axis gives cos(tilt_angle).

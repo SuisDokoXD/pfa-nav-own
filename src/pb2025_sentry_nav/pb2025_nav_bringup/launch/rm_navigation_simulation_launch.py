@@ -95,6 +95,7 @@ def generate_launch_description():
     auto_save_pcd = LaunchConfiguration("auto_save_pcd")
     auto_save_pcd_interval = LaunchConfiguration("auto_save_pcd_interval")
     use_isam2_loop_closure = LaunchConfiguration("use_isam2_loop_closure")
+    isam2_publish_tf = LaunchConfiguration("isam2_publish_tf")
     isam2_params_file = LaunchConfiguration("isam2_params_file")
     isam2_output_pcd = LaunchConfiguration("isam2_output_pcd")
     isam2_open_loop_pcd = LaunchConfiguration("isam2_open_loop_pcd")
@@ -261,6 +262,11 @@ def generate_launch_description():
         default_value="False",
         description="Run background GTSAM iSAM2 3D loop closure node during SLAM to export scans_isam2.pcd.",
     )
+    declare_isam2_publish_tf_cmd = DeclareLaunchArgument(
+        "isam2_publish_tf",
+        default_value="False",
+        description="Stage 3: publish slew-limited 2D map->odom TF & async re-rasterized 2D /map from loop_closure_3d.",
+    )
     declare_isam2_params_file_cmd = DeclareLaunchArgument(
         "isam2_params_file",
         default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
@@ -401,6 +407,7 @@ def generate_launch_description():
             "auto_save_pcd": auto_save_pcd,
             "auto_save_pcd_interval": auto_save_pcd_interval,
             "use_isam2_loop_closure": use_isam2_loop_closure,
+            "isam2_publish_tf": isam2_publish_tf,
             "isam2_params_file": isam2_params_file,
             "isam2_output_pcd": isam2_output_pcd,
             "isam2_open_loop_pcd": isam2_open_loop_pcd,
@@ -445,6 +452,7 @@ def generate_launch_description():
     ld.add_action(declare_auto_save_pcd_cmd)
     ld.add_action(declare_auto_save_pcd_interval_cmd)
     ld.add_action(declare_use_isam2_loop_closure_cmd)
+    ld.add_action(declare_isam2_publish_tf_cmd)
     ld.add_action(declare_isam2_params_file_cmd)
     ld.add_action(declare_isam2_output_pcd_cmd)
     ld.add_action(declare_isam2_open_loop_pcd_cmd)

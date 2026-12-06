@@ -18,6 +18,7 @@ find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(nav2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -36,11 +37,26 @@ set(dependencies
   std_srvs
   sensor_msgs
   nav_msgs
+  nav2_msgs
   geometry_msgs
   visualization_msgs
   tf2
   tf2_ros
   tf2_eigen
+)
+
+# Pure C++ Stage 3 2D slew-limited TF & 2D OccupancyGrid re-rasterizer (no ROS dependency)
+add_library(stage3_tf_and_map SHARED
+  src/stage3_tf_and_map.cpp
+)
+target_include_directories(stage3_tf_and_map
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_include_directories(stage3_tf_and_map
+  SYSTEM PUBLIC
+    ${EIGEN3_INCLUDE_DIRS}
 )
 
 # Pure C++ GTSAM iSAM2 pose graph optimizer library (unit-testable without ROS)
@@ -84,6 +100,7 @@ target_include_directories(loop_closure_node
 ament_target_dependencies(loop_closure_node ${dependencies})
 target_link_libraries(loop_closure_node
   pose_graph_optimizer
+  stage3_tf_and_map
   small_gicp::small_gicp
   OpenMP::OpenMP_CXX
   ${PCL_LIBRARIES}
@@ -96,7 +113,7 @@ rclcpp_components_register_node(loop_closure_node
 )
 
 # Install
-install(TARGETS pose_graph_optimizer loop_closure_node
+install(TARGETS stage3_tf_and_map pose_graph_optimizer loop_closure_node
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
@@ -124,8 +141,22 @@ if(BUILD_TESTING)
       ${EIGEN3_INCLUDE_DIRS}
       ${GTSAM_INCLUDE_DIR}
   )
+
+  ament_add_gtest(test_stage3_tf_and_map
+    test/test_stage3_tf_and_map.cpp
+  )
+  target_link_libraries(test_stage3_tf_and_map
+    stage3_tf_and_map
+    pose_graph_optimizer
+  )
+  target_include_directories(test_stage3_tf_and_map
+    SYSTEM PRIVATE
+      ${PCL_INCLUDE_DIRS}
+      ${EIGEN3_INCLUDE_DIRS}
+      ${GTSAM_INCLUDE_DIR}
+  )
 endif()
 
 ament_export_include_directories(include)
-ament_export_libraries(pose_graph_optimizer loop_closure_node)
+ament_export_libraries(stage3_tf_and_map pose_graph_optimizer loop_closure_node)
 ament_package()
