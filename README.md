@@ -284,3 +284,45 @@ src/pb2025_sentry_nav/pb2025_nav_bringup/config/reality/mid360_user_config.json 
 ```bash
 ros2 run rqt_tf_tree rqt_tf_tree --ros-args -r /tf:=tf -r /tf_static:=tf_static -r __ns:=/red_standard_robot1
 ```
+
+## 新哨兵（`new_sentry_robot`）与双模式过洞模块
+
+- **核心功能包**：
+  - `voxel_clearance`：双高度滚动 3D 体素净空感知节点（输出 `terrain_map` / `terrain_map_ext` / `clearance_wall_cloud` / `low_clearance_map`），支持 3D 光学射线穿底证明、升降期冻结与 Z 漂移免疫、静态 `tunnel_mask_map` 掩码。
+  - `tunnel_align`：双模式隧道对齐与四连杆升降监督节点（`tunnel_align_supervisor_node`）及静态掩码发布节点（`tunnel_mask_publisher_node`），支持无图实时穿洞与先验掩码穿洞。
+- **仿真启动（`rmuc_2027` + `new_sentry_robot`）**：
+
+```bash
+# 终端 1：启动 Gazebo 仿真
+ros2 launch rmu_gazebo_simulator bringup_sim.launch.py world:=rmuc_2027 robot_model:=new_sentry_robot
+
+# 终端 2（无图 SLAM + 实时过洞）
+ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
+  world:=rmuc_2027 robot_model:=new_sentry_robot slam:=True \
+  use_voxel_clearance:=True use_tunnel_align:=True
+
+# 终端 2（先验地图 + 隧道掩码过洞，自动加载同目录 <map>_tunnel_mask.yaml）
+ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
+  world:=rmuc_2027 robot_model:=new_sentry_robot slam:=False \
+  map:=<MAP_YAML> prior_pcd_file:=<PRIOR_PCD> \
+  use_voxel_clearance:=True use_tunnel_align:=True
+```
+
+- **交互式修底图 / 涂抹隧道掩码**：
+
+```bash
+python3 tools/map/paint_tunnel_mask.py <MAP_YAML>
+```
+
+- **工作区维护与审计**：
+
+```bash
+# 预览可清理的未跟踪/gitignored 运行垃圾（默认 --dry-run，不删除任何文件）
+bash tools/maintenance/clean_workspace.sh
+
+# 执行清理（保留 Git 跟踪文件、实车配置/地图/点云及仿真 game.* 先验资产）
+bash tools/maintenance/clean_workspace.sh --apply
+
+# 工作区静态审计
+python3 tools/audit/workspace_audit.py --root .
+```
