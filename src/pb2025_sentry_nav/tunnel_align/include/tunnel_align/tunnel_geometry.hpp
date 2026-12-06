@@ -254,6 +254,22 @@ bool isTunnelTriggerGeometryValid(
   double straight_max_lookahead_m = 2.50,
   double straight_max_dv_m = 0.40);
 
+struct SingleWallExitClearance
+{
+  bool single_wall_too_close = false;
+  double min_wall_dist_m = 1e9;
+  /// Signed lateral error in the same convention as `TRAVERSE` `raw_lat_err`:
+  /// positive when left wall is too close (drives robot right), negative when right wall is too close.
+  double push_lat_err_m = 0.0;
+};
+
+/// Check whether a tunnel exit still has a single-sided flanking/retaining wall closer than
+/// `min_safe_clearance_m` (e.g. 0.40 m > local_costmap robot_radius 0.31 m) while the opposite
+/// side has already opened up. Prevents handing off to Nav2 inside local_costmap's lethal ring.
+SingleWallExitClearance evaluateSingleWallExitClearance(
+  const std::vector<Point2D> & wall_pts, const Point2D & robot, double heading_rad,
+  double min_safe_clearance_m = 0.40, double target_clearance_m = 0.48);
+
 /// Clamp an out-of-bounds goal along the ray from `start` into `[min_x, max_x] x [min_y, max_y]`
 /// inset by `inset_m`. Goals already inside the costmap bounds are returned untouched.
 /// Prevents ROS 2 Humble SmacPlanner2D from wrapping out-of-bounds SLAM goals modulo map width.

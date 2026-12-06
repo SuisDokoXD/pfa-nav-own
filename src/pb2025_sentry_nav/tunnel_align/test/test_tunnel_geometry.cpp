@@ -1127,4 +1127,38 @@ TEST(TunnelGeometryTest, StraightAheadLookaheadAllowsEarlyTriggerWhileBlindCorne
   EXPECT_TRUE(isTunnelTriggerGeometryValid(1.10, 0.72, 2.10, 2.50, 0.40));
 }
 
+TEST(TunnelGeometryTest, SingleWallExitClearanceHoldsExitAndPushesAwayFromRetainingWall)
+{
+  // Reproduces 6_ENEMY_WEST_ALIGNED east exit: north wall ended while south retaining wall
+  // continues at y = -0.28 m right beside/ahead of the robot -> must block premature exit
+  // and command negative push_lat_err_m (so v_lat = -kp * lat_err pushes LEFT into open space).
+  std::vector<Point2D> right_wall;
+  for (double x = -0.10; x <= 0.60; x += 0.10) {
+    right_wall.push_back({x, -0.28});
+  }
+  const auto r_right = evaluateSingleWallExitClearance(right_wall, {0.0, 0.0}, 0.0, 0.40, 0.48);
+  EXPECT_TRUE(r_right.single_wall_too_close);
+  EXPECT_NEAR(r_right.min_wall_dist_m, 0.28, 1e-6);
+  EXPECT_LT(r_right.push_lat_err_m, -0.15);
+
+  // Once pushed out to 0.44 m (>= 0.40 m), exit is allowed cleanly.
+  const auto r_clear = evaluateSingleWallExitClearance(right_wall, {0.0, 0.16}, 0.0, 0.40, 0.48);
+  EXPECT_FALSE(r_clear.single_wall_too_close);
+
+  // Symmetric check on left retaining wall -> positive push_lat_err_m pushes RIGHT.
+  std::vector<Point2D> left_wall;
+  for (double x = -0.10; x <= 0.60; x += 0.10) {
+    left_wall.push_back({x, +0.30});
+  }
+  const auto r_left = evaluateSingleWallExitClearance(left_wall, {0.0, 0.0}, 0.0, 0.40, 0.48);
+  EXPECT_TRUE(r_left.single_wall_too_close);
+  EXPECT_GT(r_left.push_lat_err_m, +0.15);
+
+  // Bilateral walls stay handled by normal bilateral corridor mode (not single-wall mode).
+  std::vector<Point2D> both_walls = right_wall;
+  both_walls.insert(both_walls.end(), left_wall.begin(), left_wall.end());
+  const auto r_both = evaluateSingleWallExitClearance(both_walls, {0.0, 0.0}, 0.0, 0.40, 0.48);
+  EXPECT_FALSE(r_both.single_wall_too_close);
+}
+
 }  // namespace tunnel_align

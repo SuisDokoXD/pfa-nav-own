@@ -3434,6 +3434,7 @@ private:
 
       double raw_lat_err = corridor_walls_present ? est.lateral_offset_m : 0.0;
       bool has_lat_signal = corridor_walls_present;
+      bool single_wall_exit_close = false;
       if (using_remembered_tunnel_ && !entered_physical_tunnel_) {
         // On a remembered tunnel return (e.g. approaching a ramp top across open highland), track
         // the exact proven remembered centerline instead of noisy flared highland walls!
@@ -3466,7 +3467,7 @@ private:
             continue;
           }
           const double ayr = std::abs(yr);
-          if (ayr < 0.30 || ayr > 0.65) {
+          if (ayr < 0.20 || ayr > 0.65) {
             continue;
           }
           if (yr > 0.0) {
@@ -3489,17 +3490,25 @@ private:
             raw_lat_err = 0.5 * (ry - ly);
             has_lat_signal = true;
           }
-        } else if (entered_physical_tunnel_ && !corridor_walls_present && left_ys.size() >= 3) {
-          const double ly = robustInnerFace(left_ys);
-          if (ly < 0.47) {
-            raw_lat_err = 0.47 - ly;
+        } else if (entered_physical_tunnel_ && !corridor_walls_present) {
+          const SingleWallExitClearance sw = evaluateSingleWallExitClearance(
+            wall_pts, robot_odom, locked_tunnel_heading_odom_, 0.40, 0.48);
+          if (sw.single_wall_too_close) {
+            raw_lat_err = sw.push_lat_err_m;
             has_lat_signal = true;
-          }
-        } else if (entered_physical_tunnel_ && !corridor_walls_present && right_ys.size() >= 3) {
-          const double ry = robustInnerFace(right_ys);
-          if (ry < 0.47) {
-            raw_lat_err = -(0.47 - ry);
-            has_lat_signal = true;
+            single_wall_exit_close = true;
+          } else if (left_ys.size() >= 3) {
+            const double ly = robustInnerFace(left_ys);
+            if (ly < 0.47) {
+              raw_lat_err = 0.47 - ly;
+              has_lat_signal = true;
+            }
+          } else if (right_ys.size() >= 3) {
+            const double ry = robustInnerFace(right_ys);
+            if (ry < 0.47) {
+              raw_lat_err = -(0.47 - ry);
+              has_lat_signal = true;
+            }
           }
         }
       }
@@ -3848,10 +3857,12 @@ private:
         using_remembered_tunnel_ && !overhead_still_low && !low_beam_ahead_block_exit &&
         ((past_remembered_exit >= 0.15 && !est.spin_zone_blocked) ||
          (past_remembered_exit >= 0.40));
+      const bool single_wall_exit_hold =
+        single_wall_exit_close && (corridor_open_dist_ < exit_clear_distance_ + 0.80);
       const bool exited_corridor =
         exited_remembered ||
         (exit_on_corridor_open_ && entered_physical_tunnel_ && !est.spin_zone_blocked &&
-         !overhead_still_low && !low_beam_ahead_block_exit &&
+         !overhead_still_low && !low_beam_ahead_block_exit && !single_wall_exit_hold &&
          (corridor_open_dist_ >= exit_clear_distance_));
 
       // Progress / stall watchdog during active cruise so a grazed ramp wall, flared exit wall,

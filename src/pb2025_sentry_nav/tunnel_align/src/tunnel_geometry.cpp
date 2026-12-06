@@ -1492,6 +1492,66 @@ bool isTunnelTriggerGeometryValid(
   return true;
 }
 
+SingleWallExitClearance evaluateSingleWallExitClearance(
+  const std::vector<Point2D> & wall_pts, const Point2D & robot, double heading_rad,
+  double min_safe_clearance_m, double target_clearance_m)
+{
+  SingleWallExitClearance res;
+  if (wall_pts.empty()) {
+    return res;
+  }
+
+  const double c = std::cos(heading_rad);
+  const double s = std::sin(heading_rad);
+  std::vector<double> left_ys;
+  std::vector<double> right_ys;
+  left_ys.reserve(64);
+  right_ys.reserve(64);
+
+  for (const auto & pt : wall_pts) {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) {
+      continue;
+    }
+    const double dx = pt.x - robot.x;
+    const double dy = pt.y - robot.y;
+    const double xr = dx * c + dy * s;
+    const double yr = -dx * s + dy * c;
+    if (xr < -0.35 || xr > 0.65) {
+      continue;
+    }
+    const double ayr = std::abs(yr);
+    if (ayr < 0.18 || ayr > 0.65) {
+      continue;
+    }
+    if (yr > 0.0) {
+      left_ys.push_back(ayr);
+    } else {
+      right_ys.push_back(ayr);
+    }
+  }
+
+  auto robustInner = [](std::vector<double> & v) -> double {
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min<size_t>(std::max<size_t>(1, v.size() / 6), v.size() - 1);
+    return v[idx];
+  };
+
+  const bool has_left = left_ys.size() >= 3;
+  const bool has_right = right_ys.size() >= 3;
+  if (has_left == has_right) {
+    return res;
+  }
+
+  const double d_wall = has_left ? robustInner(left_ys) : robustInner(right_ys);
+  res.min_wall_dist_m = d_wall;
+  if (d_wall < min_safe_clearance_m) {
+    res.single_wall_too_close = true;
+    const double push = std::max(0.0, target_clearance_m - d_wall);
+    res.push_lat_err_m = has_left ? push : -push;
+  }
+  return res;
+}
+
 CircularOffsetFilter::CircularOffsetFilter(double alpha)
 : alpha_(std::clamp(alpha, 0.01, 1.0))
 {
