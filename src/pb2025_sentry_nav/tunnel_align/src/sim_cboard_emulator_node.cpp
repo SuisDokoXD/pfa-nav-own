@@ -257,6 +257,12 @@ public:
               joint_yaw_pos_ = new_pos;
               last_joint_stamp_ = js_stamp;
               has_joint_state_ = true;
+              joint_yaw_history_.emplace_back(js_stamp, new_pos);
+              while (joint_yaw_history_.size() > 60 &&
+                     (js_stamp - joint_yaw_history_.front().first).seconds() > 0.90)
+              {
+                joint_yaw_history_.pop_front();
+              }
             }
             if (i < msg->velocity.size()) {
               joint_yaw_vel_ = msg->velocity[i];
@@ -466,27 +472,35 @@ private:
         has_tunnel_axis_ && (has_odom_gimbal_yaw_ || has_odom_tf))
       {
         const double raw_g_yaw = has_odom_gimbal_yaw_ ? odom_gimbal_yaw_rad_ : gimbal_odom_rad;
-        // Phase-lead extrapolation across ~85-110 ms 10 Hz Point-LIO lag using recent issued
-        // world-frame gimbal velocity commands (GimbalController tracks cmd_gimbal_spin at 100 Hz).
+        // Zero-lag 50 Hz encoder phase-lead across 10 Hz Point-LIO latency:
+        // While chassis is held stationary (hold_chassis_for_gimbal -> cmd_align_wz=0), the physical
+        // gimbal_yaw_joint displacement since last_odom_gimbal_stamp_ gives exact world yaw delta
+        // without command-window truncation or actuator-lag error!
         double pred_dyaw = 0.0;
-        if (has_odom_gimbal_yaw_ && !cmd_spin_history_.empty()) {
-          const double age = (t_now - last_odom_gimbal_stamp_).seconds();
-          if (age > 0.0 && age <= 0.25) {
-            const rclcpp::Time win_start =
-              (age <= 0.16) ? last_odom_gimbal_stamp_
-                            : (t_now - rclcpp::Duration::from_seconds(0.16));
-            for (size_t i = 0; i < cmd_spin_history_.size(); ++i) {
-              const rclcpp::Time t0 = std::max(cmd_spin_history_[i].first, win_start);
-              const rclcpp::Time t1 = (i + 1 < cmd_spin_history_.size())
-                ? std::min(cmd_spin_history_[i + 1].first, t_now)
-                : t_now;
-              const double seg_dt = (t1 - t0).seconds();
-              if (seg_dt > 0.0 && seg_dt < 0.20) {
-                pred_dyaw += cmd_spin_history_[i].second * seg_dt;
+        const double odom_age = has_odom_gimbal_yaw_
+          ? (t_now - last_odom_gimbal_stamp_).seconds() : 0.0;
+        bool used_encoder_lead = false;
+        if (has_odom_gimbal_yaw_ && has_joint_state_ && !joint_yaw_history_.empty() &&
+            odom_age > 0.0 && odom_age <= 0.60)
+        {
+          const rclcpp::Time & t_ref = last_odom_gimbal_stamp_;
+          double j_at_ref = joint_yaw_history_.front().second;
+          if (t_ref >= joint_yaw_history_.back().first) {
+            j_at_ref = joint_yaw_history_.back().second;
+          } else if (t_ref > joint_yaw_history_.front().first) {
+            for (size_t i = 0; i + 1 < joint_yaw_history_.size(); ++i) {
+              const auto & a = joint_yaw_history_[i];
+              const auto & b = joint_yaw_history_[i + 1];
+              if (t_ref >= a.first && t_ref <= b.first) {
+                const double span = (b.first - a.first).seconds();
+                const double alpha = (span > 1e-6) ? ((t_ref - a.first).seconds() / span) : 0.0;
+                j_at_ref = a.second + alpha * (b.second - a.second);
+                break;
               }
             }
-            pred_dyaw = std::clamp(0.75 * pred_dyaw, -0.65, 0.65);
           }
+          pred_dyaw = joint_yaw_pos_ - j_at_ref;
+          used_encoder_lead = true;
         }
         const double pred_g_yaw = normalizeAngleRad(raw_g_yaw + pred_dyaw);
 
@@ -502,15 +516,21 @@ private:
         const double g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - pred_g_yaw);
         const double abs_g_err = std::abs(g_err);
         const double g_elapsed = (t_now - gimbal_tunnel_align_start_).seconds();
-        // Use measured odom_gimbal_wz_ only (do NOT self-feed last_cmd_spin_ into -kd, which
-        // combined with pred_dyaw double-damped the last 10 deg into a 1.0 s snail crawl!).
+        // Once patrol spin has stopped (g_elapsed >= 0.14s, w_c ~= 0), -joint_chassis_wz_est_ is
+        // exact 50 Hz zero-lag world gimbal angular velocity!
+        const double gimbal_wz_odom =
+          (has_odom_gimbal_yaw_ && odom_age <= 0.35) ? odom_gimbal_wz_ : 0.0;
         const double gimbal_wz =
-          (has_odom_gimbal_yaw_ && (t_now - last_odom_gimbal_stamp_).seconds() <= 0.35)
-          ? odom_gimbal_wz_ : 0.0;
+          (used_encoder_lead && has_joint_wz_est_ && g_elapsed >= 0.14)
+          ? (-joint_chassis_wz_est_) : gimbal_wz_odom;
+        const bool raw_ok = (odom_age <= 0.20)
+          ? (std::abs(raw_g_err) <= std::max(gimbal_tunnel_align_tol_rad_ * 2.0, 3.0 * kPi / 180.0))
+          : true;
         const bool g_in_tol =
-          (std::abs(raw_g_err) <= gimbal_tunnel_align_tol_rad_) &&
           (abs_g_err <= gimbal_tunnel_align_tol_rad_) &&
-          (std::abs(gimbal_wz) <= 0.80);
+          (std::abs(gimbal_wz) <= 0.40) &&
+          raw_ok &&
+          (g_elapsed >= 0.12 || std::abs(raw_g_err) <= gimbal_tunnel_align_tol_rad_);
         if (g_in_tol) {
           gimbal_tunnel_hold_accum_ += dt;
         } else {
@@ -528,8 +548,8 @@ private:
             "Gimbal forward-locked to tunnel (axis=%.1fdeg target=%.1fdeg cur=%.1fdeg err=%.1fdeg, %.2fs).",
             gimbal_locked_axis_rad_ * 180.0 / kPi,
             gimbal_tunnel_target_odom_ * 180.0 / kPi,
-            raw_g_yaw * 180.0 / kPi,
-            raw_g_err * 180.0 / kPi, g_elapsed);
+            pred_g_yaw * 180.0 / kPi,
+            g_err * 180.0 / kPi, g_elapsed);
         } else {
           double gwz = 0.0;
           if (abs_g_err > gimbal_tunnel_align_tol_rad_) {
@@ -577,13 +597,6 @@ private:
           get_logger(),
           "Gimbal continuous spin %s (cmd=%.2f rad/s).",
           should_spin_patrol ? "ACTIVE" : "PAUSED", cmd_spin);
-      }
-      last_cmd_spin_ = static_cast<double>(cmd_spin);
-      cmd_spin_history_.emplace_back(t_now, last_cmd_spin_);
-      while (cmd_spin_history_.size() > 25 &&
-             (t_now - cmd_spin_history_.front().first).seconds() > 0.35)
-      {
-        cmd_spin_history_.pop_front();
       }
       example_interfaces::msg::Float32 spin_msg;
       spin_msg.data = cmd_spin;
@@ -760,8 +773,7 @@ private:
   rclcpp::Time gimbal_tunnel_align_start_{0, 0, RCL_ROS_TIME};
   rclcpp::Time gimbal_locked_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time align_activated_time_{0, 0, RCL_ROS_TIME};
-  double last_cmd_spin_{0.0};
-  std::deque<std::pair<rclcpp::Time, double>> cmd_spin_history_;
+  std::deque<std::pair<rclcpp::Time, double>> joint_yaw_history_;
   double target_angle_deg_{0.0};
   double aligned_hold_accum_{0.0};
   bool tunnel_yaw_aligned_{false};

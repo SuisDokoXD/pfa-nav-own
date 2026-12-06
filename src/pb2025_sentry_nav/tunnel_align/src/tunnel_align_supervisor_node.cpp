@@ -1671,16 +1671,30 @@ private:
       path_odom, robot_odom, pts, est_params_, trig_cfg, lc_query);
     bool trig_los_clear = true;
     if (trig.triggered) {
-      const double ch = std::cos(trig.tunnel_heading_rad);
-      const double sh = std::sin(trig.tunnel_heading_rad);
+      double chk_heading = trig.tunnel_heading_rad;
+      Point2D chk_center = trig.trigger_point_odom;
+      if (usingStaticTunnelMaskLocked()) {
+        DoorwayEstimate chk_dw;
+        chk_dw.valid = true;
+        chk_dw.center_odom = chk_center;
+        chk_dw.axis_heading_rad = chk_heading;
+        chk_dw.opening_width_m = (trig.corridor_width_m > 0.1) ? trig.corridor_width_m : 0.85;
+        refinePlanDoorwayWithWallsOrMaskLocked(chk_dw, pts);
+        if (std::abs(normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <= 18.0 * kPi / 180.0) {
+          chk_heading = chk_dw.axis_heading_rad;
+          chk_center = chk_dw.center_odom;
+        }
+      }
+      const double ch = std::cos(chk_heading);
+      const double sh = std::sin(chk_heading);
       const Point2D stage_pt{
-        trig.trigger_point_odom.x - doorway_stage_dist_m_ * ch,
-        trig.trigger_point_odom.y - doorway_stage_dist_m_ * sh};
+        chk_center.x - doorway_stage_dist_m_ * ch,
+        chk_center.y - doorway_stage_dist_m_ * sh};
       const double stage_dv = std::abs(
         -(stage_pt.x - robot_odom.x) * sh + (stage_pt.y - robot_odom.y) * ch);
-      // Do not interrupt Nav2 too early around 90-deg corners (> 1.35 m ahead & > 0.55 m off-axis);
-      // letting FollowPath finish rounding the corner cuts sideways crab-walk from ~0.85 m to ~0.2 m.
-      const double max_stage_dv = (trig.dist_along_path_m > 1.35) ? 0.55 : 0.85;
+      // Do not interrupt Nav2 too early around 90-deg corners using the exact refined tunnel axis
+      // (prevents triggering at dv=0.90-0.94 m and aborting immediately after mask PCA refinement!).
+      const double max_stage_dv = (trig.dist_along_path_m > 1.35) ? 0.65 : 0.80;
       trig_los_clear = (stage_dv <= max_stage_dv) && hasClearSegmentOdom(robot_odom, stage_pt, pts);
     }
     if (trig.triggered && trig_los_clear) {
@@ -2800,10 +2814,12 @@ private:
         }
         const double stall_sec = (now() - approach_last_progress_time_).seconds();
         // Separate longitudinal stall ramp (for uphill ramps) from velocity/sign-flip-gated
-        // lateral static-friction breakaway so lateral centering is decisive without 0.38 m/s ping-pong.
-        const double base_lat_floor = std::clamp(min_entry_lateral_speed_, 0.12, 0.18);
-        const double long_breakaway_floor = (stall_sec > 0.35)
-          ? std::min(0.40, base_lat_floor + 0.32 * (stall_sec - 0.35))
+        // lateral static-friction breakaway. Because applyBreakawayFloor1D disables the boost the
+        // instant |v_v_meas| >= 0.06 m/s (or counter-braking) AND resets on dv sign-flip, the stall
+        // ramp can safely break >= 0.28 m/s tire stiction without causing lateral ping-pong!
+        const double base_lat_floor = std::clamp(min_entry_lateral_speed_, 0.14, 0.24);
+        const double long_breakaway_floor = (stall_sec > 0.30)
+          ? std::min(0.45, base_lat_floor + 0.35 * (stall_sec - 0.30))
           : 0.0;
         const double approach_climb_sin = has_lidar_odom_
           ? -(robot_body_z_x_ * c_ax + robot_body_z_y_ * s_ax) : 0.0;
@@ -2825,15 +2841,13 @@ private:
         if (cur_dv_sign != 0) {
           approach_prev_dv_sign_ = cur_dv_sign;
         }
-        if (std::abs(dv) > stage_dv_tol && std::abs(v_v_meas) < 0.055) {
+        if (std::abs(dv) > stage_dv_tol && std::abs(v_v_meas) < 0.045) {
           approach_lat_stall_sec_ = std::min(2.5, approach_lat_stall_sec_ + ctrl_dt);
-        } else if (std::abs(v_v_meas) >= 0.095 || std::abs(dv) <= stage_dv_tol) {
+        } else if (std::abs(v_v_meas) >= 0.08 || std::abs(dv) <= stage_dv_tol) {
           approach_lat_stall_sec_ = 0.0;
         }
-        const double max_lat_breakaway =
-          std::clamp(0.18 + 1.0 * std::abs(dv), 0.18, 0.34);
-        const double lat_breakaway_floor = (approach_lat_stall_sec_ > 0.22)
-          ? std::min(max_lat_breakaway, base_lat_floor + 0.24 * (approach_lat_stall_sec_ - 0.22))
+        const double lat_breakaway_floor = (approach_lat_stall_sec_ > 0.15)
+          ? std::min(0.46, std::max(base_lat_floor, 0.27) + 0.45 * (approach_lat_stall_sec_ - 0.15))
           : 0.0;
 
         const double pure_lat_thresh =
@@ -2851,7 +2865,7 @@ private:
             std::min(approach_speed_, 0.90));
           const double eff_lat_floor = (std::abs(dv) > stage_dv_tol)
             ? std::max(base_lat_floor, lat_breakaway_floor) : 0.0;
-          v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.08);
+          v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
           if (du < -0.35) {
             v_u = computeSqrtDampedVelocity1D(
               du, v_u_meas, 2.0, approach_kd_, approach_max_decel_, 0.45);
@@ -2881,7 +2895,7 @@ private:
             const double eff_lat_floor = (!rolling_forward && std::abs(dv) > stage_dv_tol)
               ? std::max(base_lat_floor, lat_breakaway_floor)
               : 0.0;
-            v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.08);
+            v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
           }
         }
 
@@ -3471,7 +3485,7 @@ private:
         } else {
           entry_centered_ticks_ = 0;
           if (!corridor_walls_present && !blind_launch_allowed &&
-              elapsed >= std::max(3.0, 2.5 * entry_centering_timeout_sec_))
+              elapsed >= std::max(1.2, 1.5 * entry_centering_timeout_sec_))
           {
             RCLCPP_WARN(
               get_logger(),
@@ -3950,24 +3964,21 @@ private:
           if (cur_lat_sign != 0) {
             traverse_entry_prev_lat_sign_ = cur_lat_sign;
           }
-          if (std::abs(v_lat_meas_trav) < 0.055) {
+          if (std::abs(v_lat_meas_trav) < 0.045) {
             traverse_entry_lat_stall_sec_ = std::min(2.0, traverse_entry_lat_stall_sec_ + ctrl_dt);
-          } else if (std::abs(v_lat_meas_trav) >= 0.095) {
+          } else if (std::abs(v_lat_meas_trav) >= 0.08) {
             traverse_entry_lat_stall_sec_ = 0.0;
           }
-          const double min_spd = tight_precision_mode
-            ? std::min(std::abs(min_entry_lateral_speed_), 0.13)
-            : std::min(std::abs(min_entry_lateral_speed_), 0.16);
+          const double min_spd = std::clamp(std::abs(min_entry_lateral_speed_), 0.14, 0.24);
           const double max_spd = std::abs(max_lateral_speed_);
-          const double cap_boost = std::min(max_spd, std::clamp(0.18 + 1.0 * abs_lat, 0.18, 0.34));
-          const double stall_boost = (traverse_entry_lat_stall_sec_ > 0.22)
-            ? std::min(cap_boost, min_spd + 0.24 * (traverse_entry_lat_stall_sec_ - 0.22))
-            : 0.0;
+          const double stall_boost = (traverse_entry_lat_stall_sec_ > 0.15)
+            ? std::min(std::min(max_spd, 0.44), std::max(min_spd, 0.27) + 0.45 * (traverse_entry_lat_stall_sec_ - 0.15))
+            : min_spd;
           double v_lat = computeSqrtDampedVelocity1D(
             -filtered_lat_err_, v_lat_meas_trav, eff_lat_kp, lateral_kd_,
             lateral_max_decel_, max_spd);
           v_lat = applyBreakawayFloor1D(
-            -filtered_lat_err_, v_lat, v_lat_meas_trav, stall_boost, eff_entry_tol, 0.08);
+            -filtered_lat_err_, v_lat, v_lat_meas_trav, stall_boost, eff_entry_tol, 0.06);
           vel_odom = {-v_lat * s_trav, v_lat * c_trav};
         } else {
           traverse_entry_lat_stall_sec_ = 0.0;

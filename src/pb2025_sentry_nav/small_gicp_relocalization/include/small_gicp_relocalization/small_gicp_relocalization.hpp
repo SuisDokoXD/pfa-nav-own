@@ -126,6 +126,7 @@ private:
   std::size_t reg_rej_inlier_ = 0;
   std::size_t reg_rej_error_ = 0;
   std::size_t reg_rej_innov_ = 0;
+  std::size_t reg_consec_not_converged_ = 0;
   std::size_t dropped_lift_scans_ = 0;
   double reg_ms_sum_ = 0.0;
   double smooth_ms_sum_ = 0.0;

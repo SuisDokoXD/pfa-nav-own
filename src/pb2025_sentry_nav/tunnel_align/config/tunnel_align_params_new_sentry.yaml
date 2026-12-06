@@ -67,7 +67,7 @@ tunnel_align_supervisor:
     lateral_kd: 0.30
     lateral_max_decel: 1.8
     max_lateral_speed: 0.60
-    min_entry_lateral_speed: 0.16
+    min_entry_lateral_speed: 0.22
     entry_centering_timeout_sec: 0.85
     lateral_ema_alpha: 0.55
     lateral_deadband_m: 0.002
@@ -201,12 +201,12 @@ sim_cboard_emulator:
     gimbal_spin_startup_delay_sec: 1.0
     align_gimbal_parallel_in_tunnel: true
     gimbal_tunnel_yaw_offset_deg: 17.54
-    gimbal_tunnel_align_kp: 5.5
-    gimbal_tunnel_align_kd: 0.08
-    gimbal_tunnel_max_decel: 18.0
-    gimbal_tunnel_max_wz: 5.5
+    gimbal_tunnel_align_kp: 5.8
+    gimbal_tunnel_align_kd: 0.16
+    gimbal_tunnel_max_decel: 16.0
+    gimbal_tunnel_max_wz: 5.2
     gimbal_tunnel_min_wz: 0.28
     gimbal_tunnel_align_tol_deg: 1.5
     gimbal_tunnel_hold_sec: 0.04
     gimbal_tunnel_timeout_sec: 2.5
-    gimbal_lock_settle_sec: 0.10
+    gimbal_lock_settle_sec: 0.12

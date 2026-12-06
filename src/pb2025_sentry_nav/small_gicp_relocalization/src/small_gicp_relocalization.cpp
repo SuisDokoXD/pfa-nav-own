@@ -504,13 +504,16 @@ void SmallGicpRelocalizationNode::performRegistration()
     small_gicp::estimate_covariances_omp(*source_, num_neighbors_, num_threads_);
 
     // Note: unused source_tree_ removed (GICPFactor::linearize queries target_tree_ only).
+    const bool wide_recovery = smoother_->inWarmup() || reg_consec_not_converged_ >= 3;
     register_->reduction.num_threads = num_threads_;
     register_->rejector.max_dist_sq =
-      smoother_->inWarmup() ? std::max(max_dist_sq_, warmup_max_dist_sq_) : max_dist_sq_;
-    register_->optimizer.max_iterations = max_iterations_;
+      wide_recovery ? std::max(max_dist_sq_, warmup_max_dist_sq_) : max_dist_sq_;
+    register_->optimizer.max_iterations =
+      wide_recovery ? std::max(max_iterations_, max_iterations_ + 15) : max_iterations_;
 
     const auto result = register_->align(*target_, *source_, *target_tree_, pred_map_body);
     const auto t_reg1 = std::chrono::steady_clock::now();
+    reg_consec_not_converged_ = result.converged ? 0 : (reg_consec_not_converged_ + 1);
 
     GicpMeasurement meas;
     meas.valid = true;
