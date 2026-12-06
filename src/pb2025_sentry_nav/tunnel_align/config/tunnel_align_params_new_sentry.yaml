@@ -97,9 +97,9 @@ tunnel_align_supervisor:
     enable_doorway_approach: true
     doorway_stage_dist_m: 0.65
     approach_speed: 1.00
-    approach_kp: 3.0
+    approach_kp: 2.3
     approach_kd: 0.32
-    approach_max_decel: 1.6
+    approach_max_decel: 1.1
     approach_timeout_sec: 8.0
     approach_settle_wait_sec: 0.08
     discovery_roi_max_x: 5.0
@@ -201,6 +201,7 @@ sim_cboard_emulator:
     align_gimbal_parallel_in_tunnel: true
     gimbal_tunnel_yaw_offset_deg: 17.54
     gimbal_tunnel_align_kp: 4.0
+    gimbal_tunnel_align_kd: 0.30
     gimbal_tunnel_max_wz: 4.5
     gimbal_tunnel_min_wz: 0.18
     gimbal_tunnel_align_tol_deg: 1.5

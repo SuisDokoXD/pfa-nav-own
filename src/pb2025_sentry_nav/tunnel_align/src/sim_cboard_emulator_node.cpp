@@ -111,6 +111,7 @@ public:
     gimbal_tunnel_yaw_offset_rad_ =
       declare_parameter<double>("gimbal_tunnel_yaw_offset_deg", 0.0) * kPi / 180.0;
     gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 4.0);
+    gimbal_tunnel_align_kd_ = declare_parameter<double>("gimbal_tunnel_align_kd", 0.30);
     gimbal_tunnel_max_wz_ = declare_parameter<double>("gimbal_tunnel_max_wz", 4.5);
     gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.18);
     gimbal_tunnel_align_tol_rad_ =
@@ -158,7 +159,22 @@ public:
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       odom_topic, 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        odom_gimbal_yaw_rad_ = tf2::getYaw(msg->pose.pose.orientation);
+        const double new_yaw = tf2::getYaw(msg->pose.pose.orientation);
+        const rclcpp::Time stamp =
+          (msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0)
+          ? rclcpp::Time(msg->header.stamp, get_clock()->get_clock_type())
+          : now();
+        if (has_odom_gimbal_yaw_) {
+          const double dt_g = (stamp - last_odom_gimbal_stamp_).seconds();
+          if (dt_g > 1e-4 && dt_g < 0.5) {
+            const double raw_gwz = normalizeAngleRad(new_yaw - odom_gimbal_yaw_rad_) / dt_g;
+            if (std::abs(raw_gwz) < 12.0) {
+              odom_gimbal_wz_ = 0.35 * odom_gimbal_wz_ + 0.65 * raw_gwz;
+            }
+          }
+        }
+        odom_gimbal_yaw_rad_ = new_yaw;
+        last_odom_gimbal_stamp_ = stamp;
         has_odom_gimbal_yaw_ = true;
       });
 
@@ -446,9 +462,8 @@ private:
           ? (0.06 + (min_align_wz_ - 0.06) * ((abs_err - aligned_angle_tol_rad_) /
              std::max(fine_band - aligned_angle_tol_rad_, 1e-4)))
           : min_align_wz_;
-        if (std::abs(wz) < eff_min_wz) {
-          wz = (err_rad >= 0.0) ? eff_min_wz : -eff_min_wz;
-        }
+        wz = applyBreakawayFloor1D(
+          err_rad, wz, active_chassis_wz, eff_min_wz, aligned_angle_tol_rad_, eff_min_wz);
       }
       example_interfaces::msg::Float32 wz_msg;
       wz_msg.data = static_cast<float>(wz);
@@ -539,8 +554,12 @@ private:
         } else {
           double gwz = 0.0;
           if (abs_g_err > gimbal_tunnel_align_tol_rad_) {
+            const double gimbal_wz =
+              (has_odom_gimbal_yaw_ && (t_now - last_odom_gimbal_stamp_).seconds() <= 0.35)
+              ? odom_gimbal_wz_ : 0.0;
             gwz = std::clamp(
-              gimbal_tunnel_align_kp_ * g_err, -gimbal_tunnel_max_wz_, gimbal_tunnel_max_wz_);
+              gimbal_tunnel_align_kp_ * g_err - gimbal_tunnel_align_kd_ * gimbal_wz,
+              -gimbal_tunnel_max_wz_, gimbal_tunnel_max_wz_);
             const double fine_band =
               std::max(gimbal_tunnel_align_tol_rad_ * 4.0, 6.0 * kPi / 180.0);
             const double eff_min = (abs_g_err < fine_band)
@@ -548,9 +567,8 @@ private:
                  ((abs_g_err - gimbal_tunnel_align_tol_rad_) /
                   std::max(fine_band - gimbal_tunnel_align_tol_rad_, 1e-4)))
               : gimbal_tunnel_min_wz_;
-            if (std::abs(gwz) < eff_min) {
-              gwz = (g_err >= 0.0) ? eff_min : -eff_min;
-            }
+            gwz = applyBreakawayFloor1D(
+              g_err, gwz, gimbal_wz, eff_min, gimbal_tunnel_align_tol_rad_, eff_min);
           }
           cmd_spin = static_cast<float>(gwz);
           gimbal_aligning_to_tunnel = true;
@@ -637,6 +655,7 @@ private:
   bool align_gimbal_parallel_in_tunnel_{true};
   double gimbal_tunnel_yaw_offset_rad_{0.0};
   double gimbal_tunnel_align_kp_{4.0};
+  double gimbal_tunnel_align_kd_{0.30};
   double gimbal_tunnel_max_wz_{4.5};
   double gimbal_tunnel_min_wz_{0.18};
   double gimbal_tunnel_align_tol_rad_{0.02618};
@@ -656,6 +675,8 @@ private:
   bool gimbal_spin_active_{false};
   bool has_odom_gimbal_yaw_{false};
   double odom_gimbal_yaw_rad_{0.0};
+  double odom_gimbal_wz_{0.0};
+  rclcpp::Time last_odom_gimbal_stamp_{0, 0, RCL_ROS_TIME};
   bool has_tunnel_axis_{false};
   double tunnel_axis_odom_rad_{0.0};
   bool has_gimbal_tunnel_target_{false};

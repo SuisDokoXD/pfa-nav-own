@@ -1230,6 +1230,28 @@ double computeSqrtDampedVelocity1D(
   return std::clamp(v_cmd, -v_max, v_max);
 }
 
+double applyBreakawayFloor1D(
+  double err, double v_cmd, double meas_vel, double floor_speed,
+  double min_err, double max_creep_speed)
+{
+  if (floor_speed <= 0.0 || std::abs(err) <= min_err) {
+    return v_cmd;
+  }
+  const double dir = (err >= 0.0) ? 1.0 : -1.0;
+  // Never overwrite or sign-flip active velocity-damped counter-braking!
+  if (v_cmd * dir < 0.0) {
+    return v_cmd;
+  }
+  // Only boost when the chassis is genuinely stuck/creeping along the target direction.
+  if (meas_vel * dir >= std::max(0.0, max_creep_speed)) {
+    return v_cmd;
+  }
+  if (std::abs(v_cmd) < floor_speed) {
+    return dir * floor_speed;
+  }
+  return v_cmd;
+}
+
 Vec2D computeCenteredTraverseVelocity(
   double axis_heading_rad, double lateral_offset_m, double forward_speed, double lateral_kp,
   double max_lateral_speed, double lateral_kd, double lateral_vel_m_s, double lateral_max_decel)

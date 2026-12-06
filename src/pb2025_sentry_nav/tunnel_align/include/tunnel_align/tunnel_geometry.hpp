@@ -199,6 +199,13 @@ double computeSqrtDampedVelocity1D(
   double err_m, double meas_vel_m_s, double kp, double kd,
   double max_decel_m_s2, double max_speed_m_s);
 
+/// Apply a static-friction breakaway floor ONLY when the controller commands motion toward the
+/// target (err * v_cmd >= 0) AND the measured velocity toward the target is genuinely creeping or
+/// stalled (< max_creep_speed). Never overwrites or sign-flips active D-term counter-braking.
+double applyBreakawayFloor1D(
+  double err, double v_cmd, double meas_vel, double floor_speed,
+  double min_err, double max_creep_speed = 0.08);
+
 /// Compute map/odom-frame velocity along `axis_heading_rad` plus bounded centering lateral PD
 /// (optionally damped by measured lateral velocity `lateral_vel_m_s` and sqrt-decelerated).
 Vec2D computeCenteredTraverseVelocity(

@@ -813,4 +813,86 @@ TEST(TunnelGeometryTest, CenteredTraverseVelocityWithDampingPreservesForwardSpee
   EXPECT_NEAR(vel.vx, 0.069, 1e-6);
 }
 
+TEST(TunnelGeometryTest, BreakawayFloorPreservesActiveBrakingAndMovingCoast)
+{
+  // 1. Active D-term counter-braking (err > 0, v_cmd < 0): MUST NOT sign-flip to +floor!
+  EXPECT_NEAR(applyBreakawayFloor1D(+0.05, -0.04, +0.50, 0.28, 0.025, 0.06), -0.04, 1e-9);
+  EXPECT_NEAR(applyBreakawayFloor1D(-0.05, +0.03, -0.45, 0.28, 0.025, 0.06), +0.03, 1e-9);
+
+  // 2. Already moving toward target faster than creep speed (v_toward >= 0.06): leave PD untouched!
+  EXPECT_NEAR(applyBreakawayFloor1D(+0.05, +0.04, +0.30, 0.12, 0.025, 0.06), +0.04, 1e-9);
+  EXPECT_NEAR(applyBreakawayFloor1D(-0.05, -0.04, -0.20, 0.12, 0.025, 0.06), -0.04, 1e-9);
+
+  // 3. Truly stalled/creeping outside min_err: boost smoothly to static-friction floor
+  EXPECT_NEAR(applyBreakawayFloor1D(+0.05, +0.04, +0.01, 0.12, 0.025, 0.06), +0.12, 1e-9);
+  EXPECT_NEAR(applyBreakawayFloor1D(-0.05, -0.04, +0.02, 0.12, 0.025, 0.06), -0.12, 1e-9);
+
+  // 4. Inside min_err deadband or already above floor: untouched
+  EXPECT_NEAR(applyBreakawayFloor1D(+0.02, +0.03, 0.0, 0.12, 0.025, 0.06), +0.03, 1e-9);
+  EXPECT_NEAR(applyBreakawayFloor1D(+0.08, +0.24, 0.0, 0.12, 0.025, 0.06), +0.24, 1e-9);
+}
+
+TEST(TunnelGeometryTest, ApproachCenteringWith100msLagDoesNotPingPong)
+{
+  // Closed-loop 2nd-order mecanum plant (tau=0.28s + 100ms delay + 10Hz sample-and-hold odom)
+  // comparing legacy unconditional 0.28 m/s floor (kp=3.0, dec=1.6, 0.55/0.45 EMA)
+  // vs gated 0.12 m/s applyBreakawayFloor1D (kp=2.3, dec=1.1, 0.25/0.75 EMA).
+  auto simulate = [](bool legacy_hammer) {
+    double dv = 0.45;
+    double v = 0.0;
+    double dv_pipe[3] = {0.45, 0.45, 0.45};  // 2-tick (100 ms) Point-LIO transport delay
+    double held_dv = 0.45;
+    double est_v = 0.0;
+    int sign_flips = 0;
+    int prev_sign = 1;
+    double max_overshoot = 0.0;
+    const double dt = 0.05;
+    const double tau = 0.28;
+    for (int k = 0; k < 120; ++k) {
+      // 10 Hz Point-LIO odometry updates every 2nd 20 Hz control tick
+      if (k % 2 == 0) {
+        const double new_dv = dv_pipe[0];
+        const double raw_v = (held_dv - new_dv) / 0.10;
+        const double ema_keep = legacy_hammer ? 0.55 : 0.25;
+        est_v = ema_keep * est_v + (1.0 - ema_keep) * raw_v;
+        held_dv = new_dv;
+      }
+      const double kp = legacy_hammer ? 3.0 : 2.3;
+      const double dec = legacy_hammer ? 1.6 : 1.1;
+      double cmd = computeSqrtDampedVelocity1D(held_dv, est_v, kp, 0.32, dec, 0.90);
+      if (legacy_hammer) {
+        if (std::abs(held_dv) > 0.038 && std::abs(cmd) < 0.28) {
+          cmd = (held_dv > 0.0) ? 0.28 : -0.28;
+        }
+      } else {
+        const double fl = (std::abs(held_dv) > 0.038) ? 0.12 : 0.0;
+        cmd = applyBreakawayFloor1D(held_dv, cmd, est_v, fl, 0.025, 0.06);
+      }
+      v += (dt / tau) * (cmd - v);
+      dv -= v * dt;
+      dv_pipe[0] = dv_pipe[1];
+      dv_pipe[1] = dv_pipe[2];
+      dv_pipe[2] = dv;
+      max_overshoot = std::max(max_overshoot, -dv);
+      if (std::abs(dv) > 0.038) {
+        const int s = (dv > 0.0) ? 1 : -1;
+        if (s != prev_sign) {
+          ++sign_flips;
+          prev_sign = s;
+        }
+      }
+    }
+    return std::tuple<int, double, double>(sign_flips, max_overshoot, std::abs(dv));
+  };
+
+  const auto [flips_old, ov_old, err_old] = simulate(true);
+  const auto [flips_new, ov_new, err_new] = simulate(false);
+  EXPECT_GE(flips_old, 1);         // Legacy 0.28 m/s hammer overshoots past -3.8 cm (~72 mm)
+  EXPECT_GT(ov_old, 0.055);
+  EXPECT_EQ(flips_new, 0);         // Gated 0.12 m/s + tuned Sqrt+PD has zero sign flips!
+  EXPECT_LT(ov_new, 0.018);        // Overshoot cut >4x (< 18 mm << 38 mm window)
+  EXPECT_LT(err_new, 0.005);
+  (void)err_old;
+}
+
 }  // namespace tunnel_align

@@ -323,8 +323,10 @@ public:
             const double raw_vx = (new_pos.x - last_odom_vel_pos_.x) / dt;
             const double raw_vy = (new_pos.y - last_odom_vel_pos_.y) / dt;
             if (std::hypot(raw_vx, raw_vy) < 4.0) {
-              est_vel_odom_.vx = 0.55 * est_vel_odom_.vx + 0.45 * raw_vx;
-              est_vel_odom_.vy = 0.55 * est_vel_odom_.vy + 0.45 * raw_vy;
+              // Lighter EMA (0.25/0.75) cuts velocity phase lag by ~60 ms on 10 Hz Point-LIO odom
+              // so D-term braking stays well below 90 deg phase lag during 1-2 Hz centering!
+              est_vel_odom_.vx = 0.25 * est_vel_odom_.vx + 0.75 * raw_vx;
+              est_vel_odom_.vy = 0.25 * est_vel_odom_.vy + 0.75 * raw_vy;
               has_est_vel_odom_ = true;
             }
             last_odom_vel_pos_ = new_pos;
@@ -2758,13 +2760,14 @@ private:
           approach_last_progress_time_ = now();
         }
         const double stall_sec = (now() - approach_last_progress_time_).seconds();
-        // Static-friction breakaway floor: apply a gentle active floor immediately whenever
-        // outside stage_dv_tol so the heavy mecanum chassis does not creep at 2-3 cm/s for
-        // multiple seconds over the final 3-4 cm (0.22 m/s * 50 ms = 11 mm << 76 mm window).
+        // Gentle static-friction breakaway floor honoring min_entry_lateral_speed_ (no unconditional
+        // 0.28 m/s bang-bang hammer that overwrote D-damping under ~100 ms Point-LIO odom lag!).
+        // Ramp extra torque only when genuinely stalled > 0.35 s, and always gate with
+        // applyBreakawayFloor1D so active counter-braking and moving coast are never overridden.
+        const double base_lat_floor = std::clamp(min_entry_lateral_speed_, 0.08, 0.16);
         const double breakaway_floor = (stall_sec > 0.35)
-          ? std::min(0.50, std::max(0.28, min_entry_lateral_speed_) + 0.35 * (stall_sec - 0.35))
+          ? std::min(0.38, base_lat_floor + 0.32 * (stall_sec - 0.35))
           : 0.0;
-        const double active_lat_floor = std::max(0.28, min_entry_lateral_speed_);
         const double approach_climb_sin = has_lidar_odom_
           ? -(robot_body_z_x_ * c_ax + robot_body_z_y_ * s_ax) : 0.0;
 
@@ -2776,7 +2779,7 @@ private:
         const double v_u_meas = vel_meas.vx * c_ax + vel_meas.vy * s_ax;
         const double v_v_meas = -vel_meas.vx * s_ax + vel_meas.vy * c_ax;
         const double pure_lat_thresh =
-          (du <= 0.12) ? (tight_stage ? 0.048 : 0.08) : (tight_stage ? 0.068 : 0.10);
+          (du <= 0.12) ? (tight_stage ? 0.055 : 0.085) : (tight_stage ? 0.085 : 0.115);
         const bool need_pure_lateral =
           (std::abs(dv) > 0.22) || (du <= 0.25 && std::abs(dv) > pure_lat_thresh);
         if (need_pure_lateral) {
@@ -2789,39 +2792,38 @@ private:
             dv, v_v_meas, approach_kp_, approach_kd_, approach_max_decel_,
             std::min(approach_speed_, 0.90));
           const double eff_lat_floor = (std::abs(dv) > stage_dv_tol)
-            ? std::max(active_lat_floor, breakaway_floor) : breakaway_floor;
-          if (eff_lat_floor > 0.0 && std::abs(dv) > breakaway_dv_min && std::abs(v_v) < eff_lat_floor) {
-            v_v = (dv > 0.0) ? eff_lat_floor : -eff_lat_floor;
-          }
+            ? std::max(base_lat_floor, breakaway_floor) : breakaway_floor;
+          v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
           if (du < -0.35) {
             v_u = computeSqrtDampedVelocity1D(
               du, v_u_meas, 2.0, approach_kd_, approach_max_decel_, 0.45);
           }
         } else {
-          // Smooth blended longitudinal + lateral sqrt-damped approach onto the centerline stage!
+          // Smooth blended longitudinal + lateral sqrt-damped approach onto the centerline stage.
+          // While wheels are already rolling forward (v_u > 0.12 m/s), Coulomb friction couples
+          // sqrt(vx^2+vy^2) so there is zero lateral static friction -> apply NO active lateral
+          // floor during forward glide (prevents diagonal S-curve snaking on uphill approaches!).
           if (du > 0.06 || du < -0.35) {
             v_u = computeSqrtDampedVelocity1D(
               du, v_u_meas, 2.2, approach_kd_, approach_max_decel_, approach_speed_);
             if (du > 0.12) {
               const double fwd_floor = (approach_climb_sin > 0.04)
                 ? std::clamp(0.40 + 2.5 * approach_climb_sin, 0.35, 1.10)
-                : 0.28;
-              if (v_u < fwd_floor) {
-                v_u = fwd_floor;
-              }
+                : 0.24;
+              v_u = applyBreakawayFloor1D(du, v_u, v_u_meas, fwd_floor, 0.12, fwd_floor);
             }
-            if (breakaway_floor > 0.0 && std::abs(du) > 0.10 && std::abs(v_u) < breakaway_floor) {
-              v_u = (du >= 0.0) ? breakaway_floor : -breakaway_floor;
+            if (breakaway_floor > 0.0) {
+              v_u = applyBreakawayFloor1D(du, v_u, v_u_meas, breakaway_floor, 0.10, 0.08);
             }
           }
           if (std::abs(dv) > 0.012) {
             v_v = computeSqrtDampedVelocity1D(
               dv, v_v_meas, approach_kp_, approach_kd_, approach_max_decel_, 0.75);
-            const double eff_lat_floor = (std::abs(dv) > stage_dv_tol)
-              ? std::max(active_lat_floor, breakaway_floor) : breakaway_floor;
-            if (eff_lat_floor > 0.0 && std::abs(dv) > breakaway_dv_min && std::abs(v_v) < eff_lat_floor) {
-              v_v = (dv > 0.0) ? eff_lat_floor : -eff_lat_floor;
-            }
+            const bool rolling_forward = (std::abs(v_u) > 0.12 || std::abs(v_u_meas) > 0.12);
+            const double eff_lat_floor = (!rolling_forward && std::abs(dv) > stage_dv_tol)
+              ? std::max(base_lat_floor, breakaway_floor)
+              : breakaway_floor;
+            v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
           }
         }
 
@@ -2851,8 +2853,8 @@ private:
         }
         publishOverride(true, vx_odom, vy_odom);
         publishStatus(
-          std::string(std::abs(dv) > 0.06 ? "APPROACH_CENTER dv=" : "APPROACH_STAGE du=") +
-          std::to_string(std::abs(dv) > 0.06 ? dv : du).substr(0, 5) + "m");
+          std::string(approach_centering_mode_ ? "APPROACH_CENTER dv=" : "APPROACH_STAGE du=") +
+          std::to_string(approach_centering_mode_ ? dv : du).substr(0, 5) + "m");
       } else {
         publishOverride(true, 0.0, 0.0);
         if (!approach_arrived_) {
@@ -3888,9 +3890,8 @@ private:
           double v_lat = computeSqrtDampedVelocity1D(
             -filtered_lat_err_, v_lat_meas_trav, eff_lat_kp, lateral_kd_,
             lateral_max_decel_, max_spd);
-          if (stall_boost > 0.0 && std::abs(v_lat) < stall_boost) {
-            v_lat = (filtered_lat_err_ > 0.0) ? -stall_boost : stall_boost;
-          }
+          v_lat = applyBreakawayFloor1D(
+            -filtered_lat_err_, v_lat, v_lat_meas_trav, stall_boost, eff_entry_tol, 0.06);
           vel_odom = {-v_lat * s_trav, v_lat * c_trav};
         }
       } else {
