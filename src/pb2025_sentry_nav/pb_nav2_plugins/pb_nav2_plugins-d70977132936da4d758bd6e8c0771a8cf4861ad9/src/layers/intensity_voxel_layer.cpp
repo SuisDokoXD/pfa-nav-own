@@ -14,6 +14,7 @@
 
 #include "pb_nav2_plugins/layers/intensity_voxel_layer.hpp"
 
+#include <cstring>
 #include <vector>
 
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -57,6 +58,7 @@ void IntensityVoxelLayer::onInitialize()
     voxel_pub_ = node->create_publisher<nav2_msgs::msg::VoxelGrid>("voxel_grid", 1);
   }
 
+  cleared_cells_.reserve(256);
   matchSize();
 }
 
@@ -129,63 +131,113 @@ void IntensityVoxelLayer::updateBounds(
 
   // place the new obstacles into a priority queue... each with a priority of zero to begin with
   for (const auto & obs : observations) {
-    double sq_obstacle_max_range = obs.obstacle_max_range_ * obs.obstacle_max_range_;
-    double sq_obstacle_min_range = obs.obstacle_min_range_ * obs.obstacle_min_range_;
+    const double sq_obstacle_max_range = obs.obstacle_max_range_ * obs.obstacle_max_range_;
+    const double sq_obstacle_min_range = obs.obstacle_min_range_ * obs.obstacle_min_range_;
+    const double ox_orig = obs.origin_.x;
+    const double oy_orig = obs.origin_.y;
+    const double oz_orig = obs.origin_.z;
+    const auto & cloud = *obs.cloud_;
 
-    sensor_msgs::PointCloud2ConstIterator<float> it_x(*obs.cloud_, "x");
-    sensor_msgs::PointCloud2ConstIterator<float> it_y(*obs.cloud_, "y");
-    sensor_msgs::PointCloud2ConstIterator<float> it_z(*obs.cloud_, "z");
-    sensor_msgs::PointCloud2ConstIterator<float> it_i(*obs.cloud_, "intensity");
-    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i) {
-      double px = *it_x, py = *it_y, pz = *it_z;
-
-      // if the obstacle is too low/high, we won't add it
-      if (pz < min_obstacle_height_ || pz > max_obstacle_height_) {
-        continue;
+    auto processPoint = [&](double px, double py, double pz, float inten) {
+      // Reject ~75-90% FREE ground points by intensity FIRST before height/range/map math.
+      const bool is_clear = clear_negative_intensity_ && (inten < -0.5f);
+      const double inten_d = static_cast<double>(inten);
+      const bool is_obs = (inten_d >= min_obstacle_intensity_ && inten_d <= max_obstacle_intensity_);
+      if (!is_clear && !is_obs) {
+        return;
       }
 
-      // compute the squared distance from the hitpoint to the pointcloud's origin
-      double sq_dist = (px - obs.origin_.x) * (px - obs.origin_.x) +
-                       (py - obs.origin_.y) * (py - obs.origin_.y) +
-                       (pz - obs.origin_.z) * (pz - obs.origin_.z);
+      if (pz < min_obstacle_height_ || pz > max_obstacle_height_) {
+        return;
+      }
 
-      // if the point is far/close enough away... we won't consider it
+      const double dx = px - ox_orig;
+      const double dy = py - oy_orig;
+      const double dz = pz - oz_orig;
+      const double sq_dist = dx * dx + dy * dy + dz * dz;
       if (sq_dist <= sq_obstacle_min_range || sq_dist >= sq_obstacle_max_range) {
-        continue;
+        return;
       }
 
       // Optional: explicit negative-intensity clearing proof (e.g., 3D-confirmed passable
       // LOW_CLEARANCE tunnel beam from voxel_clearance) carves out stale static-map wall pixels
       // unless overridden by a live HARD_OBSTACLE in the same cell.
-      if (clear_negative_intensity_ && *it_i < -0.5f) {
+      if (is_clear) {
         unsigned int cmx, cmy;
         if (worldToMap(px, py, cmx, cmy)) {
           cleared_cells_.emplace_back(cmx, cmy);
-          touch(static_cast<double>(px), static_cast<double>(py), min_x, min_y, max_x, max_y);
+          touch(px, py, min_x, min_y, max_x, max_y);
         }
-        continue;
+        return;
       }
 
-      // if the intensity is not in the range we want, we won't add it
-      if (*it_i < min_obstacle_intensity_ || *it_i > max_obstacle_intensity_) {
-        continue;
-      }
-
-      // now we need to compute the map coordinates for the observation
       unsigned int mx, my, mz;
       if (pz < origin_z_) {
         if (!worldToMap3D(px, py, origin_z_, mx, my, mz)) {
-          continue;
+          return;
         }
       } else if (!worldToMap3D(px, py, pz, mx, my, mz)) {
-        continue;
+        return;
       }
 
-      // mark the cell in the voxel grid and check if we should also mark it in the costmap
       if (voxel_grid_.markVoxelInMap(mx, my, mz, mark_threshold_)) {
         unsigned int index = getIndex(mx, my);
         costmap_[index] = LETHAL_OBSTACLE;
-        touch(static_cast<double>(px), static_cast<double>(py), min_x, min_y, max_x, max_y);
+        touch(px, py, min_x, min_y, max_x, max_y);
+      }
+    };
+
+    uint32_t x_off = 0, y_off = 0, z_off = 0, i_off = 0;
+    bool has_x = false, has_y = false, has_z = false, has_i = false;
+    for (const auto & f : cloud.fields) {
+      if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) {
+        continue;
+      }
+      if (f.name == "x") {
+        x_off = f.offset; has_x = true;
+      } else if (f.name == "y") {
+        y_off = f.offset; has_y = true;
+      } else if (f.name == "z") {
+        z_off = f.offset; has_z = true;
+      } else if (f.name == "intensity") {
+        i_off = f.offset; has_i = true;
+      }
+    }
+    const size_t n_pts = static_cast<size_t>(cloud.width) * static_cast<size_t>(cloud.height);
+    const size_t step = cloud.point_step;
+    if (
+      has_x && has_y && has_z && has_i && !cloud.is_bigendian &&
+      step >= 16U && x_off + 4U <= step && y_off + 4U <= step &&
+      z_off + 4U <= step && i_off + 4U <= step && cloud.data.size() >= n_pts * step)
+    {
+      const uint8_t * ptr = cloud.data.data();
+      for (size_t k = 0; k < n_pts; ++k, ptr += step) {
+        float inten;
+        std::memcpy(&inten, ptr + i_off, sizeof(float));
+        const bool is_clear = clear_negative_intensity_ && (inten < -0.5f);
+        const double inten_d = static_cast<double>(inten);
+        if (!is_clear && (inten_d < min_obstacle_intensity_ || inten_d > max_obstacle_intensity_)) {
+          continue;
+        }
+        float fx, fy, fz;
+        std::memcpy(&fz, ptr + z_off, sizeof(float));
+        const double pz = static_cast<double>(fz);
+        if (pz < min_obstacle_height_ || pz > max_obstacle_height_) {
+          continue;
+        }
+        std::memcpy(&fx, ptr + x_off, sizeof(float));
+        std::memcpy(&fy, ptr + y_off, sizeof(float));
+        processPoint(static_cast<double>(fx), static_cast<double>(fy), pz, inten);
+      }
+    } else {
+      sensor_msgs::PointCloud2ConstIterator<float> it_x(cloud, "x");
+      sensor_msgs::PointCloud2ConstIterator<float> it_y(cloud, "y");
+      sensor_msgs::PointCloud2ConstIterator<float> it_z(cloud, "z");
+      sensor_msgs::PointCloud2ConstIterator<float> it_i(cloud, "intensity");
+      for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i) {
+        processPoint(
+          static_cast<double>(*it_x), static_cast<double>(*it_y),
+          static_cast<double>(*it_z), *it_i);
       }
     }
   }

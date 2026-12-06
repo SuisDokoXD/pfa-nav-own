@@ -25,72 +25,18 @@ namespace
 
 constexpr double kPi = 3.14159265358979323846;
 
-struct VerticalCluster
+inline int countTrailingZeros64(uint64_t v)
 {
-  double min_z = 0.0;
-  double max_z = 0.0;
-  uint32_t total_points = 0;
-};
-
-/// Fit plane z = a*(x-x0) + b*(y-y0) + c via 3x3 normal equations.
-/// Returns true and sets slope_rad = atan(hypot(a, b)) when well-conditioned.
-bool fitLocalPlaneSlope(
-  const std::vector<Point3D> & samples, double x0, double y0, double & slope_rad)
-{
-  if (samples.size() < 3) {
-    return false;
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll(v);
+#else
+  int c = 0;
+  while ((v & 1ULL) == 0ULL) {
+    v >>= 1;
+    ++c;
   }
-
-  double s_xx = 0.0, s_xy = 0.0, s_x = 0.0;
-  double s_yy = 0.0, s_y = 0.0;
-  double s_xz = 0.0, s_yz = 0.0, s_z = 0.0;
-  const double n = static_cast<double>(samples.size());
-
-  for (const auto & p : samples) {
-    const double dx = p.x - x0;
-    const double dy = p.y - y0;
-    s_xx += dx * dx;
-    s_xy += dx * dy;
-    s_x += dx;
-    s_yy += dy * dy;
-    s_y += dy;
-    s_xz += dx * p.z;
-    s_yz += dy * p.z;
-    s_z += p.z;
-  }
-
-  // Symmetric 3x3 system:
-  // [s_xx s_xy s_x] [a]   [s_xz]
-  // [s_xy s_yy s_y] [b] = [s_yz]
-  // [s_x  s_y  n  ] [c]   [s_z ]
-  const double m00 = s_xx, m01 = s_xy, m02 = s_x;
-  const double m10 = s_xy, m11 = s_yy, m12 = s_y;
-  const double m20 = s_x, m21 = s_y, m22 = n;
-
-  const double c00 = m11 * m22 - m12 * m21;
-  const double c01 = -(m10 * m22 - m12 * m20);
-  const double c02 = m10 * m21 - m11 * m20;
-  const double det = m00 * c00 + m01 * c01 + m02 * c02;
-  // Require well-conditioned 2D spread (reject near-collinear sparse points that amplify Z noise).
-  if (std::abs(det) < 1e-4) {
-    return false;
-  }
-
-  const double c10 = -(m01 * m22 - m02 * m21);
-  const double c11 = m00 * m22 - m02 * m20;
-  const double c12 = -(m00 * m21 - m01 * m20);
-
-  const double a = (c00 * s_xz + c10 * s_yz + (m01 * m12 - m02 * m11) * s_z) / det;
-  const double b = (c01 * s_xz + c11 * s_yz + (-(m00 * m12 - m02 * m10)) * s_z) / det;
-  // Note: adjugate row 0 is (c00, c10, c20) where c20 = m01*m12 - m02*m11.
-  //       adjugate row 1 is (c01, c11, c21) where c21 = -(m00*m12 - m02*m10).
-  (void)c12;
-
-  if (!std::isfinite(a) || !std::isfinite(b)) {
-    return false;
-  }
-  slope_rad = std::atan(std::hypot(a, b));
-  return true;
+  return c;
+#endif
 }
 
 }  // namespace
@@ -102,8 +48,19 @@ ClearanceGrid::ClearanceGrid(const ClearanceParams & params)
 
 void ClearanceGrid::reset()
 {
-  for (auto & col : columns_) {
-    col = Column{};
+  for (int sy = 0; sy < grid_width_; ++sy) {
+    const size_t row_off = static_cast<size_t>(sy * row_words_);
+    const size_t col_base = static_cast<size_t>(sy * grid_width_);
+    for (int w = 0; w < row_words_; ++w) {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(w)];
+      row_bits_[row_off + static_cast<size_t>(w)] = 0ULL;
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        const int sx = (w << 6) + b;
+        columns_[col_base + static_cast<size_t>(sx)] = Column{};
+      }
+    }
   }
   classified_cells_.clear();
 }
@@ -120,11 +77,40 @@ void ClearanceGrid::setParams(const ClearanceParams & params)
   params_.z_resolution = std::max(params_.z_resolution, 0.005);
   params_.grid_radius = std::max(params_.grid_radius, params_.xy_resolution * 4.0);
 
+  inv_xy_res_ = 1.0 / params_.xy_resolution;
+  inv_z_res_ = 1.0 / params_.z_resolution;
+  grid_radius_sq_ = params_.grid_radius * params_.grid_radius;
+  max_slope_rad_ = params_.max_traversable_slope_deg * kPi / 180.0;
+  tan_max_slope_ = std::tan(max_slope_rad_);
+  tan_min_vert_angle_ = std::tan(std::abs(params_.lidar_min_vert_angle_deg) * kPi / 180.0);
+  tan_beam_pitch_step_ = std::tan(params_.lidar_beam_pitch_step_deg * kPi / 180.0);
+  for (int dy = -2; dy <= 2; ++dy) {
+    for (int dx = -2; dx <= 2; ++dx) {
+      const double dd = params_.xy_resolution * std::sqrt(static_cast<double>(dx * dx + dy * dy));
+      dist_5x5_[dy + 2][dx + 2] = dd;
+      allowed_step_5x5_[dy + 2][dx + 2] =
+        std::max(params_.max_step_height, dd * tan_max_slope_ + 0.025);
+    }
+  }
+
   if (realloc_needed) {
     half_width_ = static_cast<int>(std::ceil(params_.grid_radius / params_.xy_resolution));
     grid_width_ = 2 * half_width_ + 1;
-    columns_.assign(static_cast<size_t>(grid_width_ * grid_width_), Column{});
+    row_words_ = (grid_width_ + 63) >> 6;
+    const size_t total_slots = static_cast<size_t>(grid_width_ * grid_width_);
+    columns_.assign(total_slots, Column{});
+    row_bits_.assign(static_cast<size_t>(grid_width_ * row_words_), 0ULL);
+    active_cols_buf_.reserve(4096);
+    to_clear_buf_.reserve(256);
+    to_revert_lc_buf_.reserve(256);
+    clusters_buf_.reserve(8);
     classified_cells_.clear();
+    if (pose_initialized_) {
+      center_ix_ = worldToGrid(robot_x_);
+      center_iy_ = worldToGrid(robot_y_);
+      center_slot_x_ = wrapIndex(center_ix_);
+      center_slot_y_ = wrapIndex(center_iy_);
+    }
   }
 }
 
@@ -139,6 +125,8 @@ void ClearanceGrid::updateRobotPose(
   }
   center_ix_ = worldToGrid(robot_x_);
   center_iy_ = worldToGrid(robot_y_);
+  center_slot_x_ = wrapIndex(center_ix_);
+  center_slot_y_ = wrapIndex(center_iy_);
   pose_initialized_ = true;
 }
 
@@ -153,34 +141,82 @@ int ClearanceGrid::wrapIndex(int idx) const
   return (m < 0) ? (m + grid_width_) : m;
 }
 
+void ClearanceGrid::resetColumnPreservingBins(Column & col, int world_ix, int world_iy)
+{
+  col.bins.clear();
+  col.world_ix = world_ix;
+  col.world_iy = world_iy;
+  col.initialized = true;
+  col.low_clearance_latch_until = -1.0;
+  col.latched_clearance_m = -1.0;
+  col.confirmed_low_clearance = false;
+  col.last_ground_z = 0.0;
+  col.last_ground_stamp = -1e9;
+  col.consecutive_hard_frames = 0;
+  col.consecutive_low_frames = 0;
+  col.active = false;
+  col.has_ground = false;
+  col.has_ground_memory = false;
+  col.is_traversable_ground = false;
+  col.is_step_obstacle = false;
+  col.hard_reason = 0;
+  col.has_overhead = false;
+  col.overhead_thick = false;
+  col.cluster0_thick = false;
+  col.cluster0_min_z = 0.0;
+  col.surface_z = 0.0;
+  col.overhead_min_z = 0.0;
+  col.slope_rad = 0.0;
+  col.classification = CellClass::UNKNOWN;
+}
+
 ClearanceGrid::Column * ClearanceGrid::getOrCreateColumn(int world_ix, int world_iy)
 {
-  if (std::abs(world_ix - center_ix_) > half_width_ ||
-      std::abs(world_iy - center_iy_) > half_width_)
-  {
+  const int dx = world_ix - center_ix_;
+  const int dy = world_iy - center_iy_;
+  if (std::abs(dx) > half_width_ || std::abs(dy) > half_width_) {
     return nullptr;
   }
-  const int sx = wrapIndex(world_ix);
-  const int sy = wrapIndex(world_iy);
-  Column & col = columns_[static_cast<size_t>(sy * grid_width_ + sx)];
-  if (!col.initialized || col.world_ix != world_ix || col.world_iy != world_iy) {
-    col = Column{};
-    col.world_ix = world_ix;
-    col.world_iy = world_iy;
-    col.initialized = true;
+  int sx = center_slot_x_ + dx;
+  if (sx < 0) {
+    sx += grid_width_;
+  } else if (sx >= grid_width_) {
+    sx -= grid_width_;
   }
+  int sy = center_slot_y_ + dy;
+  if (sy < 0) {
+    sy += grid_width_;
+  } else if (sy >= grid_width_) {
+    sy -= grid_width_;
+  }
+  const size_t slot = static_cast<size_t>(sy * grid_width_ + sx);
+  Column & col = columns_[slot];
+  if (!col.initialized || col.world_ix != world_ix || col.world_iy != world_iy) {
+    resetColumnPreservingBins(col, world_ix, world_iy);
+  }
+  row_bits_[static_cast<size_t>(sy * row_words_ + (sx >> 6))] |= (1ULL << (sx & 63));
   return &col;
 }
 
 const ClearanceGrid::Column * ClearanceGrid::findColumn(int world_ix, int world_iy) const
 {
-  if (std::abs(world_ix - center_ix_) > half_width_ ||
-      std::abs(world_iy - center_iy_) > half_width_)
-  {
+  const int dx = world_ix - center_ix_;
+  const int dy = world_iy - center_iy_;
+  if (std::abs(dx) > half_width_ || std::abs(dy) > half_width_) {
     return nullptr;
   }
-  const int sx = wrapIndex(world_ix);
-  const int sy = wrapIndex(world_iy);
+  int sx = center_slot_x_ + dx;
+  if (sx < 0) {
+    sx += grid_width_;
+  } else if (sx >= grid_width_) {
+    sx -= grid_width_;
+  }
+  int sy = center_slot_y_ + dy;
+  if (sy < 0) {
+    sy += grid_width_;
+  } else if (sy >= grid_width_) {
+    sy -= grid_width_;
+  }
   const Column & col = columns_[static_cast<size_t>(sy * grid_width_ + sx)];
   if (!col.initialized || col.world_ix != world_ix || col.world_iy != world_iy) {
     return nullptr;
@@ -204,6 +240,8 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
     base_z_ + std::max(params_.robot_height_high, params_.robot_height_low) +
     params_.self_filter_max_z_margin;
   const double self_min_z = base_z_ + params_.self_filter_min_z;
+  const double skirt_r2 = 0.38 * 0.38;
+  const bool neg_dis_ratio = (params_.dis_ratio_z < 0.0);
 
   for (const auto & p : points) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
@@ -212,8 +250,8 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
 
     const double dx = p.x - robot_x_;
     const double dy = p.y - robot_y_;
-    const double dis = std::hypot(dx, dy);
-    if (dis > params_.grid_radius) {
+    const double r2 = dx * dx + dy * dy;
+    if (r2 > grid_radius_sq_) {
       continue;
     }
 
@@ -228,15 +266,18 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
     {
       continue;
     }
-    if (dis <= 0.38 && rel_z >= 0.045 && rel_z <= 0.135) {
+    if (r2 <= skirt_r2 && rel_z >= 0.045 && rel_z <= 0.135) {
       continue;
     }
 
-    // Slope-aware vertical crop relative to chassis base_z
-    if (rel_z < params_.min_rel_z - params_.dis_ratio_z * dis ||
-        rel_z > params_.max_rel_z + params_.dis_ratio_z * dis)
-    {
-      continue;
+    // Slope-aware vertical crop relative to chassis base_z (skip sqrt when inside [min_rel_z, max_rel_z])
+    if (neg_dis_ratio || rel_z < params_.min_rel_z || rel_z > params_.max_rel_z) {
+      const double dis = std::sqrt(r2);
+      if (rel_z < params_.min_rel_z - params_.dis_ratio_z * dis ||
+          rel_z > params_.max_rel_z + params_.dis_ratio_z * dis)
+      {
+        continue;
+      }
     }
 
     const int wix = worldToGrid(p.x);
@@ -247,17 +288,31 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
     }
 
     const int iz = static_cast<int>(std::floor(p.z / params_.z_resolution));
-    auto it = std::lower_bound(
-      col->bins.begin(), col->bins.end(), iz,
-      [](const ZBin & bin, int target_iz) { return bin.iz < target_iz; });
+    auto & bins = col->bins;
+    auto it = bins.begin();
+    if (bins.size() <= 8) {
+      while (it != bins.end() && it->iz < iz) {
+        ++it;
+      }
+    } else {
+      it = std::lower_bound(
+        bins.begin(), bins.end(), iz,
+        [](const ZBin & bin, int target_iz) { return bin.iz < target_iz; });
+    }
 
-    if (it != col->bins.end() && it->iz == iz) {
+    if (it != bins.end() && it->iz == iz) {
       it->count += 1;
       it->sum_x += p.x;
       it->sum_y += p.y;
-      it->min_z = std::min(it->min_z, p.z);
-      it->max_z = std::max(it->max_z, p.z);
-      it->last_stamp = std::max(it->last_stamp, stamp_sec);
+      if (p.z < it->min_z) {
+        it->min_z = p.z;
+      }
+      if (p.z > it->max_z) {
+        it->max_z = p.z;
+      }
+      if (stamp_sec > it->last_stamp) {
+        it->last_stamp = stamp_sec;
+      }
     } else {
       ZBin bin;
       bin.iz = iz;
@@ -267,7 +322,7 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
       bin.min_z = p.z;
       bin.max_z = p.z;
       bin.last_stamp = stamp_sec;
-      col->bins.insert(it, bin);
+      bins.insert(it, bin);
     }
   }
 }
@@ -281,159 +336,248 @@ void ClearanceGrid::classify(
     return;
   }
 
-  const int min_ix = center_ix_ - half_width_;
-  const int max_ix = center_ix_ + half_width_;
-  const int min_iy = center_iy_ - half_width_;
-  const int max_iy = center_iy_ + half_width_;
+  // Pass 1: traverse L1-resident row bitset in exact row-major (world_iy, world_ix) order.
+  // Zero sorting needed and guarantees sequential cache locality + deterministic Pass 2B order.
+  active_cols_buf_.clear();
+  const double h_req_low_gap = params_.robot_height_low + params_.clearance_margin_low;
 
-  // Pass 1: decay stale bins, vertical clustering, and single-column wall thickness test (Test A)
-  std::vector<Column *> active_cols;
-  active_cols.reserve(2048);
+  auto processColumnPass1 = [&](int sy, int sx, int w, int bit) {
+    Column * col = &columns_[static_cast<size_t>(sy * grid_width_ + sx)];
+    if (!col->initialized) {
+      row_bits_[static_cast<size_t>(sy * row_words_ + w)] &= ~(1ULL << bit);
+      return;
+    }
+    if (std::abs(col->world_ix - center_ix_) > half_width_ ||
+        std::abs(col->world_iy - center_iy_) > half_width_)
+    {
+      return;
+    }
 
-  for (int iy = min_iy; iy <= max_iy; ++iy) {
-    for (int ix = min_ix; ix <= max_ix; ++ix) {
-      Column * col = findColumn(ix, iy);
-      if (!col) {
-        continue;
+    col->active = false;
+    col->has_ground = false;
+    col->has_ground_memory =
+      (params_.ground_memory_time > 0.0) &&
+      ((now_sec - col->last_ground_stamp) <= params_.ground_memory_time);
+    col->is_traversable_ground = false;
+    col->is_step_obstacle = false;
+    col->hard_reason = 0;
+    col->has_overhead = false;
+    col->overhead_thick = false;
+    col->cluster0_thick = false;
+    col->cluster0_min_z = 0.0;
+    col->slope_rad = 0.0;
+    col->classification = CellClass::UNKNOWN;
+
+    // Fused pass: decay expired bins AND gather fresh surface stats for Z-drift tail pruning
+    // (skip decay/pruning while frozen so static map is preserved during lift).
+    if (!frozen_ && !col->bins.empty()) {
+      const bool do_decay = (params_.decay_time > 0.0);
+      double fresh_min_z = std::numeric_limits<double>::infinity();
+      double fresh_max_z = -std::numeric_limits<double>::infinity();
+      uint32_t fresh_pts = 0;
+      bool has_old_tail = false;
+
+      size_t bw = 0;
+      auto & bins = col->bins;
+      for (size_t br = 0; br < bins.size(); ++br) {
+        const double age = now_sec - bins[br].last_stamp;
+        if (do_decay && age > params_.decay_time) {
+          continue;
+        }
+        if (age <= 0.25) {
+          if (bins[br].min_z < fresh_min_z) {
+            fresh_min_z = bins[br].min_z;
+          }
+          if (bins[br].max_z > fresh_max_z) {
+            fresh_max_z = bins[br].max_z;
+          }
+          fresh_pts += bins[br].count;
+        } else if (age > 0.35) {
+          has_old_tail = true;
+        }
+        if (bw != br) {
+          bins[bw] = bins[br];
+        }
+        ++bw;
       }
-
-      col->active = false;
-      col->has_ground = false;
-      col->has_ground_memory =
-        (params_.ground_memory_time > 0.0) &&
-        ((now_sec - col->last_ground_stamp) <= params_.ground_memory_time);
-      col->is_traversable_ground = false;
-      col->is_step_obstacle = false;
-      col->hard_reason = 0;
-      col->has_overhead = false;
-      col->overhead_thick = false;
-      col->cluster0_thick = false;
-      col->cluster0_min_z = 0.0;
-      col->slope_rad = 0.0;
-      col->classification = CellClass::UNKNOWN;
-
-      // Decay expired bins (skip decay while frozen so static map is preserved during lift)
-      if (!frozen_ && params_.decay_time > 0.0) {
-        col->bins.erase(
-          std::remove_if(
-            col->bins.begin(), col->bins.end(),
-            [&](const ZBin & bin) { return (now_sec - bin.last_stamp) > params_.decay_time; }),
-          col->bins.end());
-      }
+      bins.resize(bw);
 
       // Prune stale vertical Z-drift ghost tails clinging just beneath or above actively-scanned
       // fresh hits: during lifter strokes or slopes, Point-LIO odom Z can shift +/-5..15 cm within
       // decay_time, leaving older bins (age > 0.35..0.40 s) smeared below/above the fresh surface
       // and falsely triggering cluster0_thick or sub-beam ovhL obstacles. Genuine overhead beams
       // (>= 0.21 m above floor) and live walls (thick fresh bins) remain untouched.
-      if (!frozen_ && col->bins.size() >= 2) {
-        double fresh_min_z = std::numeric_limits<double>::infinity();
-        double fresh_max_z = -std::numeric_limits<double>::infinity();
-        uint32_t fresh_pts = 0;
-        for (const auto & bin : col->bins) {
-          if ((now_sec - bin.last_stamp) <= 0.25) {
-            fresh_min_z = std::min(fresh_min_z, bin.min_z);
-            fresh_max_z = std::max(fresh_max_z, bin.max_z);
-            fresh_pts += bin.count;
+      if (has_old_tail && bins.size() >= 2 && fresh_pts >= 2 &&
+          std::isfinite(fresh_min_z) && std::isfinite(fresh_max_z))
+      {
+        const bool fresh_is_thin_surface = (fresh_max_z - fresh_min_z) <= 0.08;
+        size_t tw = 0;
+        for (size_t tr = 0; tr < bins.size(); ++tr) {
+          const ZBin & bin = bins[tr];
+          const double age = now_sec - bin.last_stamp;
+          if (age > 0.35 && bin.max_z < fresh_min_z && (fresh_min_z - bin.min_z) <= 0.17) {
+            continue;
           }
+          if (fresh_is_thin_surface && age > 0.40 && bin.min_z > fresh_max_z &&
+              (bin.max_z - fresh_max_z) <= 0.16)
+          {
+            continue;
+          }
+          if (tw != tr) {
+            bins[tw] = bin;
+          }
+          ++tw;
         }
-        if (fresh_pts >= 2 && std::isfinite(fresh_min_z) && std::isfinite(fresh_max_z)) {
-          const bool fresh_is_thin_surface = (fresh_max_z - fresh_min_z) <= 0.08;
-          col->bins.erase(
-            std::remove_if(
-              col->bins.begin(), col->bins.end(),
-              [&](const ZBin & bin) {
-                const double age = now_sec - bin.last_stamp;
-                if (age > 0.35 && bin.max_z < fresh_min_z && (fresh_min_z - bin.min_z) <= 0.17) {
-                  return true;
-                }
-                if (fresh_is_thin_surface && age > 0.40 && bin.min_z > fresh_max_z &&
-                    (bin.max_z - fresh_max_z) <= 0.16)
-                {
-                  return true;
-                }
-                return false;
-              }),
-            col->bins.end());
-        }
-      }
-
-      if (col->bins.empty()) {
-        // Keep latched LOW_CLEARANCE even if currently in LiDAR blind spot
-        if (now_sec <= col->low_clearance_latch_until) {
-          col->active = true;
-          col->classification = CellClass::LOW_CLEARANCE;
-          active_cols.push_back(col);
-        }
-        continue;
-      }
-
-      // Group sorted Z-bins into contiguous vertical clusters
-      std::vector<VerticalCluster> clusters;
-      clusters.reserve(4);
-      for (const auto & bin : col->bins) {
-        if (clusters.empty() || (bin.min_z - clusters.back().max_z) > params_.cluster_z_gap) {
-          clusters.push_back({bin.min_z, bin.max_z, bin.count});
-        } else {
-          clusters.back().max_z = std::max(clusters.back().max_z, bin.max_z);
-          clusters.back().total_points += bin.count;
-        }
-      }
-
-      const auto & ground_cluster = clusters.front();
-      if (static_cast<int>(ground_cluster.total_points) < params_.min_ground_points) {
-        continue;
-      }
-
-      col->active = true;
-      col->cluster0_min_z = ground_cluster.min_z;
-      active_cols.push_back(col);
-
-      const double thickness = ground_cluster.max_z - ground_cluster.min_z;
-      if (thickness > params_.max_ground_thickness) {
-        // Thick vertical face: could be a floor-standing wall OR a suspended doorway header
-        // (e.g. z in [0.544, 2.50] with no floor points in this exact cell). Defer final verdict
-        // to Pass 2 where neighboring ground height is known!
-        col->cluster0_thick = true;
-        col->hard_reason = 1;
-        col->surface_z = ground_cluster.min_z;
-        col->classification = CellClass::HARD_OBSTACLE;
-        continue;
-      }
-
-      // Valid ground surface candidate: midpoint is unbiased on tilted ramps
-      col->has_ground = true;
-      col->surface_z = 0.5 * (ground_cluster.min_z + ground_cluster.max_z);
-
-      // Check for suspended overhead clusters above the ground cluster.
-      // CRITICAL: Never skip over a lower mid-air cluster (even a single solid-wall point at
-      // +0.12 m!) to match a higher ring at +0.24 m; a genuine floating ceiling has EMPTY AIR
-      // below h_req_low, whereas any point inside (surface_z, surface_z + h_req_low) proves a wall!
-      const double h_req_low_gap = params_.robot_height_low + params_.clearance_margin_low;
-      for (size_t k = 1; k < clusters.size(); ++k) {
-        const double gap_above_ground = clusters[k].min_z - col->surface_z;
-        if (gap_above_ground < h_req_low_gap ||
-            static_cast<int>(clusters[k].total_points) >= params_.min_overhead_points)
-        {
-          col->has_overhead = true;
-          col->overhead_min_z = clusters[k].min_z;
-          col->overhead_thick =
-            (clusters[k].max_z - clusters[k].min_z) > params_.max_ground_thickness;
-          break;
-        }
+        bins.resize(tw);
       }
     }
+
+    if (col->bins.empty()) {
+      // Keep latched LOW_CLEARANCE even if currently in LiDAR blind spot
+      if (now_sec <= col->low_clearance_latch_until) {
+        col->active = true;
+        col->classification = CellClass::LOW_CLEARANCE;
+        active_cols_buf_.push_back(col);
+      } else if (!col->has_ground_memory && col->consecutive_hard_frames == 0 &&
+                 col->consecutive_low_frames == 0)
+      {
+        row_bits_[static_cast<size_t>(sy * row_words_ + w)] &= ~(1ULL << bit);
+      }
+      return;
+    }
+
+    // Group sorted Z-bins into contiguous vertical clusters (reusing clusters_buf_)
+    clusters_buf_.clear();
+    for (const auto & bin : col->bins) {
+      if (clusters_buf_.empty() ||
+          (bin.min_z - clusters_buf_.back().max_z) > params_.cluster_z_gap)
+      {
+        clusters_buf_.push_back({bin.min_z, bin.max_z, bin.count});
+      } else {
+        if (bin.max_z > clusters_buf_.back().max_z) {
+          clusters_buf_.back().max_z = bin.max_z;
+        }
+        clusters_buf_.back().total_points += bin.count;
+      }
+    }
+
+    const auto & ground_cluster = clusters_buf_.front();
+    if (static_cast<int>(ground_cluster.total_points) < params_.min_ground_points) {
+      return;
+    }
+
+    col->active = true;
+    col->cluster0_min_z = ground_cluster.min_z;
+    active_cols_buf_.push_back(col);
+
+    const double thickness = ground_cluster.max_z - ground_cluster.min_z;
+    if (thickness > params_.max_ground_thickness) {
+      // Thick vertical face: could be a floor-standing wall OR a suspended doorway header
+      // (e.g. z in [0.544, 2.50] with no floor points in this exact cell). Defer final verdict
+      // to Pass 2 where neighboring ground height is known!
+      col->cluster0_thick = true;
+      col->hard_reason = 1;
+      col->surface_z = ground_cluster.min_z;
+      col->classification = CellClass::HARD_OBSTACLE;
+      return;
+    }
+
+    // Valid ground surface candidate: midpoint is unbiased on tilted ramps
+    col->has_ground = true;
+    col->surface_z = 0.5 * (ground_cluster.min_z + ground_cluster.max_z);
+
+    // Check for suspended overhead clusters above the ground cluster.
+    // CRITICAL: Never skip over a lower mid-air cluster (even a single solid-wall point at
+    // +0.12 m!) to match a higher ring at +0.24 m; a genuine floating ceiling has EMPTY AIR
+    // below h_req_low, whereas any point inside (surface_z, surface_z + h_req_low) proves a wall!
+    for (size_t k = 1; k < clusters_buf_.size(); ++k) {
+      const double gap_above_ground = clusters_buf_[k].min_z - col->surface_z;
+      if (gap_above_ground < h_req_low_gap ||
+          static_cast<int>(clusters_buf_[k].total_points) >= params_.min_overhead_points)
+      {
+        col->has_overhead = true;
+        col->overhead_min_z = clusters_buf_[k].min_z;
+        col->overhead_thick =
+          (clusters_buf_[k].max_z - clusters_buf_[k].min_z) > params_.max_ground_thickness;
+        break;
+      }
+    }
+  };
+
+  int min_sx = center_slot_x_ - half_width_;
+  if (min_sx < 0) {
+    min_sx += grid_width_;
   }
+  int min_sy = center_slot_y_ - half_width_;
+  if (min_sy < 0) {
+    min_sy += grid_width_;
+  }
+  const int split_w = min_sx >> 6;
+  const int split_b = min_sx & 63;
+  const uint64_t hi_mask = (~0ULL) << split_b;
+  const uint64_t lo_mask = (split_b == 0) ? 0ULL : ((1ULL << split_b) - 1ULL);
+
+  auto scanRow = [&](int sy) {
+    const size_t row_off = static_cast<size_t>(sy * row_words_);
+    // First half: sx in [min_sx, grid_width_ - 1]
+    {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(split_w)] & hi_mask;
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        processColumnPass1(sy, (split_w << 6) + b, split_w, b);
+      }
+    }
+    for (int w = split_w + 1; w < row_words_; ++w) {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(w)];
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        processColumnPass1(sy, (w << 6) + b, w, b);
+      }
+    }
+    // Wrapped second half: sx in [0, min_sx - 1]
+    for (int w = 0; w < split_w; ++w) {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(w)];
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        processColumnPass1(sy, (w << 6) + b, w, b);
+      }
+    }
+    if (lo_mask != 0ULL) {
+      uint64_t bits = row_bits_[row_off + static_cast<size_t>(split_w)] & lo_mask;
+      while (bits != 0ULL) {
+        const int b = countTrailingZeros64(bits);
+        bits &= (bits - 1ULL);
+        processColumnPass1(sy, (split_w << 6) + b, split_w, b);
+      }
+    }
+  };
+
+  for (int sy = min_sy; sy < grid_width_; ++sy) {
+    scanRow(sy);
+  }
+  for (int sy = 0; sy < min_sy; ++sy) {
+    scanRow(sy);
+  }
+  auto & active_cols = active_cols_buf_;
 
   // Pass 2A: 8-neighbor slope continuity + step/curb detection on ground candidates first,
   // so Pass 2B suspended-overhead checks ONLY anchor against genuine traversable road cells
   // (never against elevated curb tops) and use closest-ring max road Z so multi-elevation
   // highland curbs never borrow a lower trench floor 0.5 m away to look suspended!
-  const double max_slope_rad = params_.max_traversable_slope_deg * kPi / 180.0;
+  const double max_slope_rad = max_slope_rad_;
   const double res = params_.xy_resolution;
-
-  std::vector<Point3D> plane_samples;
-  plane_samples.reserve(9);
+  const double res2 = res * res;
+  const double min_idet_thresh = 1e-4 / (res2 * res2);
+  const double h_req_low_2a = std::max(
+    0.18, params_.robot_height_low + params_.clearance_margin_low - 0.035);
+  const int r_step = (res < 0.14) ? 2 : 1;
+  const int min_plane_n = std::max(3, params_.min_plane_fit_neighbors);
+  constexpr double k35Sq = 3.5 * 3.5;
+  constexpr double k18DegRad = 18.0 * kPi / 180.0;
+  constexpr double k10DegRad = 10.0 * kPi / 180.0;
 
   for (Column * col : active_cols) {
     if (col->cluster0_thick || col->classification == CellClass::HARD_OBSTACLE || !col->has_ground) {
@@ -442,13 +586,13 @@ void ClearanceGrid::classify(
 
     const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
     const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
-    const double dis_robot_2a = std::hypot(cx - robot_x_, cy - robot_y_);
+    const double rx_dx = cx - robot_x_;
+    const double rx_dy = cy - robot_y_;
+    const double dis_robot_2a_sq = rx_dx * rx_dx + rx_dy * rx_dy;
 
     // Already-confirmed LOW_CLEARANCE beam with thin hits hovering above its own remembered lower
     // floor (e.g. viewed downhill from an elevated highland): route straight to Pass 2B so it
     // preserves LOW_CLEARANCE instead of falling through Pass 2A as flat ground.
-    const double h_req_low_2a = std::max(
-      0.18, params_.robot_height_low + params_.clearance_margin_low - 0.035);
     if (col->confirmed_low_clearance && col->has_ground_memory &&
         (col->cluster0_min_z - col->last_ground_z) >= h_req_low_2a)
     {
@@ -457,85 +601,123 @@ void ClearanceGrid::classify(
       continue;
     }
 
-    plane_samples.clear();
-    plane_samples.push_back({cx, cy, col->surface_z});
+    // Inline 3x3 normal-equation accumulators in integer grid coordinates (centered at surface_z)
+    int p_cnt = 1;
+    int i_xx = 0, i_xy = 0, i_x = 0, i_yy = 0, i_y = 0;
+    double f_xz = 0.0, f_yz = 0.0, f_z = 0.0;
 
     int live_sharp_step_neighbors = 0;
     bool live_extreme_step_detected = false;
     int mem_sharp_step_neighbors = 0;
     bool mem_extreme_step_detected = false;
-    int live_smooth_neighbors = 0;
-    double max_smooth_neighbor_slope = 0.0;
-    // On fine grids (res < 0.14 m), check up to 2 cells (<= 0.20 m, matching Point-LIO's 0.20 m
-    // voxel spacing) so a single empty column across a 0.20..0.36 m vertical cliff/ledge never
-    // blinds step detection!
-    const int r_step = (res < 0.14) ? 2 : 1;
-    const int r_step_sq = r_step * r_step;
+    double max_smooth_neighbor_tan = 0.0;
     // Only trust ground-memory step checks inside the close horizontal LiDAR floor blind spot
     // (<= 3.5 m) for genuinely raised candidates (> base_z_ + max_step_height) against recent
     // (<= 8 s) floor memory anchored to current base_z_! This keeps blind-spot curbs & beams sharp
     // while completely eliminating far-field / sparse-ray Z-drift red-sea explosions!
     const bool allow_mem_step =
       !pose_initialized_ ||
-      (dis_robot_2a <= 3.5 && (col->surface_z - base_z_) > params_.max_step_height);
+      (dis_robot_2a_sq <= k35Sq && (col->surface_z - base_z_) > params_.max_step_height);
 
-    for (int dy = -r_step; dy <= r_step; ++dy) {
-      for (int dx = -r_step; dx <= r_step; ++dx) {
-        const int d2 = dx * dx + dy * dy;
-        if (d2 == 0 || d2 > r_step_sq) {
+    static constexpr int kOffsetsR2[12][2] = {
+      {0, -2}, {-1, -1}, {0, -1}, {1, -1}, {-2, 0}, {-1, 0},
+      {1, 0}, {2, 0}, {-1, 1}, {0, 1}, {1, 1}, {0, 2}};
+    static constexpr int kOffsetsR1[8][2] = {
+      {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+    const int (*offsets)[2] = (r_step == 2) ? kOffsetsR2 : kOffsetsR1;
+    const int n_offsets = (r_step == 2) ? 12 : 8;
+
+    const int cdx_w = col->world_ix - center_ix_;
+    const int cdy_w = col->world_iy - center_iy_;
+    int csx = center_slot_x_ + cdx_w;
+    if (csx < 0) {
+      csx += grid_width_;
+    } else if (csx >= grid_width_) {
+      csx -= grid_width_;
+    }
+    int csy = center_slot_y_ + cdy_w;
+    if (csy < 0) {
+      csy += grid_width_;
+    } else if (csy >= grid_width_) {
+      csy -= grid_width_;
+    }
+    const bool interior =
+      (std::abs(cdx_w) <= half_width_ - r_step) &&
+      (std::abs(cdy_w) <= half_width_ - r_step) &&
+      (csx >= r_step) && (csx < grid_width_ - r_step) &&
+      (csy >= r_step) && (csy < grid_width_ - r_step);
+
+    for (int oi = 0; oi < n_offsets; ++oi) {
+      const int dx = offsets[oi][0];
+      const int dy = offsets[oi][1];
+      const int nwx = col->world_ix + dx;
+      const int nwy = col->world_iy + dy;
+      const Column * nb = nullptr;
+      if (interior) {
+        const Column * cand = col + dy * grid_width_ + dx;
+        if (cand->initialized && cand->world_ix == nwx && cand->world_iy == nwy) {
+          nb = cand;
+        }
+      } else {
+        nb = findColumn(nwx, nwy);
+      }
+      if (!nb || (!nb->has_ground && !nb->has_ground_memory)) {
+        continue;
+      }
+      // Always trust live surface_z over stale last_ground_z when neighbor has a live ground
+      // observation — EXCEPT when neighbor's live cluster is a floating overhead slab strictly
+      // above base_z_ whose remembered floor matches current base_z_ (e.g. a beam above a
+      // blind-spot lane). This keeps both upward odometry Z drift immune AND blind-spot curbs sharp!
+      const bool nb_mem_floor_below_slab =
+        nb->has_ground && nb->has_ground_memory && pose_initialized_ &&
+        (nb->surface_z - base_z_) > params_.max_step_height &&
+        (nb->last_ground_z < nb->surface_z - params_.max_step_height) &&
+        (std::abs(nb->last_ground_z - base_z_) <= params_.max_step_height);
+      const bool nb_is_live = nb->has_ground && !nb_mem_floor_below_slab;
+      if (!nb_is_live) {
+        if (!allow_mem_step || (now_sec - nb->last_ground_stamp) > 20.0) {
           continue;
         }
-        const Column * nb = findColumn(col->world_ix + dx, col->world_iy + dy);
-        if (!nb || (!nb->has_ground && !nb->has_ground_memory)) {
+        if (pose_initialized_ &&
+            std::abs(nb->last_ground_z - base_z_) > params_.max_step_height)
+        {
           continue;
         }
-        // Always trust live surface_z over stale last_ground_z when neighbor has a live ground
-        // observation — EXCEPT when neighbor's live cluster is a floating overhead slab strictly
-        // above base_z_ whose remembered floor matches current base_z_ (e.g. a beam above a
-        // blind-spot lane). This keeps both upward odometry Z drift immune AND blind-spot curbs sharp!
-        const bool nb_mem_floor_below_slab =
-          nb->has_ground && nb->has_ground_memory && pose_initialized_ &&
-          (nb->surface_z - base_z_) > params_.max_step_height &&
-          (nb->last_ground_z < nb->surface_z - params_.max_step_height) &&
-          (std::abs(nb->last_ground_z - base_z_) <= params_.max_step_height);
-        const bool nb_is_live = nb->has_ground && !nb_mem_floor_below_slab;
-        if (!nb_is_live) {
-          if (!allow_mem_step || (now_sec - nb->last_ground_stamp) > 20.0) {
-            continue;
+      }
+      const double nb_z = nb_is_live ? nb->surface_z : nb->last_ground_z;
+      const double signed_dz = col->surface_z - nb_z;
+      const double dz = std::abs(signed_dz);
+      const double dd = dist_5x5_[dy + 2][dx + 2];
+      const double allowed_step = allowed_step_5x5_[dy + 2][dx + 2];
+
+      // One-sided sharp step check scaled by neighbor distance so steep ramps (up to max_slope)
+      // never trigger false steps across diagonal neighbors, while real 12cm+ curbs still trigger.
+      if (signed_dz > allowed_step) {
+        if (nb_is_live) {
+          live_sharp_step_neighbors++;
+          if (signed_dz > 1.5 * allowed_step) {
+            live_extreme_step_detected = true;
           }
-          if (pose_initialized_ &&
-              std::abs(nb->last_ground_z - base_z_) > params_.max_step_height)
-          {
-            continue;
+        } else {
+          mem_sharp_step_neighbors++;
+          if (signed_dz > 1.5 * allowed_step) {
+            mem_extreme_step_detected = true;
           }
         }
-        const double nb_z = nb_is_live ? nb->surface_z : nb->last_ground_z;
-        const double signed_dz = col->surface_z - nb_z;
-        const double dz = std::abs(signed_dz);
-        const double dd = res * std::sqrt(static_cast<double>(d2));
-        const double allowed_step =
-          std::max(params_.max_step_height, dd * std::tan(max_slope_rad) + 0.025);
-
-        // One-sided sharp step check scaled by neighbor distance so steep ramps (up to max_slope)
-        // never trigger false steps across diagonal neighbors, while real 12cm+ curbs still trigger.
-        if (signed_dz > allowed_step) {
-          if (nb_is_live) {
-            live_sharp_step_neighbors++;
-            if (signed_dz > 1.5 * allowed_step) {
-              live_extreme_step_detected = true;
-            }
-          } else {
-            mem_sharp_step_neighbors++;
-            if (signed_dz > 1.5 * allowed_step) {
-              mem_extreme_step_detected = true;
-            }
-          }
-        } else if (dz <= allowed_step && nb_is_live && std::abs(dx) <= 1 && std::abs(dy) <= 1) {
-          const double nbx = (static_cast<double>(nb->world_ix) + 0.5) * res;
-          const double nby = (static_cast<double>(nb->world_iy) + 0.5) * res;
-          plane_samples.push_back({nbx, nby, nb_z});
-          live_smooth_neighbors++;
-          max_smooth_neighbor_slope = std::max(max_smooth_neighbor_slope, std::atan2(dz, dd));
+      } else if (dz <= allowed_step && nb_is_live && std::abs(dx) <= 1 && std::abs(dy) <= 1) {
+        const double rel_nb_z = -signed_dz;
+        ++p_cnt;
+        i_xx += dx * dx;
+        i_xy += dx * dy;
+        i_x += dx;
+        i_yy += dy * dy;
+        i_y += dy;
+        f_xz += static_cast<double>(dx) * rel_nb_z;
+        f_yz += static_cast<double>(dy) * rel_nb_z;
+        f_z += rel_nb_z;
+        const double t = dz / dd;
+        if (t > max_smooth_neighbor_tan) {
+          max_smooth_neighbor_tan = t;
         }
       }
     }
@@ -550,13 +732,28 @@ void ClearanceGrid::classify(
     }
 
     double local_slope_rad = 0.0;
-    const bool plane_ok =
-      static_cast<int>(plane_samples.size()) >= params_.min_plane_fit_neighbors &&
-      fitLocalPlaneSlope(plane_samples, cx, cy, local_slope_rad);
+    bool plane_ok = false;
+    if (p_cnt >= min_plane_n) {
+      const int ic00 = i_yy * p_cnt - i_y * i_y;
+      const int ic01 = -(i_xy * p_cnt - i_y * i_x);
+      const int ic02 = i_xy * i_y - i_yy * i_x;
+      const int idet = i_xx * ic00 + i_xy * ic01 + i_x * ic02;
+      if (std::abs(static_cast<double>(idet)) >= min_idet_thresh) {
+        const int ic11 = i_xx * p_cnt - i_x * i_x;
+        const int ic21 = -(i_xx * i_y - i_x * i_xy);
+        const double inv_det_res = inv_xy_res_ / static_cast<double>(idet);
+        const double a = (ic00 * f_xz + ic01 * f_yz + ic02 * f_z) * inv_det_res;
+        const double b = (ic01 * f_xz + ic11 * f_yz + ic21 * f_z) * inv_det_res;
+        if (std::isfinite(a) && std::isfinite(b)) {
+          local_slope_rad = std::atan(std::sqrt(a * a + b * b));
+          plane_ok = true;
+        }
+      }
+    }
     if (!plane_ok) {
       // Sparse neighborhood: use smooth neighbor slope only for tilt compensation,
       // do not raise false steep-slope obstacle from 2-3 sparse noisy points.
-      local_slope_rad = std::min(max_smooth_neighbor_slope, max_slope_rad);
+      local_slope_rad = std::min(std::atan(max_smooth_neighbor_tan), max_slope_rad);
     }
     col->slope_rad = local_slope_rad;
 
@@ -576,10 +773,11 @@ void ClearanceGrid::classify(
     const bool same_elev_ground_mem =
       col->has_ground_memory &&
       std::abs(col->surface_z - col->last_ground_z) <= params_.max_step_height;
-    if (pose_initialized_ && dis_robot_2a <= 3.5 && !same_elev_ground_mem &&
+    if (pose_initialized_ && dis_robot_2a_sq <= k35Sq && !same_elev_ground_mem &&
         (col->cluster0_min_z - base_z_) >= 0.18 &&
-        (local_slope_rad < (18.0 * kPi / 180.0) || above_lowered_lidar))
+        (local_slope_rad < k18DegRad || above_lowered_lidar))
     {
+      const double dis_robot_2a = std::sqrt(dis_robot_2a_sq);
       bool is_legit_elevated_terrain = false;
 
       // 1) Wide 2D smooth terrace / ramp interior check (outside direct overhead blind spot
@@ -588,7 +786,7 @@ void ClearanceGrid::classify(
       //    candidate's own local slope, whereas wide highland/midfield interiors & ramps do.
       if (dis_robot_2a > 0.85) {
         const double terrace_tan =
-          std::tan(std::min(max_slope_rad, local_slope_rad + 10.0 * kPi / 180.0));
+          std::tan(std::min(max_slope_rad, local_slope_rad + k10DegRad));
         int smooth_5x5 = 0;
         int min_dx = 0, max_dx = 0, min_dy = 0, max_dy = 0;
         for (int dy = -2; dy <= 2; ++dy) {
@@ -600,9 +798,9 @@ void ClearanceGrid::classify(
             if (!nb) {
               continue;
             }
-            const double dd = res * std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+            const double dd = dist_5x5_[dy + 2][dx + 2];
             const double allow = std::min(
-              std::max(params_.max_step_height, dd * std::tan(max_slope_rad) + 0.025),
+              allowed_step_5x5_[dy + 2][dx + 2],
               dd * terrace_tan + 0.03);
             if (nb->has_ground && !nb->cluster0_thick &&
                 std::abs(col->surface_z - nb->surface_z) <= allow)
@@ -668,7 +866,7 @@ void ClearanceGrid::classify(
           const double step_dd = std::max(res, d - prev_d);
           const double step_drop = prev_z - nb->surface_z;
           const double max_step_drop =
-            std::max(params_.max_step_height, step_dd * std::tan(max_slope_rad) + 0.025);
+            std::max(params_.max_step_height, step_dd * tan_max_slope_ + 0.025);
           if (step_drop > max_step_drop || (d - prev_d) > 0.25) {
             // Vertical cliff drop or wide blind-spot discontinuity -> NOT a continuous ramp!
             ramp_continuous = false;
@@ -678,7 +876,7 @@ void ClearanceGrid::classify(
             prev_z = nb->surface_z;
             prev_d = d;
             const double total_drop = col->surface_z - prev_z;
-            if (total_drop >= 0.045 && total_drop <= (d * std::tan(max_slope_rad) + 0.04)) {
+            if (total_drop >= 0.045 && total_drop <= (d * tan_max_slope_ + 0.04)) {
               is_legit_elevated_terrain = true;
               break;
             }
@@ -711,7 +909,9 @@ void ClearanceGrid::classify(
     auto tryClassifySuspendedOverhead = [&]() -> bool {
       const double cell_cx = (static_cast<double>(col->world_ix) + 0.5) * res;
       const double cell_cy = (static_cast<double>(col->world_iy) + 0.5) * res;
-      const double dis_robot = std::hypot(cell_cx - robot_x_, cell_cy - robot_y_);
+      const double cdx = cell_cx - robot_x_;
+      const double cdy = cell_cy - robot_y_;
+      const double dis_robot = std::sqrt(cdx * cdx + cdy * cdy);
       const double h_req_low = params_.robot_height_low + params_.clearance_margin_low;
       const double h_req_high = params_.robot_height_high + params_.clearance_margin_high;
       const bool already_latched =
@@ -936,8 +1136,14 @@ void ClearanceGrid::classify(
       // Only treat an intermediate column as an occluding solid wall when its points actually reach
       // into the floor band (< base_z_ + h_req_low_eff) — NEVER let the leading row of a hanging
       // tunnel beam (cluster0_min_z >= base_z_ + h_req_low_eff) occlude the beam row behind it!
+      // Cached per column because up to 3 checks below invoke it on the exact same ray.
+      int occluding_wall_cache = -1;
       auto hasOccludingWallAlongRay = [&]() -> bool {
+        if (occluding_wall_cache >= 0) {
+          return occluding_wall_cache != 0;
+        }
         if (dis_robot <= 2.0 * res) {
+          occluding_wall_cache = 0;
           return false;
         }
         const double ux = (cell_cx - robot_x_) / dis_robot;
@@ -958,9 +1164,11 @@ void ClearanceGrid::classify(
             (ray_col->classification == CellClass::HARD_OBSTACLE ||
              ray_col->is_step_obstacle || ray_col->cluster0_thick);
           if (floor_band_wall) {
+            occluding_wall_cache = 1;
             return true;
           }
         }
+        occluding_wall_cache = 0;
         return false;
       };
 
@@ -1004,16 +1212,18 @@ void ClearanceGrid::classify(
           }
         }
         static constexpr int kDirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+        static constexpr double kDirInvLen[4] = {1.0, 1.0, 0.7071067811865475, 0.7071067811865475};
         const double rux = (dis_robot > 1e-6) ? ((cell_cx - robot_x_) / dis_robot) : 1.0;
         const double ruy = (dis_robot > 1e-6) ? ((cell_cy - robot_y_) / dis_robot) : 0.0;
         bool spanning_bridge = false;
         double best_bridge_ground_z = -std::numeric_limits<double>::infinity();
-        for (const auto & dir : kDirs) {
+        for (int di = 0; di < 4; ++di) {
+          const auto & dir = kDirs[di];
           if (require_live_ray_aligned) {
-            const double dlen = std::hypot(static_cast<double>(dir[0]), static_cast<double>(dir[1]));
+            const double inv_len = kDirInvLen[di];
             const double dot_ray = std::abs(
-              (static_cast<double>(dir[0]) / dlen) * rux +
-              (static_cast<double>(dir[1]) / dlen) * ruy);
+              (static_cast<double>(dir[0]) * inv_len) * rux +
+              (static_cast<double>(dir[1]) * inv_len) * ruy);
             if (dot_ray < 0.55) {
               continue;
             }
@@ -1111,9 +1321,7 @@ void ClearanceGrid::classify(
           dis_robot <= params_.max_suspended_overhead_range && !hasOccludingWallAlongRay())
       {
         const double z_lidar = base_z_ + lidar_z_offset_;
-        const double min_ray_tan =
-          std::tan(std::abs(params_.lidar_min_vert_angle_deg) * kPi / 180.0);
-        const double z_ray_min = z_lidar - dis_robot * min_ray_tan;
+        const double z_ray_min = z_lidar - dis_robot * tan_min_vert_angle_;
         if (col->cluster0_min_z > z_ray_min + 0.02) {
           double adj_live_max_z = -std::numeric_limits<double>::infinity();
           bool has_adj_live_ground = false;
@@ -1284,9 +1492,7 @@ void ClearanceGrid::classify(
       // proven & latched as LOW_CLEARANCE from farther away AND still shows NO wall points below
       // base_z + h_req_low, preserve LOW_CLEARANCE instead of sealing /map!
       if (lidar_z_offset_ > 0.0) {
-        const double min_ray_tan =
-          std::tan(std::abs(params_.lidar_min_vert_angle_deg) * kPi / 180.0);
-        const double z_ray_min = base_z_ + lidar_z_offset_ - dis_robot * min_ray_tan;
+        const double z_ray_min = base_z_ + lidar_z_offset_ - dis_robot * tan_min_vert_angle_;
         const double ray_margin = (dis_robot >= 0.65) ? 0.02 : 0.05;
         if (col->cluster0_min_z <= z_ray_min + ray_margin) {
           const double ref_z =
@@ -1405,8 +1611,7 @@ void ClearanceGrid::classify(
       // vertical ring gap above the extra-cloud floor cut so a solid wall whose lower beam hit
       // the floor is never misclassified as a suspended header.
       if (col->cluster0_thick && lidar_z_offset_ > 0.0 && params_.lidar_beam_pitch_step_deg > 0.0) {
-        const double beam_step_z =
-          dis_robot * std::tan(params_.lidar_beam_pitch_step_deg * kPi / 180.0);
+        const double beam_step_z = dis_robot * tan_beam_pitch_step_;
         if (clearance <= params_.extra_cloud_floor_cut_m + beam_step_z) {
           return false;
         }
@@ -1440,16 +1645,13 @@ void ClearanceGrid::classify(
       continue;
     }
 
-    const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
-    const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
-    const double local_slope_rad = col->slope_rad;
-
-    // Test C: Overhead clearance with 1 / cos(alpha) ramp tilt compensation
-    const double cos_alpha = std::max(0.5, std::cos(local_slope_rad));
-    const double h_req_low = params_.robot_height_low / cos_alpha + params_.clearance_margin_low;
-    const double h_req_high = params_.robot_height_high / cos_alpha + params_.clearance_margin_high;
-
     if (col->has_overhead) {
+      const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
+      const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
+      // Test C: Overhead clearance with 1 / cos(alpha) ramp tilt compensation
+      const double cos_alpha = std::max(0.5, std::cos(col->slope_rad));
+      const double h_req_low = params_.robot_height_low / cos_alpha + params_.clearance_margin_low;
+      const double h_req_high = params_.robot_height_high / cos_alpha + params_.clearance_margin_high;
       const double clearance = col->overhead_min_z - col->surface_z;
       const bool already_latched_c =
         col->confirmed_low_clearance && (now_sec <= col->low_clearance_latch_until);
@@ -1466,7 +1668,9 @@ void ClearanceGrid::classify(
         // vertically by 0.25-0.45 m even when each ring cluster is thin (overhead_thick=false).
         // Never newly classify far columns as LOW_CLEARANCE; preserve already-confirmed tunnel
         // roofs as UNKNOWN so driving across the arena never re-seals /map.
-        const double dis_robot = std::hypot(cx - robot_x_, cy - robot_y_);
+        const double odx = cx - robot_x_;
+        const double ody = cy - robot_y_;
+        const double dis_robot = std::sqrt(odx * odx + ody * ody);
         bool far_sparse_wall = false;
         if (params_.max_suspended_overhead_range > 0.0 &&
             dis_robot > params_.max_suspended_overhead_range)
@@ -1475,8 +1679,7 @@ void ClearanceGrid::classify(
         } else if (col->overhead_thick && lidar_z_offset_ > 0.0 &&
                    params_.lidar_beam_pitch_step_deg > 0.0)
         {
-          const double beam_step_z =
-            dis_robot * std::tan(params_.lidar_beam_pitch_step_deg * kPi / 180.0);
+          const double beam_step_z = dis_robot * tan_beam_pitch_step_;
           if (clearance <= params_.extra_cloud_floor_cut_m + beam_step_z) {
             far_sparse_wall = true;
           }
@@ -1543,7 +1746,7 @@ void ClearanceGrid::classify(
   // Pass 4: Despeckle isolated 1-cell HARD_OBSTACLE road noise (prevent slam_toolbox
   // occupancy_threshold=0.015 from stamping transient single-cell speckles into /map).
   if (params_.despeckle_isolated_obstacles) {
-    std::vector<Column *> to_clear;
+    to_clear_buf_.clear();
     for (Column * col : active_cols) {
       if (col->classification != CellClass::HARD_OBSTACLE) {
         continue;
@@ -1569,16 +1772,16 @@ void ClearanceGrid::classify(
       if ((hard_neighbors == 0 && free_neighbors >= 2) ||
           (hard_neighbors <= 1 && free_neighbors >= 5 && !col->cluster0_thick))
       {
-        to_clear.push_back(col);
+        to_clear_buf_.push_back(col);
       }
     }
-    for (Column * col : to_clear) {
+    for (Column * col : to_clear_buf_) {
       col->classification = CellClass::FREE;
     }
 
     // Pass 4b: Suppress isolated 1-cell unlatched LOW_CLEARANCE fringe specks hugging solid walls/curbs
     // (a genuine passable tunnel header spans multiple adjacent cells, never 1 lone cell on a solid wall).
-    std::vector<Column *> to_revert_lc;
+    to_revert_lc_buf_.clear();
     for (Column * col : active_cols) {
       if (col->classification != CellClass::LOW_CLEARANCE || col->confirmed_low_clearance) {
         continue;
@@ -1602,10 +1805,10 @@ void ClearanceGrid::classify(
         }
       }
       if (lc_neighbors <= 1 && hard_neighbors >= 2) {
-        to_revert_lc.push_back(col);
+        to_revert_lc_buf_.push_back(col);
       }
     }
-    for (Column * col : to_revert_lc) {
+    for (Column * col : to_revert_lc_buf_) {
       col->classification = CellClass::HARD_OBSTACLE;
     }
   }
@@ -1662,16 +1865,19 @@ void ClearanceGrid::classify(
   // Export classified cells
   last_stats_ = ClassifyStats{};
   classified_cells_.reserve(active_cols.size());
+  const double wall_z_max_off =
+    std::max(0.32, params_.robot_height_low + params_.clearance_margin_low);
   for (const Column * col : active_cols) {
     if (col->classification == CellClass::UNKNOWN) {
       continue;
     }
+    const double cell_x = (static_cast<double>(col->world_ix) + 0.5) * res;
+    const double cell_y = (static_cast<double>(col->world_iy) + 0.5) * res;
     if (col->classification == CellClass::HARD_OBSTACLE) {
       last_stats_.total_hard++;
-      const double d = std::hypot(
-        (static_cast<double>(col->world_ix) + 0.5) * res - robot_x_,
-        (static_cast<double>(col->world_iy) + 0.5) * res - robot_y_);
-      if (d <= 4.0) {
+      const double edx = cell_x - robot_x_;
+      const double edy = cell_y - robot_y_;
+      if (edx * edx + edy * edy <= 16.0) {
         last_stats_.near_hard++;
       } else {
         last_stats_.far_hard++;
@@ -1694,8 +1900,8 @@ void ClearanceGrid::classify(
     ClassifiedCell out;
     out.world_ix = col->world_ix;
     out.world_iy = col->world_iy;
-    out.x = (static_cast<double>(col->world_ix) + 0.5) * res;
-    out.y = (static_cast<double>(col->world_iy) + 0.5) * res;
+    out.x = cell_x;
+    out.y = cell_y;
     // For HARD_OBSTACLE cells, export the exact XY centroid of chassis-band obstacle points
     // ([floor_z + 0.06, floor_z + h_req_low]) so neither voxel quantization nor overhead beams
     // inside jamb cells shrink narrow 0.795 m competition tunnels inward in /map or wall fitting!
@@ -1714,7 +1920,7 @@ void ClearanceGrid::classify(
         ? std::min(col->surface_z, col->bins.front().min_z)
         : col->bins.front().min_z;
       const double wall_z_thresh = floor_z + 0.06;
-      const double wall_z_max = floor_z + std::max(0.32, params_.robot_height_low + params_.clearance_margin_low);
+      const double wall_z_max = floor_z + wall_z_max_off;
       for (const auto & b : col->bins) {
         latest_bin_stamp = std::max(latest_bin_stamp, b.last_stamp);
         all_sx += b.sum_x;

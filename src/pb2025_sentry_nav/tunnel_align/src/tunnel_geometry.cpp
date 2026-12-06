@@ -15,9 +15,10 @@
 #include "tunnel_align/tunnel_geometry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
-#include <map>
+#include <utility>
 
 namespace tunnel_align
 {
@@ -27,19 +28,24 @@ namespace
 
 constexpr double kPi = 3.14159265358979323846;
 
-double computeMedian(std::vector<double> values)
+double computeMedianInPlace(double * values, size_t n)
 {
-  if (values.empty()) {
+  if (n == 0) {
     return 0.0;
   }
-  const size_t mid = values.size() / 2;
-  std::nth_element(values.begin(), values.begin() + static_cast<long>(mid), values.end());
+  const size_t mid = n / 2;
+  std::nth_element(values, values + static_cast<long>(mid), values + static_cast<long>(n));
   double med = values[mid];
-  if (values.size() % 2 == 0) {
-    auto max_it = std::max_element(values.begin(), values.begin() + static_cast<long>(mid));
+  if (n % 2 == 0) {
+    auto max_it = std::max_element(values, values + static_cast<long>(mid));
     med = 0.5 * (med + *max_it);
   }
   return med;
+}
+
+double computeMedianInPlace(std::vector<double> & values)
+{
+  return computeMedianInPlace(values.data(), values.size());
 }
 
 }  // namespace
@@ -102,9 +108,30 @@ double computeTunnelAlignAngleDeg(
 namespace
 {
 
-TunnelEstimate evaluateSingleHeading(
-  const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double seed_heading_rad,
-  const TunnelEstimatorParams & params, double & out_quality, bool require_forward_walls)
+struct SliceEdge
+{
+  bool has_left = false;
+  bool has_right = false;
+  Point2D left_pt;
+  Point2D right_pt;
+};
+
+struct HeadingEvalScratch
+{
+  std::vector<SliceEdge> slices_heap;
+  std::vector<Point2D> raw_left;
+  std::vector<Point2D> raw_right;
+  std::vector<double> left_ys;
+  std::vector<double> right_ys;
+  std::vector<Point2D> left_inliers;
+  std::vector<Point2D> right_inliers;
+};
+
+/// Evaluate candidate heading against pre-centered finite relative points `rel_pts` (p - anchor).
+TunnelEstimate evaluateSingleHeadingRel(
+  const std::vector<Point2D> & rel_pts, double seed_heading_rad,
+  const TunnelEstimatorParams & params, double & out_quality, bool require_forward_walls,
+  HeadingEvalScratch & scratch)
 {
   out_quality = -1.0;
   TunnelEstimate est;
@@ -114,59 +141,72 @@ TunnelEstimate evaluateSingleHeading(
   const double sh = std::sin(seed_heading_rad);
   const double slice_len = std::max(params.slice_length, 0.05);
 
-  struct SliceEdge
-  {
-    bool has_left = false;
-    Point2D left_pt;
-    bool has_right = false;
-    Point2D right_pt;
-  };
+  const int min_bin = static_cast<int>(std::floor(params.roi_min_x / slice_len));
+  const int max_bin = static_cast<int>(std::floor(params.roi_max_x / slice_len));
+  const int n_bins = (max_bin >= min_bin) ? (max_bin - min_bin + 1) : 0;
 
-  std::map<int, SliceEdge> slices;
+  constexpr int kStackBins = 64;
+  SliceEdge slices_stack[kStackBins];
+  SliceEdge * slices = nullptr;
+  if (n_bins > 0 && n_bins <= kStackBins) {
+    slices = slices_stack;
+  } else if (n_bins > kStackBins) {
+    scratch.slices_heap.assign(static_cast<size_t>(n_bins), SliceEdge{});
+    slices = scratch.slices_heap.data();
+  }
+
   int front_hits = 0;
   int spin_hits = 0;
+  int left_cnt = 0;
+  int right_cnt = 0;
 
-  for (const auto & p : obstacle_pts) {
-    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
-      continue;
-    }
-    const double dx = p.x - anchor.x;
-    const double dy = p.y - anchor.y;
-    const double lx = dx * ch + dy * sh;
-    const double ly = -dx * sh + dy * ch;
+  for (const auto & d : rel_pts) {
+    const double lx = d.x * ch + d.y * sh;
+    const double ly = -d.x * sh + d.y * ch;
+    const double abs_y = std::abs(ly);
 
     if (
       lx >= params.front_obstacle_min_x && lx <= params.front_obstacle_check_dist &&
-      std::abs(ly) <= params.front_obstacle_half_width)
+      abs_y <= params.front_obstacle_half_width)
     {
       front_hits++;
     }
 
     if (
       std::abs(lx) <= params.spin_clear_half_length &&
-      std::abs(ly) <= params.spin_clear_half_width)
+      abs_y <= params.spin_clear_half_width)
     {
       spin_hits++;
     }
 
-    if (lx < params.roi_min_x || lx > params.roi_max_x) {
+    if (lx < params.roi_min_x || lx > params.roi_max_x || n_bins <= 0) {
       continue;
     }
-    const double abs_y = std::abs(ly);
     if (abs_y < params.min_half_width || abs_y > params.max_half_width) {
       continue;
     }
 
-    const int bin = static_cast<int>(std::floor(lx / slice_len));
-    auto & edge = slices[bin];
+    int bi = static_cast<int>(std::floor(lx / slice_len)) - min_bin;
+    if (bi < 0) {
+      bi = 0;
+    } else if (bi >= n_bins) {
+      bi = n_bins - 1;
+    }
+    SliceEdge & edge = slices[bi];
     if (ly > 0.0) {
-      if (!edge.has_left || ly < edge.left_pt.y) {
+      if (!edge.has_left) {
         edge.has_left = true;
+        edge.left_pt = {lx, ly};
+        left_cnt++;
+      } else if (ly < edge.left_pt.y) {
         edge.left_pt = {lx, ly};
       }
     } else {
-      if (!edge.has_right || ly > edge.right_pt.y) {
+      if (!edge.has_right) {
         edge.has_right = true;
+        edge.right_pt = {lx, ly};
+        right_cnt++;
+      } else if (ly > edge.right_pt.y) {
         edge.right_pt = {lx, ly};
       }
     }
@@ -176,99 +216,118 @@ TunnelEstimate evaluateSingleHeading(
   est.spin_zone_points = spin_hits;
   est.spin_zone_blocked = (spin_hits >= params.spin_clear_min_points);
 
-  std::vector<Point2D> raw_left;
-  std::vector<Point2D> raw_right;
-  std::vector<double> left_ys;
-  std::vector<double> right_ys;
-  for (const auto & kv : slices) {
-    if (kv.second.has_left) {
-      raw_left.push_back(kv.second.left_pt);
-      left_ys.push_back(kv.second.left_pt.y);
-    }
-    if (kv.second.has_right) {
-      raw_right.push_back(kv.second.right_pt);
-      right_ys.push_back(kv.second.right_pt.y);
-    }
-  }
-
-  if (
-    static_cast<int>(raw_left.size()) < params.min_slices_per_side ||
-    static_cast<int>(raw_right.size()) < params.min_slices_per_side)
-  {
+  if (left_cnt < params.min_slices_per_side || right_cnt < params.min_slices_per_side) {
     return est;
   }
 
-  const double med_left_y = computeMedian(left_ys);
-  const double med_right_y = computeMedian(right_ys);
+  Point2D stack_raw_l[kStackBins];
+  Point2D stack_raw_r[kStackBins];
+  double stack_ly[kStackBins];
+  double stack_ry[kStackBins];
+  Point2D stack_inl_l[kStackBins];
+  Point2D stack_inl_r[kStackBins];
 
-  std::vector<Point2D> left_inliers;
-  std::vector<Point2D> right_inliers;
-  for (const auto & p : raw_left) {
-    if (std::abs(p.y - med_left_y) <= params.wall_inlier_band) {
-      left_inliers.push_back(p);
+  Point2D * raw_left = stack_raw_l;
+  Point2D * raw_right = stack_raw_r;
+  double * left_ys = stack_ly;
+  double * right_ys = stack_ry;
+  Point2D * left_inliers = stack_inl_l;
+  Point2D * right_inliers = stack_inl_r;
+  if (n_bins > kStackBins) {
+    scratch.raw_left.resize(static_cast<size_t>(left_cnt));
+    scratch.raw_right.resize(static_cast<size_t>(right_cnt));
+    scratch.left_ys.resize(static_cast<size_t>(left_cnt));
+    scratch.right_ys.resize(static_cast<size_t>(right_cnt));
+    scratch.left_inliers.resize(static_cast<size_t>(left_cnt));
+    scratch.right_inliers.resize(static_cast<size_t>(right_cnt));
+    raw_left = scratch.raw_left.data();
+    raw_right = scratch.raw_right.data();
+    left_ys = scratch.left_ys.data();
+    right_ys = scratch.right_ys.data();
+    left_inliers = scratch.left_inliers.data();
+    right_inliers = scratch.right_inliers.data();
+  }
+
+  size_t nl = 0;
+  size_t nr = 0;
+  for (int bi = 0; bi < n_bins; ++bi) {
+    const SliceEdge & e = slices[bi];
+    if (e.has_left) {
+      raw_left[nl] = e.left_pt;
+      left_ys[nl] = e.left_pt.y;
+      ++nl;
+    }
+    if (e.has_right) {
+      raw_right[nr] = e.right_pt;
+      right_ys[nr] = e.right_pt.y;
+      ++nr;
     }
   }
-  for (const auto & p : raw_right) {
+
+  const double med_left_y = computeMedianInPlace(left_ys, nl);
+  const double med_right_y = computeMedianInPlace(right_ys, nr);
+
+  size_t nil = 0;
+  size_t nir = 0;
+  int fwd_left = 0;
+  int fwd_right = 0;
+  Point2D mean_l{0.0, 0.0};
+  Point2D mean_r{0.0, 0.0};
+  for (size_t i = 0; i < nl; ++i) {
+    const Point2D & p = raw_left[i];
+    if (std::abs(p.y - med_left_y) <= params.wall_inlier_band) {
+      left_inliers[nil++] = p;
+      mean_l.x += p.x;
+      mean_l.y += p.y;
+      if (p.x > 0.0) {
+        fwd_left++;
+      }
+    }
+  }
+  for (size_t i = 0; i < nr; ++i) {
+    const Point2D & p = raw_right[i];
     if (std::abs(p.y - med_right_y) <= params.wall_inlier_band) {
-      right_inliers.push_back(p);
+      right_inliers[nir++] = p;
+      mean_r.x += p.x;
+      mean_r.y += p.y;
+      if (p.x > 0.0) {
+        fwd_right++;
+      }
     }
   }
 
   if (
-    static_cast<int>(left_inliers.size()) < params.min_slices_per_side ||
-    static_cast<int>(right_inliers.size()) < params.min_slices_per_side)
+    static_cast<int>(nil) < params.min_slices_per_side ||
+    static_cast<int>(nir) < params.min_slices_per_side)
   {
     return est;
   }
 
   // Require meaningful wall support ahead of the robot so 360-deg search picks the direction
   // leading INTO the tunnel rather than away from it into an open room.
-  int fwd_left = 0;
-  int fwd_right = 0;
-  for (const auto & p : left_inliers) {
-    if (p.x > 0.0) {
-      fwd_left++;
-    }
-  }
-  for (const auto & p : right_inliers) {
-    if (p.x > 0.0) {
-      fwd_right++;
-    }
-  }
   const int min_fwd = std::max(1, params.min_slices_per_side - 1);
   if (require_forward_walls && (fwd_left < min_fwd || fwd_right < min_fwd)) {
     return est;
   }
 
-  Point2D mean_l{0.0, 0.0};
-  for (const auto & p : left_inliers) {
-    mean_l.x += p.x;
-    mean_l.y += p.y;
-  }
-  mean_l.x /= static_cast<double>(left_inliers.size());
-  mean_l.y /= static_cast<double>(left_inliers.size());
-
-  Point2D mean_r{0.0, 0.0};
-  for (const auto & p : right_inliers) {
-    mean_r.x += p.x;
-    mean_r.y += p.y;
-  }
-  mean_r.x /= static_cast<double>(right_inliers.size());
-  mean_r.y /= static_cast<double>(right_inliers.size());
+  mean_l.x /= static_cast<double>(nil);
+  mean_l.y /= static_cast<double>(nil);
+  mean_r.x /= static_cast<double>(nir);
+  mean_r.y /= static_cast<double>(nir);
 
   double cxx = 0.0;
   double cxy = 0.0;
   double cyy = 0.0;
-  for (const auto & p : left_inliers) {
-    const double dx = p.x - mean_l.x;
-    const double dy = p.y - mean_l.y;
+  for (size_t i = 0; i < nil; ++i) {
+    const double dx = left_inliers[i].x - mean_l.x;
+    const double dy = left_inliers[i].y - mean_l.y;
     cxx += dx * dx;
     cxy += dx * dy;
     cyy += dy * dy;
   }
-  for (const auto & p : right_inliers) {
-    const double dx = p.x - mean_r.x;
-    const double dy = p.y - mean_r.y;
+  for (size_t i = 0; i < nir; ++i) {
+    const double dx = right_inliers[i].x - mean_r.x;
+    const double dy = right_inliers[i].y - mean_r.y;
     cxx += dx * dx;
     cxy += dx * dy;
     cyy += dy * dy;
@@ -276,7 +335,7 @@ TunnelEstimate evaluateSingleHeading(
 
   const double trace = cxx + cyy;
   const double diff = cxx - cyy;
-  const double disc = std::hypot(diff, 2.0 * cxy);
+  const double disc = std::sqrt(diff * diff + 4.0 * cxy * cxy);
   const double lambda_max = 0.5 * (trace + disc);
   const double lambda_min = std::max(0.0, 0.5 * (trace - disc));
   if (lambda_max < 1e-4) {
@@ -295,8 +354,10 @@ TunnelEstimate evaluateSingleHeading(
     return est;
   }
 
-  const double nx = -std::sin(delta_rad);
-  const double ny = std::cos(delta_rad);
+  const double cd = std::cos(delta_rad);
+  const double sd = std::sin(delta_rad);
+  const double nx = -sd;
+  const double ny = cd;
   const double left_dist = nx * mean_l.x + ny * mean_l.y;
   const double right_dist = -(nx * mean_r.x + ny * mean_r.y);
   const double corridor_width = left_dist + right_dist;
@@ -310,8 +371,6 @@ TunnelEstimate evaluateSingleHeading(
 
   // Layer 1 anti-false-positive invariants: verify EACH side independently in the refined axis frame
   // so an L-shaped room corner (one long wall + 3 tilted perpendicular wall fragments) can never pass.
-  const double cd = std::cos(delta_rad);
-  const double sd = std::sin(delta_rad);
   struct SideStats
   {
     double min_u = 0.0;
@@ -321,32 +380,36 @@ TunnelEstimate evaluateSingleHeading(
     double angle_diff_deg = 90.0;
     bool ok = false;
   };
-  auto analyzeSide = [&](const std::vector<Point2D> & side_pts) -> SideStats {
+  auto analyzeSide = [&](const Point2D * side_pts, size_t n_pts) -> SideStats {
     SideStats s;
-    if (side_pts.size() < 2) {
+    if (n_pts < 2) {
       return s;
     }
     s.min_u = std::numeric_limits<double>::infinity();
     s.max_u = -std::numeric_limits<double>::infinity();
     double sum_u = 0.0;
     double sum_w = 0.0;
-    for (const auto & p : side_pts) {
-      const double u = p.x * cd + p.y * sd;
-      const double w = -p.x * sd + p.y * cd;
-      s.min_u = std::min(s.min_u, u);
-      s.max_u = std::max(s.max_u, u);
+    for (size_t i = 0; i < n_pts; ++i) {
+      const double u = side_pts[i].x * cd + side_pts[i].y * sd;
+      const double w = -side_pts[i].x * sd + side_pts[i].y * cd;
+      if (u < s.min_u) {
+        s.min_u = u;
+      }
+      if (u > s.max_u) {
+        s.max_u = u;
+      }
       sum_u += u;
       sum_w += w;
     }
-    const double inv_n = 1.0 / static_cast<double>(side_pts.size());
+    const double inv_n = 1.0 / static_cast<double>(n_pts);
     const double mu = sum_u * inv_n;
     const double mw = sum_w * inv_n;
     double suu = 0.0;
     double suw = 0.0;
     double sww = 0.0;
-    for (const auto & p : side_pts) {
-      const double du = (p.x * cd + p.y * sd) - mu;
-      const double dw = (-p.x * sd + p.y * cd) - mw;
+    for (size_t i = 0; i < n_pts; ++i) {
+      const double du = (side_pts[i].x * cd + side_pts[i].y * sd) - mu;
+      const double dw = (-side_pts[i].x * sd + side_pts[i].y * cd) - mw;
       suu += du * du;
       suw += du * dw;
       sww += dw * dw;
@@ -362,8 +425,8 @@ TunnelEstimate evaluateSingleHeading(
     return s;
   };
 
-  const SideStats left_stats = analyzeSide(left_inliers);
-  const SideStats right_stats = analyzeSide(right_inliers);
+  const SideStats left_stats = analyzeSide(left_inliers, nil);
+  const SideStats right_stats = analyzeSide(right_inliers, nir);
   const double req_wall_len =
     require_forward_walls ? params.min_wall_length : std::min(params.min_wall_length, 0.30);
   const double req_overlap =
@@ -396,18 +459,17 @@ TunnelEstimate evaluateSingleHeading(
       int interior_hits = 0;
       double min_int_w = std::numeric_limits<double>::infinity();
       double max_int_w = -std::numeric_limits<double>::infinity();
-      for (const auto & p : obstacle_pts) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
-          continue;
-        }
-        const double dx = p.x - anchor.x;
-        const double dy = p.y - anchor.y;
-        const double u = dx * cr + dy * sr;
-        const double w = -dx * sr + dy * cr;
+      for (const auto & d : rel_pts) {
+        const double u = d.x * cr + d.y * sr;
+        const double w = -d.x * sr + d.y * cr;
         if (u >= overlap_min_u && u <= overlap_max_u && w >= w_lo && w <= w_hi) {
           interior_hits++;
-          min_int_w = std::min(min_int_w, w);
-          max_int_w = std::max(max_int_w, w);
+          if (w < min_int_w) {
+            min_int_w = w;
+          }
+          if (w > max_int_w) {
+            max_int_w = w;
+          }
         }
       }
       if (
@@ -426,8 +488,8 @@ TunnelEstimate evaluateSingleHeading(
   est.corridor_width_m = corridor_width;
   est.bilateral_overlap_m = overlap_u;
   est.lateral_offset_m = 0.5 * (right_dist - left_dist);
-  est.left_inliers = static_cast<int>(left_inliers.size());
-  est.right_inliers = static_cast<int>(right_inliers.size());
+  est.left_inliers = static_cast<int>(nil);
+  est.right_inliers = static_cast<int>(nir);
 
   // Quality favors strong bilateral overlap, forward coverage, and tight linear fit.
   const double n_fwd = static_cast<double>(fwd_left + fwd_right);
@@ -438,12 +500,59 @@ TunnelEstimate evaluateSingleHeading(
   return est;
 }
 
-}  // namespace
-
-TunnelEstimate estimateTunnelFromWalls(
-  const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double path_heading_rad,
-  const TunnelEstimatorParams & params, bool full_angle_search)
+double computeEstimatorMaxRadiusSq(const TunnelEstimatorParams & params)
 {
+  const double roi_x = std::max(std::abs(params.roi_min_x), std::abs(params.roi_max_x));
+  const double rx_max = std::max({
+    roi_x,
+    std::abs(params.front_obstacle_min_x),
+    std::abs(params.front_obstacle_check_dist),
+    std::abs(params.spin_clear_half_length)});
+  const double ry_max = std::max({
+    std::abs(params.max_half_width),
+    std::abs(params.front_obstacle_half_width),
+    std::abs(params.spin_clear_half_width)});
+  // Conservative bound covering interior check after up to +/-20 deg refinement rotation
+  const double max_u = roi_x * 0.94 + std::abs(params.max_half_width) * 0.35;
+  const double r2_box = rx_max * rx_max + ry_max * ry_max;
+  const double r2_int = max_u * max_u + params.max_half_width * params.max_half_width;
+  return std::max(r2_box, r2_int) + 1e-3;
+}
+
+void filterRelativePoints(
+  const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double max_r2,
+  std::vector<Point2D> & out_rel)
+{
+  out_rel.clear();
+  for (const auto & p : obstacle_pts) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      continue;
+    }
+    const double dx = p.x - anchor.x;
+    const double dy = p.y - anchor.y;
+    if (dx * dx + dy * dy <= max_r2) {
+      out_rel.push_back({dx, dy});
+    }
+  }
+}
+
+TunnelEstimate estimateTunnelFromWallsWithScratch(
+  const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double path_heading_rad,
+  const TunnelEstimatorParams & params, bool full_angle_search,
+  std::vector<Point2D> & rel_pts, HeadingEvalScratch & scratch)
+{
+  const double max_r2 = computeEstimatorMaxRadiusSq(params);
+  filterRelativePoints(obstacle_pts, anchor, max_r2, rel_pts);
+
+  TunnelEstimate best;
+  best.axis_heading_rad = normalizeAngleRad(path_heading_rad);
+  if (rel_pts.empty()) {
+    best.front_blocked = (0 >= params.front_obstacle_min_points);
+    best.spin_zone_points = 0;
+    best.spin_zone_blocked = (0 >= params.spin_clear_min_points);
+    return best;
+  }
+
   // Coarse-to-fine search handles oblique approaches and full 360-deg tunnel discovery
   // (e.g. tunnel located directly behind a world-stabilized gimbal at 180 deg).
   const double search_half_deg =
@@ -451,8 +560,6 @@ TunnelEstimate estimateTunnelFromWalls(
   const double step_deg = 10.0;
 
   double best_quality = -1.0;
-  TunnelEstimate best;
-  best.axis_heading_rad = normalizeAngleRad(path_heading_rad);
 
   auto tryAcceptCandidate = [&](const TunnelEstimate & cand) {
     if (!cand.valid) {
@@ -462,7 +569,7 @@ TunnelEstimate estimateTunnelFromWalls(
     // Prevents a tilted coarse seed (e.g. 70 deg) from passing an L-corner that collapses at 90 deg.
     double q_ref = -1.0;
     const TunnelEstimate refined =
-      evaluateSingleHeading(obstacle_pts, anchor, cand.axis_heading_rad, params, q_ref, true);
+      evaluateSingleHeadingRel(rel_pts, cand.axis_heading_rad, params, q_ref, true, scratch);
     if (!refined.valid) {
       return;
     }
@@ -484,10 +591,14 @@ TunnelEstimate estimateTunnelFromWalls(
   // Check front safety along path_heading_rad as fallback
   double q0 = -1.0;
   const TunnelEstimate direct =
-    evaluateSingleHeading(obstacle_pts, anchor, path_heading_rad, params, q0, true);
+    evaluateSingleHeadingRel(rel_pts, path_heading_rad, params, q0, true, scratch);
   best.front_blocked = direct.front_blocked;
   best.spin_zone_blocked = direct.spin_zone_blocked;
   best.spin_zone_points = direct.spin_zone_points;
+
+  if (static_cast<int>(rel_pts.size()) < 2 * params.min_slices_per_side) {
+    return best;
+  }
   tryAcceptCandidate(direct);
 
   const int n_steps = static_cast<int>(std::ceil(search_half_deg / step_deg));
@@ -502,21 +613,38 @@ TunnelEstimate estimateTunnelFromWalls(
     const double cand_rad = normalizeAngleRad(path_heading_rad + offset_deg * kPi / 180.0);
     double q = -1.0;
     const TunnelEstimate cand =
-      evaluateSingleHeading(obstacle_pts, anchor, cand_rad, params, q, true);
+      evaluateSingleHeadingRel(rel_pts, cand_rad, params, q, true, scratch);
     tryAcceptCandidate(cand);
   }
 
   return best;
 }
 
+}  // namespace
+
+TunnelEstimate estimateTunnelFromWalls(
+  const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double path_heading_rad,
+  const TunnelEstimatorParams & params, bool full_angle_search)
+{
+  std::vector<Point2D> rel_pts;
+  rel_pts.reserve(std::min<size_t>(obstacle_pts.size(), 256));
+  HeadingEvalScratch scratch;
+  return estimateTunnelFromWallsWithScratch(
+    obstacle_pts, anchor, path_heading_rad, params, full_angle_search, rel_pts, scratch);
+}
+
 TunnelEstimate evaluateTunnelAtLockedHeading(
   const std::vector<Point2D> & obstacle_pts, const Point2D & anchor, double locked_heading_rad,
   const TunnelEstimatorParams & params)
 {
+  std::vector<Point2D> rel_pts;
+  rel_pts.reserve(std::min<size_t>(obstacle_pts.size(), 256));
+  filterRelativePoints(obstacle_pts, anchor, computeEstimatorMaxRadiusSq(params), rel_pts);
+  HeadingEvalScratch scratch;
   double q = -1.0;
   // During locked-heading TRAVERSE, keep bilateral wall tracking alive using side/rear tunnel walls
   // (require_forward_walls = false) so Point-LIO's forward blind sphere never triggers premature exit.
-  return evaluateSingleHeading(obstacle_pts, anchor, locked_heading_rad, params, q, false);
+  return evaluateSingleHeadingRel(rel_pts, locked_heading_rad, params, q, false, scratch);
 }
 
 bool isFrontPathBlocked(
@@ -561,32 +689,81 @@ DoorwayEstimate detectDoorwayOpening(
   const double u_min = std::max(0.15, params.doorway_min_wall_dist);
   const double u_max = std::max(u_min + 0.5, params.doorway_max_wall_dist);
   const double hist_res = 0.08;
+  const double inv_hist_res = 1.0 / hist_res;
   const int n_bins = static_cast<int>(std::ceil((u_max - u_min) / hist_res)) + 1;
   const double max_v_extent = u_max + 0.5;
+  const double max_u_wall = u_max + params.doorway_wall_band_m;
+  const double wall_r2 = max_u_wall * max_u_wall + max_v_extent * max_v_extent + 1e-3;
+  const double max_u_depth = u_max + std::max(0.16, params.doorway_depth_max_behind);
+  const double max_v_depth = max_v_extent + 0.5 * params.max_corridor_width + 0.25;
+  const double depth_r2 = std::max(wall_r2, max_u_depth * max_u_depth + max_v_depth * max_v_depth + 1e-3);
+
+  std::vector<Point2D> rel_wall;
+  std::vector<Point2D> rel_depth;
+  rel_wall.reserve(obstacle_pts.size());
+  rel_depth.reserve(obstacle_pts.size());
+  for (const auto & p : obstacle_pts) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      continue;
+    }
+    const double dx = p.x - anchor.x;
+    const double dy = p.y - anchor.y;
+    const double r2 = dx * dx + dy * dy;
+    if (r2 <= depth_r2) {
+      rel_depth.push_back({dx, dy});
+      if (r2 <= wall_r2) {
+        rel_wall.push_back({dx, dy});
+      }
+    }
+  }
+  if (rel_wall.size() < 12) {
+    return best;
+  }
+
+  static const auto kAngleTable = []() {
+    std::array<std::array<double, 3>, 72> tbl{};
+    for (int i = 0; i < 72; ++i) {
+      const double th = static_cast<double>(-180 + i * 5) * kPi / 180.0;
+      tbl[static_cast<size_t>(i)] = {th, std::cos(th), std::sin(th)};
+    }
+    return tbl;
+  }();
 
   std::vector<Point2D> proj;
-  proj.reserve(obstacle_pts.size());
+  proj.reserve(rel_wall.size());
   std::vector<int> hist(static_cast<size_t>(n_bins), 0);
+  std::vector<std::pair<int, int>> peaks;
+  peaks.reserve(static_cast<size_t>(n_bins));
+  std::vector<int> chosen_bins;
+  chosen_bins.reserve(3);
+  std::vector<double> band_us;
+  band_us.reserve(128);
+  std::vector<Point2D> wall_band;
+  wall_band.reserve(128);
 
-  for (int deg = -180; deg < 180; deg += 5) {
-    const double theta = static_cast<double>(deg) * kPi / 180.0;
-    const double ct = std::cos(theta);
-    const double st = std::sin(theta);
+  const double u_proj_lo = u_min - params.doorway_wall_band_m;
+  const double u_proj_hi = u_max + params.doorway_wall_band_m;
+
+  for (const auto & ang : kAngleTable) {
+    const double theta = ang[0];
+    const double ct = ang[1];
+    const double st = ang[2];
 
     proj.clear();
     std::fill(hist.begin(), hist.end(), 0);
 
-    for (const auto & p : obstacle_pts) {
-      if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+    for (const auto & d : rel_wall) {
+      const double u = d.x * ct + d.y * st;
+      if (u < u_proj_lo || u > u_proj_hi) {
         continue;
       }
-      const double dx = p.x - anchor.x;
-      const double dy = p.y - anchor.y;
-      const double u = dx * ct + dy * st;
-      const double v = -dx * st + dy * ct;
+      const double v = -d.x * st + d.y * ct;
+      if (std::abs(v) > max_v_extent) {
+        continue;
+      }
       proj.push_back({u, v});
-      if (u >= u_min && u <= u_max && std::abs(v) <= max_v_extent) {
-        const int b = static_cast<int>(std::floor((u - u_min) / hist_res));
+      if (u >= u_min && u <= u_max) {
+        const int b = static_cast<int>(std::floor((u - u_min) * inv_hist_res));
         if (b >= 0 && b < n_bins) {
           hist[static_cast<size_t>(b)]++;
         }
@@ -594,7 +771,7 @@ DoorwayEstimate detectDoorwayOpening(
     }
 
     // Find up to 3 strongest separated wall-plane peaks along normal direction `theta`
-    std::vector<std::pair<int, int>> peaks;
+    peaks.clear();
     for (int b = 0; b < n_bins; ++b) {
       int sum3 = hist[static_cast<size_t>(b)];
       if (b > 0) {
@@ -607,11 +784,14 @@ DoorwayEstimate detectDoorwayOpening(
         peaks.push_back({sum3, b});
       }
     }
+    if (peaks.empty()) {
+      continue;
+    }
     std::sort(
       peaks.begin(), peaks.end(),
       [](const auto & a, const auto & b) { return a.first > b.first; });
 
-    std::vector<int> chosen_bins;
+    chosen_bins.clear();
     for (const auto & pk : peaks) {
       bool far_enough = true;
       for (int prev : chosen_bins) {
@@ -630,10 +810,10 @@ DoorwayEstimate detectDoorwayOpening(
 
     for (int bin : chosen_bins) {
       const double u_peak = u_min + (static_cast<double>(bin) + 0.5) * hist_res;
-      std::vector<double> band_us;
-      std::vector<Point2D> wall_band;
+      band_us.clear();
+      wall_band.clear();
       for (const auto & uv : proj) {
-        if (std::abs(uv.x - u_peak) <= params.doorway_wall_band_m && std::abs(uv.y) <= max_v_extent) {
+        if (std::abs(uv.x - u_peak) <= params.doorway_wall_band_m) {
           band_us.push_back(uv.x);
           wall_band.push_back(uv);
         }
@@ -642,7 +822,7 @@ DoorwayEstimate detectDoorwayOpening(
         continue;
       }
 
-      const double u_wall = computeMedian(band_us);
+      const double u_wall = computeMedianInPlace(band_us);
       wall_band.erase(
         std::remove_if(
           wall_band.begin(), wall_band.end(),
@@ -774,14 +954,9 @@ DoorwayEstimate detectDoorwayOpening(
         const double clear_half = std::max(0.05, half_open - 0.08);
         const double depth_v_band = half_open + 0.16;
 
-        for (const auto & p : obstacle_pts) {
-          if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
-            continue;
-          }
-          const double dx = p.x - anchor.x;
-          const double dy = p.y - anchor.y;
-          const double u = dx * cr + dy * sr;
-          const double v = -dx * sr + dy * cr;
+        for (const auto & d : rel_depth) {
+          const double u = d.x * cr + d.y * sr;
+          const double v = -d.x * sr + d.y * cr;
           const double dv = std::abs(v - v_ref);
 
           if (std::abs(u - u_ref) <= 0.16 && dv <= clear_half) {
@@ -793,8 +968,12 @@ DoorwayEstimate detectDoorwayOpening(
             dv <= depth_v_band)
           {
             depth_pts++;
-            min_depth_u = std::min(min_depth_u, u);
-            max_depth_u = std::max(max_depth_u, u);
+            if (u < min_depth_u) {
+              min_depth_u = u;
+            }
+            if (u > max_depth_u) {
+              max_depth_u = u;
+            }
           }
         }
 
@@ -921,6 +1100,39 @@ PathTunnelTrigger detectTunnelAlongPath(
   Point2D first_lc_pt{0.0, 0.0};
   const double step = std::max(0.08, trig_params.sample_step_m);
 
+  // Pre-filter obstacle_pts once against the padded AABB of the lookahead path segment
+  std::vector<Point2D> corridor_obs;
+  std::vector<Point2D> rel_scratch;
+  HeadingEvalScratch eval_scratch;
+  if (trig_params.trigger_by_narrow_walls && !obstacle_pts.empty()) {
+    double min_px = std::numeric_limits<double>::infinity();
+    double max_px = -std::numeric_limits<double>::infinity();
+    double min_py = std::numeric_limits<double>::infinity();
+    double max_py = -std::numeric_limits<double>::infinity();
+    for (size_t i = idx0; i < path_odom.size(); ++i) {
+      const auto & v = path_odom[i];
+      if (v.x < min_px) min_px = v.x;
+      if (v.x > max_px) max_px = v.x;
+      if (v.y < min_py) min_py = v.y;
+      if (v.y > max_py) max_py = v.y;
+      if (cum_s[i] >= max_s) {
+        break;
+      }
+    }
+    const double pad = std::sqrt(computeEstimatorMaxRadiusSq(p_local)) + 0.05;
+    min_px -= pad; max_px += pad;
+    min_py -= pad; max_py += pad;
+    corridor_obs.reserve(std::min<size_t>(obstacle_pts.size(), 256));
+    for (const auto & p : obstacle_pts) {
+      if (std::isfinite(p.x) && std::isfinite(p.y) &&
+          p.x >= min_px && p.x <= max_px && p.y >= min_py && p.y <= max_py)
+      {
+        corridor_obs.push_back(p);
+      }
+    }
+    rel_scratch.reserve(corridor_obs.size());
+  }
+
   for (double s = trig_params.min_lookahead_m; s <= max_s + 1e-6; s += step) {
     Point2D pt;
     double th = 0.0;
@@ -937,8 +1149,11 @@ PathTunnelTrigger detectTunnelAlongPath(
       lc_hits++;
     }
 
-    if (trig_params.trigger_by_narrow_walls && !obstacle_pts.empty()) {
-      const TunnelEstimate est = estimateTunnelFromWalls(obstacle_pts, pt, th, p_local, false);
+    if (trig_params.trigger_by_narrow_walls &&
+        static_cast<int>(corridor_obs.size()) >= 2 * p_local.min_slices_per_side)
+    {
+      const TunnelEstimate est = estimateTunnelFromWallsWithScratch(
+        corridor_obs, pt, th, p_local, false, rel_scratch, eval_scratch);
       if (est.valid && est.corridor_width_m <= trig_params.max_narrow_corridor_width_m) {
         // Snap trigger_point_odom perpendicularly onto the exact fitted corridor centerline so
         // open-entry competition tunnels (no orthogonal front wall) stage dead-center!

@@ -179,39 +179,48 @@ private:
     double last_stamp = 0.0;
   };
 
+  struct VerticalCluster
+  {
+    double min_z = 0.0;
+    double max_z = 0.0;
+    uint32_t total_points = 0;
+  };
+
   struct Column
   {
+    // Hot neighbor-query fields packed into the first 52 bytes (single 64-byte cache line)
+    double surface_z = 0.0;
+    double last_ground_z = 0.0;
+    double last_ground_stamp = -1e9;
+    double cluster0_min_z = 0.0;
     int world_ix = 0;
     int world_iy = 0;
     bool initialized = false;
-    std::vector<ZBin> bins;
-    double low_clearance_latch_until = -1.0;
-    double latched_clearance_m = -1.0;
-    bool confirmed_low_clearance = false;
-    double last_ground_z = 0.0;
-    double last_ground_stamp = -1e9;
-    int consecutive_hard_frames = 0;
-    int consecutive_low_frames = 0;
-
-    // Transient per-classification fields
     bool active = false;
     bool has_ground = false;
     bool has_ground_memory = false;
     bool is_traversable_ground = false;
     bool is_step_obstacle = false;
-    uint8_t hard_reason = 0;  // 1=thick, 2=step_live, 3=step_mem, 4=elev_slab, 5=slope, 6=ovh_low, 7=far_ovh
     bool has_overhead = false;
     bool overhead_thick = false;
     bool cluster0_thick = false;
-    double cluster0_min_z = 0.0;
-    double surface_z = 0.0;
+    bool confirmed_low_clearance = false;
+    uint8_t hard_reason = 0;  // 1=thick, 2=step_live, 3=step_mem, 4=elev_slab, 5=slope, 6=ovh_low, 7=far_ovh
+    CellClass classification = CellClass::UNKNOWN;
+
+    // Colder per-column fields (Pass 1 / Pass 5 / Export)
+    std::vector<ZBin> bins;
+    double low_clearance_latch_until = -1.0;
+    double latched_clearance_m = -1.0;
     double overhead_min_z = 0.0;
     double slope_rad = 0.0;
-    CellClass classification = CellClass::UNKNOWN;
+    int consecutive_hard_frames = 0;
+    int consecutive_low_frames = 0;
   };
 
   int worldToGrid(double v) const;
   int wrapIndex(int idx) const;
+  static void resetColumnPreservingBins(Column & col, int world_ix, int world_iy);
   Column * getOrCreateColumn(int world_ix, int world_iy);
   const Column * findColumn(int world_ix, int world_iy) const;
   Column * findColumn(int world_ix, int world_iy);
@@ -219,7 +228,23 @@ private:
   ClearanceParams params_;
   int half_width_ = 0;
   int grid_width_ = 0;
+  int row_words_ = 0;
+  double inv_xy_res_ = 10.0;
+  double inv_z_res_ = 50.0;
+  double grid_radius_sq_ = 100.0;
+  double max_slope_rad_ = 0.5235987755982988;
+  double tan_max_slope_ = 0.5773502691896257;
+  double tan_min_vert_angle_ = 0.1227845609029046;
+  double tan_beam_pitch_step_ = 0.03492076949174773;
+  double dist_5x5_[5][5] = {};
+  double allowed_step_5x5_[5][5] = {};
+
   std::vector<Column> columns_;
+  std::vector<uint64_t> row_bits_;
+  std::vector<Column *> active_cols_buf_;
+  std::vector<Column *> to_clear_buf_;
+  std::vector<Column *> to_revert_lc_buf_;
+  std::vector<VerticalCluster> clusters_buf_;
   std::vector<ClassifiedCell> classified_cells_;
   ClassifyStats last_stats_;
 
@@ -231,6 +256,8 @@ private:
   double lidar_z_offset_ = -1.0;
   int center_ix_ = 0;
   int center_iy_ = 0;
+  int center_slot_x_ = 0;
+  int center_slot_y_ = 0;
 };
 
 }  // namespace voxel_clearance

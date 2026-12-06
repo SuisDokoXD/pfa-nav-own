@@ -15,12 +15,39 @@
 #include "ign_sim_pointcloud_tool/point_cloud_converter.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
 
 namespace ign_sim_pointcloud_tool
 {
+
+namespace
+{
+
+bool findFloat32XYZOffsets(
+  const sensor_msgs::msg::PointCloud2 & msg, uint32_t & ox, uint32_t & oy, uint32_t & oz)
+{
+  bool has_x = false, has_y = false, has_z = false;
+  for (const auto & f : msg.fields) {
+    if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) {
+      continue;
+    }
+    if (f.name == "x") {
+      ox = f.offset; has_x = true;
+    } else if (f.name == "y") {
+      oy = f.offset; has_y = true;
+    } else if (f.name == "z") {
+      oz = f.offset; has_z = true;
+    }
+  }
+  const uint32_t step = msg.point_step;
+  return has_x && has_y && has_z && !msg.is_bigendian &&
+         step >= 12U && ox + 4U <= step && oy + 4U <= step && oz + 4U <= step;
+}
+
+}  // namespace
 PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
 : rclcpp::Node("point_cloud_converter", options)
 {
@@ -86,37 +113,71 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
 
 void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg)
 {
-  pcl::PointCloud<pcl::PointXYZ>::Ptr original_pc(new pcl::PointCloud<pcl::PointXYZ>());
   pcl::PointCloud<PointXYZIRT>::Ptr converted_pc(new pcl::PointCloud<PointXYZIRT>());
-  pcl::fromROSMsg(*pc_msg, *original_pc);
-  converted_pc->points.reserve(original_pc->points.size());
+  const size_t n_pts = static_cast<size_t>(pc_msg->width) * static_cast<size_t>(pc_msg->height);
+  converted_pc->points.reserve(n_pts);
 
   const int h_scan = std::max(1, extra_horizon_scan_);
-  for (size_t point_id = 0; point_id < original_pc->points.size(); ++point_id) {
-    const auto & old_point = original_pc->points[point_id];
-    if (!std::isfinite(old_point.x) || !std::isfinite(old_point.y) || !std::isfinite(old_point.z)) {
-      continue;
-    }
+  const float dt_step = 0.1f / static_cast<float>(h_scan);
+  constexpr float kRadToDeg = 180.0f / static_cast<float>(M_PI);
+  const float ang_bottom_f = static_cast<float>(ang_bottom_);
+  const float inv_ang_res_y = 1.0f / static_cast<float>(ang_res_y_);
 
+  const auto & rot = tf_primary_from_extra_.linear();
+  const auto & tr = tf_primary_from_extra_.translation();
+  const float r00 = rot(0, 0), r01 = rot(0, 1), r02 = rot(0, 2), tx = tr.x();
+  const float r10 = rot(1, 0), r11 = rot(1, 1), r12 = rot(1, 2), ty = tr.y();
+  const float r20 = rot(2, 0), r21 = rot(2, 1), r22 = rot(2, 2), tz = tr.z();
+
+  auto pushPoint = [&](float ox, float oy, float oz, int col_id) {
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) {
+      return;
+    }
     // Compute ring in the secondary sensor's native frame BEFORE applying extrinsic tilt,
     // preserving downward -37 deg floor points that stabilize Point-LIO altitude & roll/pitch!
-    const float horiz = std::sqrt(old_point.x * old_point.x + old_point.y * old_point.y);
-    const float vertical_angle = std::atan2(old_point.z, horiz) * 180.0f / static_cast<float>(M_PI);
-    const int row_id = static_cast<int>((vertical_angle + ang_bottom_) / ang_res_y_);
+    const float horiz = std::sqrt(ox * ox + oy * oy);
+    const float vertical_angle = std::atan2(oz, horiz) * kRadToDeg;
+    const int row_id = static_cast<int>((vertical_angle + ang_bottom_f) * inv_ang_res_y);
     if (row_id < 0 || row_id >= n_scan_) {
-      continue;
+      return;
     }
-
-    const Eigen::Vector3f p_primary =
-      tf_primary_from_extra_ * Eigen::Vector3f(old_point.x, old_point.y, old_point.z);
     PointXYZIRT new_point;
-    new_point.x = p_primary.x();
-    new_point.y = p_primary.y();
-    new_point.z = p_primary.z();
+    new_point.x = r00 * ox + r01 * oy + r02 * oz + tx;
+    new_point.y = r10 * ox + r11 * oy + r12 * oz + ty;
+    new_point.z = r20 * ox + r21 * oy + r22 * oz + tz;
     new_point.intensity = 0.0f;
     new_point.ring = static_cast<uint16_t>(row_id);
-    new_point.time = ((point_id % h_scan) + 1) * 0.1f / static_cast<float>(h_scan);
+    new_point.time = static_cast<float>(col_id + 1) * dt_step;
     converted_pc->points.push_back(new_point);
+  };
+
+  uint32_t x_off = 0, y_off = 0, z_off = 0;
+  const size_t step = pc_msg->point_step;
+  int col_id = 0;
+  if (findFloat32XYZOffsets(*pc_msg, x_off, y_off, z_off) && pc_msg->data.size() >= n_pts * step) {
+    const uint8_t * ptr = pc_msg->data.data();
+    for (size_t point_id = 0; point_id < n_pts; ++point_id, ptr += step) {
+      const int cur_col = col_id;
+      if (++col_id == h_scan) {
+        col_id = 0;
+      }
+      float ox, oy, oz;
+      std::memcpy(&ox, ptr + x_off, sizeof(float));
+      std::memcpy(&oy, ptr + y_off, sizeof(float));
+      std::memcpy(&oz, ptr + z_off, sizeof(float));
+      pushPoint(ox, oy, oz, cur_col);
+    }
+  } else {
+    pcl::PointCloud<pcl::PointXYZ> original_pc;
+    pcl::fromROSMsg(*pc_msg, original_pc);
+    converted_pc->points.reserve(original_pc.points.size());
+    for (const auto & old_point : original_pc.points) {
+      const int cur_col = col_id;
+      if (++col_id == h_scan) {
+        col_id = 0;
+      }
+      pushPoint(old_point.x, old_point.y, old_point.z, cur_col);
+    }
   }
 
   pcl::PointCloud<PointXYZIRT>::Ptr merged_pc;
@@ -178,38 +239,62 @@ void PointCloudConverter::flushPendingPrimary()
 
 void PointCloudConverter::lidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg)
 {
-  pcl::PointCloud<pcl::PointXYZ>::Ptr original_pc(new pcl::PointCloud<pcl::PointXYZ>());
   pcl::PointCloud<PointXYZIRT>::Ptr converted_pc(new pcl::PointCloud<PointXYZIRT>());
-
-  pcl::fromROSMsg(*pc_msg, *original_pc);
-  converted_pc->points.reserve(original_pc->points.size());
+  const size_t n_pts = static_cast<size_t>(pc_msg->width) * static_cast<size_t>(pc_msg->height);
+  converted_pc->points.reserve(n_pts);
 
   const int h_scan = std::max(1, horizon_scan_);
-  for (size_t point_id = 0; point_id < original_pc->points.size(); ++point_id) {
-    const auto & old_point = original_pc->points[point_id];
-    if (!std::isfinite(old_point.x) || !std::isfinite(old_point.y) || !std::isfinite(old_point.z)) {
-      continue;
-    }
+  const float dt_step = 0.1f / static_cast<float>(h_scan);
+  constexpr float kRadToDeg = 180.0f / static_cast<float>(M_PI);
+  const float ang_bottom_f = static_cast<float>(ang_bottom_);
+  const float inv_ang_res_y = 1.0f / static_cast<float>(ang_res_y_);
 
+  auto pushPoint = [&](float ox, float oy, float oz, int col_id) {
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) {
+      return;
+    }
+    const float vertical_angle = std::atan2(oz, std::sqrt(ox * ox + oy * oy)) * kRadToDeg;
+    const int row_id = static_cast<int>((vertical_angle + ang_bottom_f) * inv_ang_res_y);
+    if (row_id < 0 || row_id >= n_scan_) {
+      return;
+    }
     PointXYZIRT new_point;
-    new_point.x = old_point.x;
-    new_point.y = old_point.y;
-    new_point.z = old_point.z;
-    new_point.intensity = 0;
-
-    float vertical_angle =
-      std::atan2(new_point.z, std::sqrt(new_point.x * new_point.x + new_point.y * new_point.y)) *
-      180 / M_PI;
-    int row_id = static_cast<int>((vertical_angle + ang_bottom_) / ang_res_y_);
-
-    if (row_id >= 0 && row_id < n_scan_) {
-      new_point.ring = row_id;
-    } else {
-      continue;
-    }
-
-    new_point.time = ((point_id % h_scan) + 1) * 0.1f / static_cast<float>(h_scan);
+    new_point.x = ox;
+    new_point.y = oy;
+    new_point.z = oz;
+    new_point.intensity = 0.0f;
+    new_point.ring = static_cast<uint16_t>(row_id);
+    new_point.time = static_cast<float>(col_id + 1) * dt_step;
     converted_pc->points.push_back(new_point);
+  };
+
+  uint32_t x_off = 0, y_off = 0, z_off = 0;
+  const size_t step = pc_msg->point_step;
+  int col_id = 0;
+  if (findFloat32XYZOffsets(*pc_msg, x_off, y_off, z_off) && pc_msg->data.size() >= n_pts * step) {
+    const uint8_t * ptr = pc_msg->data.data();
+    for (size_t point_id = 0; point_id < n_pts; ++point_id, ptr += step) {
+      const int cur_col = col_id;
+      if (++col_id == h_scan) {
+        col_id = 0;
+      }
+      float ox, oy, oz;
+      std::memcpy(&ox, ptr + x_off, sizeof(float));
+      std::memcpy(&oy, ptr + y_off, sizeof(float));
+      std::memcpy(&oz, ptr + z_off, sizeof(float));
+      pushPoint(ox, oy, oz, cur_col);
+    }
+  } else {
+    pcl::PointCloud<pcl::PointXYZ> original_pc;
+    pcl::fromROSMsg(*pc_msg, original_pc);
+    converted_pc->points.reserve(original_pc.points.size());
+    for (const auto & old_point : original_pc.points) {
+      const int cur_col = col_id;
+      if (++col_id == h_scan) {
+        col_id = 0;
+      }
+      pushPoint(old_point.x, old_point.y, old_point.z, cur_col);
+    }
   }
 
   if (extra_pcd_topic_.empty()) {

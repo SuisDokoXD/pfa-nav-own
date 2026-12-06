@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,68 @@
 namespace voxel_clearance
 {
 
+namespace
+{
+
+bool findFloat32XYZOffsets(
+  const sensor_msgs::msg::PointCloud2 & msg, uint32_t & ox, uint32_t & oy, uint32_t & oz)
+{
+  bool has_x = false, has_y = false, has_z = false;
+  for (const auto & f : msg.fields) {
+    if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) {
+      continue;
+    }
+    if (f.name == "x") {
+      ox = f.offset;
+      has_x = true;
+    } else if (f.name == "y") {
+      oy = f.offset;
+      has_y = true;
+    } else if (f.name == "z") {
+      oz = f.offset;
+      has_z = true;
+    }
+  }
+  const uint32_t step = msg.point_step;
+  return has_x && has_y && has_z && !msg.is_bigendian &&
+         step >= 12U && ox + 4U <= step && oy + 4U <= step && oz + 4U <= step;
+}
+
+void initXYZIHeader(sensor_msgs::msg::PointCloud2 & msg)
+{
+  msg.height = 1;
+  msg.is_bigendian = false;
+  msg.is_dense = true;
+  msg.point_step = 16;
+  msg.fields.resize(4);
+  const char * names[4] = {"x", "y", "z", "intensity"};
+  for (uint32_t i = 0; i < 4; ++i) {
+    msg.fields[i].name = names[i];
+    msg.fields[i].offset = i * 4U;
+    msg.fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+    msg.fields[i].count = 1;
+  }
+}
+
+inline void appendXYZI(std::vector<uint8_t> & buf, float x, float y, float z, float intensity)
+{
+  const size_t pos = buf.size();
+  buf.resize(pos + 16U);
+  float vals[4] = {x, y, z, intensity};
+  std::memcpy(buf.data() + pos, vals, 16U);
+}
+
+inline void finalizeXYZIMsg(
+  sensor_msgs::msg::PointCloud2 & msg, const rclcpp::Time & stamp, const std::string & frame_id)
+{
+  msg.header.stamp = stamp;
+  msg.header.frame_id = frame_id;
+  msg.width = static_cast<uint32_t>(msg.data.size() / 16U);
+  msg.row_step = static_cast<uint32_t>(msg.data.size());
+}
+
+}  // namespace
+
 class VoxelClearanceNode : public rclcpp::Node
 {
 public:
@@ -49,6 +112,11 @@ public:
   {
     declareAndLoadParameters();
     grid_.setParams(params_);
+    initXYZIHeader(local_msg_);
+    initXYZIHeader(ext_msg_);
+    initXYZIHeader(wall_msg_);
+    pts_buf_.reserve(24576);
+    cells_buf_.reserve(8192);
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -371,24 +439,123 @@ private:
     }
   }
 
-  void insertPointCloudMsg(
-    const sensor_msgs::msg::PointCloud2 & cloud_msg, bool update_output_stamp = true,
-    double min_world_z = -1e9)
+  void extractPointsLocked(
+    const sensor_msgs::msg::PointCloud2 & cloud_msg,
+    const tf2::Transform * opt_tf,
+    double min_world_z,
+    double max_r2,
+    double ref_rx,
+    double ref_ry,
+    bool range_in_src_frame)
   {
-    pcl::PointCloud<pcl::PointXYZ> pcl_cloud;
-    pcl::fromROSMsg(cloud_msg, pcl_cloud);
-
-    std::vector<Point3D> pts;
-    pts.reserve(pcl_cloud.points.size());
-    for (const auto & p : pcl_cloud.points) {
-      if (p.z < min_world_z) {
-        continue;
-      }
-      pts.push_back({p.x, p.y, p.z});
+    pts_buf_.clear();
+    const size_t n_pts = static_cast<size_t>(cloud_msg.width) * static_cast<size_t>(cloud_msg.height);
+    if (n_pts == 0) {
+      return;
+    }
+    const bool use_range = (max_r2 < 1e17);
+    const bool use_min_z = (min_world_z > -1e8);
+    double r00 = 1.0, r01 = 0.0, r02 = 0.0, tx = 0.0;
+    double r10 = 0.0, r11 = 1.0, r12 = 0.0, ty = 0.0;
+    double r20 = 0.0, r21 = 0.0, r22 = 1.0, tz = 0.0;
+    if (opt_tf) {
+      const auto & b = opt_tf->getBasis();
+      const auto & o = opt_tf->getOrigin();
+      r00 = b[0][0]; r01 = b[0][1]; r02 = b[0][2]; tx = o.x();
+      r10 = b[1][0]; r11 = b[1][1]; r12 = b[1][2]; ty = o.y();
+      r20 = b[2][0]; r21 = b[2][1]; r22 = b[2][2]; tz = o.z();
     }
 
+    uint32_t ox = 0, oy = 0, oz = 0;
+    const size_t step = cloud_msg.point_step;
+    if (findFloat32XYZOffsets(cloud_msg, ox, oy, oz) && cloud_msg.data.size() >= n_pts * step) {
+      if (pts_buf_.capacity() < n_pts) {
+        pts_buf_.reserve(n_pts);
+      }
+      const uint8_t * ptr = cloud_msg.data.data();
+      for (size_t i = 0; i < n_pts; ++i, ptr += step) {
+        float fx, fy, fz;
+        std::memcpy(&fx, ptr + ox, sizeof(float));
+        std::memcpy(&fy, ptr + oy, sizeof(float));
+        std::memcpy(&fz, ptr + oz, sizeof(float));
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
+          continue;
+        }
+        const double sx = static_cast<double>(fx);
+        const double sy = static_cast<double>(fy);
+        const double sz = static_cast<double>(fz);
+        if (opt_tf) {
+          if (use_range && range_in_src_frame && (sx * sx + sy * sy > max_r2)) {
+            continue;
+          }
+          const double wz = r20 * sx + r21 * sy + r22 * sz + tz;
+          if (use_min_z && wz < min_world_z) {
+            continue;
+          }
+          const double wx = r00 * sx + r01 * sy + r02 * sz + tx;
+          const double wy = r10 * sx + r11 * sy + r12 * sz + ty;
+          if (use_range && !range_in_src_frame) {
+            const double dx = wx - ref_rx;
+            const double dy = wy - ref_ry;
+            if (dx * dx + dy * dy > max_r2) {
+              continue;
+            }
+          }
+          pts_buf_.push_back({wx, wy, wz});
+        } else {
+          if (use_min_z && sz < min_world_z) {
+            continue;
+          }
+          if (use_range) {
+            const double dx = sx - ref_rx;
+            const double dy = sy - ref_ry;
+            if (dx * dx + dy * dy > max_r2) {
+              continue;
+            }
+          }
+          pts_buf_.push_back({sx, sy, sz});
+        }
+      }
+      return;
+    }
+
+    // Rare fallback for non-float32 or big-endian PointCloud2
+    pcl::PointCloud<pcl::PointXYZ> pcl_cloud;
+    pcl::fromROSMsg(cloud_msg, pcl_cloud);
+    pts_buf_.reserve(pcl_cloud.points.size());
+    for (const auto & p : pcl_cloud.points) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        continue;
+      }
+      double wx = p.x, wy = p.y, wz = p.z;
+      if (opt_tf) {
+        if (use_range && range_in_src_frame && (wx * wx + wy * wy > max_r2)) {
+          continue;
+        }
+        const tf2::Vector3 po = (*opt_tf) * tf2::Vector3(wx, wy, wz);
+        wx = po.x(); wy = po.y(); wz = po.z();
+      }
+      if (use_min_z && wz < min_world_z) {
+        continue;
+      }
+      if (use_range && (!opt_tf || !range_in_src_frame)) {
+        const double dx = wx - ref_rx;
+        const double dy = wy - ref_ry;
+        if (dx * dx + dy * dy > max_r2) {
+          continue;
+        }
+      }
+      pts_buf_.push_back({wx, wy, wz});
+    }
+  }
+
+  void insertPointCloudMsg(
+    const sensor_msgs::msg::PointCloud2 & cloud_msg, bool update_output_stamp = true,
+    double min_world_z = -1e9, const tf2::Transform * opt_tf = nullptr)
+  {
+    extractPointsLocked(cloud_msg, opt_tf, min_world_z, 1e18, 0.0, 0.0, false);
     const double stamp_sec = rclcpp::Time(cloud_msg.header.stamp).seconds();
-    grid_.insertPoints(pts, stamp_sec);
+    grid_.insertPoints(pts_buf_, stamp_sec);
     if (update_output_stamp || !has_cloud_) {
       last_cloud_stamp_ = cloud_msg.header.stamp;
       last_cloud_time_sec_ = stamp_sec;
@@ -410,10 +577,9 @@ private:
         auto tf = tf_buffer_->lookupTransform(
           odom_frame_, msg->header.frame_id, msg->header.stamp,
           rclcpp::Duration::from_seconds(0.1));
-        sensor_msgs::msg::PointCloud2 transformed;
-        tf2::doTransform(*msg, transformed, tf);
-        transformed.header.frame_id = odom_frame_;
-        insertPointCloudMsg(transformed);
+        tf2::Transform t_odom_from_src;
+        tf2::fromMsg(tf.transform, t_odom_from_src);
+        insertPointCloudMsg(*msg, true, -1e9, &t_odom_from_src);
       } catch (const tf2::TransformException & ex) {
         RCLCPP_WARN_THROTTLE(
           get_logger(), *get_clock(), 2000, "Failed to transform scan to %s: %s",
@@ -506,27 +672,10 @@ private:
       ? (extra_cloud_max_range_ * extra_cloud_max_range_)
       : 1e18;
     if (msg->header.frame_id == odom_frame_) {
-      pcl::PointCloud<pcl::PointXYZ> pcl_cloud;
-      pcl::fromROSMsg(*msg, pcl_cloud);
-      std::vector<Point3D> pts;
-      pts.reserve(pcl_cloud.points.size() / 2);
-      const double rx = pose_tf.getOrigin().x();
-      const double ry = pose_tf.getOrigin().y();
-      for (const auto & p : pcl_cloud.points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-          continue;
-        }
-        if (p.z < min_world_z) {
-          continue;
-        }
-        const double dx = p.x - rx;
-        const double dy = p.y - ry;
-        if (dx * dx + dy * dy > max_r2) {
-          continue;
-        }
-        pts.push_back({p.x, p.y, p.z});
-      }
-      grid_.insertPoints(pts, stamp_sec);
+      extractPointsLocked(
+        *msg, nullptr, min_world_z, max_r2,
+        pose_tf.getOrigin().x(), pose_tf.getOrigin().y(), false);
+      grid_.insertPoints(pts_buf_, stamp_sec);
       if (!has_cloud_) {
         last_cloud_stamp_ = msg->header.stamp;
         last_cloud_time_sec_ = stamp_sec;
@@ -537,24 +686,8 @@ private:
     if (!lidar_frame_.empty() && msg->header.frame_id == lidar_frame_) {
       // Transform directly with timestamp-interpolated 3D Point-LIO lidar_odometry (matches
       // registered_scan to 0.000 m, avoiding 2D-flattened TF offset and async motion lag!).
-      pcl::PointCloud<pcl::PointXYZ> pcl_cloud;
-      pcl::fromROSMsg(*msg, pcl_cloud);
-      std::vector<Point3D> pts;
-      pts.reserve(pcl_cloud.points.size() / 2);
-      for (const auto & p : pcl_cloud.points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-          continue;
-        }
-        if (static_cast<double>(p.x) * p.x + static_cast<double>(p.y) * p.y > max_r2) {
-          continue;
-        }
-        const tf2::Vector3 po = pose_tf * tf2::Vector3(p.x, p.y, p.z);
-        if (po.z() < min_world_z) {
-          continue;
-        }
-        pts.push_back({po.x(), po.y(), po.z()});
-      }
-      grid_.insertPoints(pts, stamp_sec);
+      extractPointsLocked(*msg, &pose_tf, min_world_z, max_r2, 0.0, 0.0, true);
+      grid_.insertPoints(pts_buf_, stamp_sec);
       if (!has_cloud_) {
         last_cloud_stamp_ = msg->header.stamp;
         last_cloud_time_sec_ = stamp_sec;
@@ -573,10 +706,9 @@ private:
           odom_frame_, msg->header.frame_id, tf2::TimePointZero,
           tf2::durationFromSec(0.05));
       }
-      sensor_msgs::msg::PointCloud2 transformed;
-      tf2::doTransform(*msg, transformed, tf);
-      transformed.header.frame_id = odom_frame_;
-      insertPointCloudMsg(transformed, false, min_world_z);
+      tf2::Transform t_odom_from_src;
+      tf2::fromMsg(tf.transform, t_odom_from_src);
+      insertPointCloudMsg(*msg, false, min_world_z, &t_odom_from_src);
     } catch (const tf2::TransformException & ex) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "Failed to transform extra cloud (%s) to %s: %s",
@@ -586,7 +718,6 @@ private:
 
   void publishLoop()
   {
-    std::vector<ClassifiedCell> cells;
     rclcpp::Time stamp;
     double now_sec = 0.0;
     double robot_x = 0.0;
@@ -596,6 +727,7 @@ private:
     int grid_width = 0;
     int half_width = 0;
     double xy_res = 0.1;
+    double h_req_mid = 0.274;
     bool treat_low_as_obs = true;
 
     int min_confirm = 1;
@@ -625,17 +757,22 @@ private:
         }
         if (tf_ok) {
           const auto & info = tunnel_mask_.info;
-          const double m_ox = info.origin.position.x;
-          const double m_oy = info.origin.position.y;
-          const double m_res = static_cast<double>(info.resolution);
+          const double inv_m_res = 1.0 / static_cast<double>(info.resolution);
+          const auto & b = tf_mask_from_odom.getBasis();
+          const auto & o = tf_mask_from_odom.getOrigin();
+          const double a00 = b[0][0] * inv_m_res;
+          const double a01 = b[0][1] * inv_m_res;
+          const double t0 = (o.x() - info.origin.position.x) * inv_m_res;
+          const double a10 = b[1][0] * inv_m_res;
+          const double a11 = b[1][1] * inv_m_res;
+          const double t1 = (o.y() - info.origin.position.y) * inv_m_res;
           const int m_w = static_cast<int>(info.width);
           const int m_h = static_cast<int>(info.height);
-          const auto & m_data = tunnel_mask_.data;
-          mask_query = [tf_mask_from_odom, m_ox, m_oy, m_res, m_w, m_h, &m_data](
+          const int8_t * m_data = tunnel_mask_.data.data();
+          mask_query = [a00, a01, t0, a10, a11, t1, m_w, m_h, m_data](
             double ox, double oy) -> bool {
-            const tf2::Vector3 pm = tf_mask_from_odom * tf2::Vector3(ox, oy, 0.0);
-            const int gx = static_cast<int>(std::floor((pm.x() - m_ox) / m_res));
-            const int gy = static_cast<int>(std::floor((pm.y() - m_oy) / m_res));
+            const int gx = static_cast<int>(std::floor(a00 * ox + a01 * oy + t0));
+            const int gy = static_cast<int>(std::floor(a10 * ox + a11 * oy + t1));
             if (gx < 0 || gx >= m_w || gy < 0 || gy >= m_h) {
               return false;
             }
@@ -647,7 +784,7 @@ private:
       ++classify_cycles_;
       cycle_count = classify_cycles_;
       min_confirm = std::max(1, grid_.params().min_obstacle_confirm_frames);
-      cells = grid_.classifiedCells();
+      cells_buf_.assign(grid_.classifiedCells().begin(), grid_.classifiedCells().end());
       stamp = last_cloud_stamp_;
       robot_x = robot_x_;
       robot_y = robot_y_;
@@ -656,6 +793,7 @@ private:
       grid_width = grid_.gridWidth();
       half_width = grid_.halfWidth();
       xy_res = grid_.params().xy_resolution;
+      h_req_mid = grid_.params().robot_height_high - 0.056;
       // Escalate LOW_CLEARANCE to obstacle if explicitly configured OR if lifter has been
       // continuously stuck untransformable in HIGH past lifter_jam_timeout_sec_ (never during a
       // normal 0.75..1.5 s lowering stroke!).
@@ -687,71 +825,92 @@ private:
       return;
     }
 
-    pcl::PointCloud<pcl::PointXYZI> local_cloud;
-    pcl::PointCloud<pcl::PointXYZI> ext_cloud;
-    pcl::PointCloud<pcl::PointXYZI> wall_cloud;
-    local_cloud.points.reserve(cells.size());
-    ext_cloud.points.reserve(cells.size());
-    wall_cloud.points.reserve(cells.size() / 4 + 16);
+    const auto & cells = cells_buf_;
+    const bool want_local = (pub_terrain_local_->get_subscription_count() > 0);
+    const bool want_ext = (pub_terrain_ext_->get_subscription_count() > 0);
+    const bool want_wall = (pub_wall_cloud_->get_subscription_count() > 0);
+    const bool want_lc_map = (pub_low_clearance_map_->get_subscription_count() > 0);
+    const bool want_markers = publish_markers_ && (pub_markers_->get_subscription_count() > 0);
+
+    local_msg_.data.clear();
+    ext_msg_.data.clear();
+    wall_msg_.data.clear();
+    if (want_local) {
+      local_msg_.data.reserve(cells.size() * 16U);
+    }
+    if (want_ext) {
+      ext_msg_.data.reserve(cells.size() * 24U);
+    }
+    if (want_wall) {
+      wall_msg_.data.reserve((cells.size() / 4U + 16U) * 16U);
+    }
 
     const double local_r_sq = local_radius_ * local_radius_;
     const double ext_r_sq = ext_radius_ * ext_radius_;
+    const float proj_z_f = static_cast<float>(output_projected_z_);
+    const float obs_int_f = static_cast<float>(obstacle_intensity_);
+    const float free_int_f = static_cast<float>(free_intensity_);
+    const double sub = 0.25 * xy_res;
+    const bool expand_2x2 = (xy_res >= 0.08);
+    static constexpr double kOff[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
     size_t ext_obstacle_count = 0;
 
-    for (const auto & c : cells) {
-      const double dx = c.x - robot_x;
-      const double dy = c.y - robot_y;
-      const double r_sq = dx * dx + dy * dy;
-      if (r_sq > ext_r_sq) {
-        continue;
-      }
+    if (!published_first_obstacles_ || want_local || want_ext || want_wall) {
+      for (const auto & c : cells) {
+        const double dx = c.x - robot_x;
+        const double dy = c.y - robot_y;
+        const double r_sq = dx * dx + dy * dy;
+        if (r_sq > ext_r_sq) {
+          continue;
+        }
 
-      const bool is_obstacle =
-        (c.classification == CellClass::HARD_OBSTACLE) ||
-        (treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
-      const bool is_passable_low_clearance =
-        (!treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
-      if (is_obstacle) {
-        ++ext_obstacle_count;
-      }
+        const bool is_obstacle =
+          (c.classification == CellClass::HARD_OBSTACLE) ||
+          (treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
+        const bool is_passable_low_clearance =
+          (!treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
+        if (is_obstacle) {
+          ++ext_obstacle_count;
+        }
 
-      pcl::PointXYZI pt;
-      pt.z = static_cast<float>(project_output_z_ ? output_projected_z_ : c.surface_z);
-      pt.intensity = static_cast<float>(
-        is_obstacle ? obstacle_intensity_ : (is_passable_low_clearance ? -1.0 : free_intensity_));
+        if (want_ext || (want_local && r_sq <= local_r_sq)) {
+          const float pz = project_output_z_ ? proj_z_f : static_cast<float>(c.surface_z);
+          const float pint = is_obstacle ? obs_int_f : (is_passable_low_clearance ? -1.0F : free_int_f);
+          const bool in_local = want_local && (r_sq <= local_r_sq);
 
-      if ((is_obstacle || is_passable_low_clearance) && xy_res >= 0.08) {
-        // Fill 2x2 sub-cell footprint (+/- 0.25*xy_res) matching the 0.05 m SLAM/costmap grid so
-        // pointcloud_to_laserscan rays never bleed through 0.10 m voxel gaps, walls stay crisp,
-        // and confirmed LOW_CLEARANCE cells carve out stale static-map pixels across the full voxel!
-        const double sub = 0.25 * xy_res;
-        static constexpr double kOff[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
-        for (const auto & o : kOff) {
-          pt.x = static_cast<float>(c.x + o[0] * sub);
-          pt.y = static_cast<float>(c.y + o[1] * sub);
-          ext_cloud.points.push_back(pt);
-          if (r_sq <= local_r_sq) {
-            local_cloud.points.push_back(pt);
+          if ((is_obstacle || is_passable_low_clearance) && expand_2x2) {
+            // Fill 2x2 sub-cell footprint (+/- 0.25*xy_res) matching the 0.05 m SLAM/costmap grid so
+            // pointcloud_to_laserscan rays never bleed through 0.10 m voxel gaps, walls stay crisp,
+            // and confirmed LOW_CLEARANCE cells carve out stale static-map pixels across the full voxel!
+            for (const auto & o : kOff) {
+              const float px = static_cast<float>(c.x + o[0] * sub);
+              const float py = static_cast<float>(c.y + o[1] * sub);
+              if (want_ext) {
+                appendXYZI(ext_msg_.data, px, py, pz, pint);
+              }
+              if (in_local) {
+                appendXYZI(local_msg_.data, px, py, pz, pint);
+              }
+            }
+          } else {
+            const float px = static_cast<float>(c.x);
+            const float py = static_cast<float>(c.y);
+            if (want_ext) {
+              appendXYZI(ext_msg_.data, px, py, pz, pint);
+            }
+            if (in_local) {
+              appendXYZI(local_msg_.data, px, py, pz, pint);
+            }
           }
         }
-      } else {
-        pt.x = static_cast<float>(c.x);
-        pt.y = static_cast<float>(c.y);
-        ext_cloud.points.push_back(pt);
-        if (r_sq <= local_r_sq) {
-          local_cloud.points.push_back(pt);
-        }
-      }
 
-      // Ground-free, ramp-free, overhead-free wall/curb cloud for tunnel_align
-      // (intensity 2.0 = fresh live hit <= 0.40s for front_blocked; 1.0 = decaying wall support).
-      if (c.classification == CellClass::HARD_OBSTACLE && r_sq <= 6.0 * 6.0) {
-        pcl::PointXYZI wpt;
-        wpt.x = static_cast<float>(c.x);
-        wpt.y = static_cast<float>(c.y);
-        wpt.z = static_cast<float>(output_projected_z_);
-        wpt.intensity = c.is_live ? 2.0F : 1.0F;
-        wall_cloud.points.push_back(wpt);
+        // Ground-free, ramp-free, overhead-free wall/curb cloud for tunnel_align
+        // (intensity 2.0 = fresh live hit <= 0.40s for front_blocked; 1.0 = decaying wall support).
+        if (want_wall && c.classification == CellClass::HARD_OBSTACLE && r_sq <= 36.0) {
+          appendXYZI(
+            wall_msg_.data, static_cast<float>(c.x), static_cast<float>(c.y), proj_z_f,
+            c.is_live ? 2.0F : 1.0F);
+        }
       }
     }
 
@@ -765,63 +924,61 @@ private:
       published_first_obstacles_ = true;
     }
 
-    sensor_msgs::msg::PointCloud2 local_msg;
-    pcl::toROSMsg(local_cloud, local_msg);
-    local_msg.header.stamp = stamp;
-    local_msg.header.frame_id = odom_frame_;
-    pub_terrain_local_->publish(local_msg);
+    if (want_local) {
+      finalizeXYZIMsg(local_msg_, stamp, odom_frame_);
+      pub_terrain_local_->publish(local_msg_);
+    }
 
-    sensor_msgs::msg::PointCloud2 ext_msg;
-    pcl::toROSMsg(ext_cloud, ext_msg);
-    ext_msg.header.stamp = stamp;
-    ext_msg.header.frame_id = odom_frame_;
-    pub_terrain_ext_->publish(ext_msg);
+    if (want_ext) {
+      finalizeXYZIMsg(ext_msg_, stamp, odom_frame_);
+      pub_terrain_ext_->publish(ext_msg_);
+    }
 
-    sensor_msgs::msg::PointCloud2 wall_msg;
-    pcl::toROSMsg(wall_cloud, wall_msg);
-    wall_msg.header.stamp = stamp;
-    wall_msg.header.frame_id = odom_frame_;
-    pub_wall_cloud_->publish(wall_msg);
+    if (want_wall) {
+      finalizeXYZIMsg(wall_msg_, stamp, odom_frame_);
+      pub_wall_cloud_->publish(wall_msg_);
+    }
 
     // Publish 2D low_clearance_map OccupancyGrid for downstream lifter supervisor
-    nav_msgs::msg::OccupancyGrid lc_map;
-    lc_map.header.stamp = stamp;
-    lc_map.header.frame_id = odom_frame_;
-    lc_map.info.resolution = static_cast<float>(xy_res);
-    lc_map.info.width = static_cast<uint32_t>(grid_width);
-    lc_map.info.height = static_cast<uint32_t>(grid_width);
-    const int min_ix = center_ix - half_width;
-    const int min_iy = center_iy - half_width;
-    lc_map.info.origin.position.x = static_cast<double>(min_ix) * xy_res;
-    lc_map.info.origin.position.y = static_cast<double>(min_iy) * xy_res;
-    lc_map.info.origin.position.z = 0.0;
-    lc_map.info.origin.orientation.w = 1.0;
-    lc_map.data.assign(static_cast<size_t>(grid_width * grid_width), -1);
+    if (want_lc_map) {
+      lc_map_.header.stamp = stamp;
+      lc_map_.header.frame_id = odom_frame_;
+      lc_map_.info.resolution = static_cast<float>(xy_res);
+      lc_map_.info.width = static_cast<uint32_t>(grid_width);
+      lc_map_.info.height = static_cast<uint32_t>(grid_width);
+      const int min_ix = center_ix - half_width;
+      const int min_iy = center_iy - half_width;
+      lc_map_.info.origin.position.x = static_cast<double>(min_ix) * xy_res;
+      lc_map_.info.origin.position.y = static_cast<double>(min_iy) * xy_res;
+      lc_map_.info.origin.position.z = 0.0;
+      lc_map_.info.origin.orientation.w = 1.0;
+      const size_t map_cells = static_cast<size_t>(grid_width * grid_width);
+      if (lc_map_.data.size() != map_cells) {
+        lc_map_.data.resize(map_cells);
+      }
+      std::fill(lc_map_.data.begin(), lc_map_.data.end(), static_cast<int8_t>(-1));
 
-    for (const auto & c : cells) {
-      const int gx = c.world_ix - min_ix;
-      const int gy = c.world_iy - min_iy;
-      if (gx < 0 || gx >= grid_width || gy < 0 || gy >= grid_width) {
-        continue;
+      for (const auto & c : cells) {
+        const int gx = c.world_ix - min_ix;
+        const int gy = c.world_iy - min_iy;
+        if (gx < 0 || gx >= grid_width || gy < 0 || gy >= grid_width) {
+          continue;
+        }
+        const size_t idx = static_cast<size_t>(gy * grid_width + gx);
+        if (c.classification == CellClass::LOW_CLEARANCE) {
+          // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
+          //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin)
+          //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
+          lc_map_.data[idx] = (c.clearance_m >= h_req_mid) ? 60 : 100;
+        } else {
+          lc_map_.data[idx] = 0;
+        }
       }
-      const size_t idx = static_cast<size_t>(gy * grid_width + gx);
-      if (c.classification == CellClass::LOW_CLEARANCE) {
-        // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
-        //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin:
-        //        sits cleanly midway between 0.251..0.267 m flat inner tunnel beams and
-        //        0.280..0.339 m ramped outpost beams so 20 mm z-voxel quantization uphill
-        //        routes outpost ramps to MIDDLE while keeping flat inner tunnels at BOTTOM).
-        //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
-        const double h_req_mid = grid_.params().robot_height_high - 0.056;
-        lc_map.data[idx] = (c.clearance_m >= h_req_mid) ? 60 : 100;
-      } else {
-        lc_map.data[idx] = 0;
-      }
+      pub_low_clearance_map_->publish(lc_map_);
     }
-    pub_low_clearance_map_->publish(lc_map);
 
     // Publish true-3D color-coded RViz markers when subscribed
-    if (publish_markers_ && pub_markers_->get_subscription_count() > 0) {
+    if (want_markers) {
       publishMarkers(cells, stamp, xy_res);
     }
   }
@@ -878,6 +1035,12 @@ private:
   std::mutex mtx_;
   ClearanceParams params_;
   ClearanceGrid grid_;
+  std::vector<Point3D> pts_buf_;
+  std::vector<ClassifiedCell> cells_buf_;
+  sensor_msgs::msg::PointCloud2 local_msg_;
+  sensor_msgs::msg::PointCloud2 ext_msg_;
+  sensor_msgs::msg::PointCloud2 wall_msg_;
+  nav_msgs::msg::OccupancyGrid lc_map_;
 
   std::string odom_topic_;
   std::string scan_topic_;

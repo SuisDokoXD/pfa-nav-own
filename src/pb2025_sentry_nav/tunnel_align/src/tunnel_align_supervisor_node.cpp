@@ -599,20 +599,29 @@ private:
     const double rx = has_odom_ ? latest_odom_.pose.pose.position.x : 0.0;
     const double ry = has_odom_ ? latest_odom_.pose.pose.position.y : 0.0;
 
+    const double min_r2 = (wall_self_filter_radius_ > 0.0)
+      ? (wall_self_filter_radius_ * wall_self_filter_radius_) : 0.0;
+    const double max_r2 = (wall_max_range_ > 0.0)
+      ? (wall_max_range_ * wall_max_range_) : 0.0;
+
     // Pre-filtered 3D terrain-aware wall cloud from voxel_clearance (clearance_wall_cloud):
     // already excludes flat ground, ramps, multi-elevation highlands, and LOW_CLEARANCE beams,
     // and encodes live hits (<= 0.40 s) via intensity >= 1.5.
     if (wall_cloud_pre_filtered_) {
-      std::vector<Point2D> merged;
-      std::vector<Point2D> merged_live;
-      merged.reserve(n_pts + 16);
-      merged_live.reserve(n_pts / 2 + 16);
-      for (size_t idx = 0; idx < n_pts; ++idx) {
-        const uint8_t * ptr = msg->data.data() + idx * step;
+      wall_points_3d_odom_.clear();
+      live_wall_points_3d_odom_.clear();
+      if (wall_points_3d_odom_.capacity() < n_pts) {
+        wall_points_3d_odom_.reserve(n_pts + 16);
+      }
+      if (live_wall_points_3d_odom_.capacity() < n_pts / 2) {
+        live_wall_points_3d_odom_.reserve(n_pts / 2 + 16);
+      }
+      const uint8_t * ptr = msg->data.data();
+      for (size_t idx = 0; idx < n_pts; ++idx, ptr += step) {
         float x = 0.0f, y = 0.0f, z = 0.0f, inten = 2.0f;
         std::memcpy(&x, ptr + x_off, sizeof(float));
         std::memcpy(&y, ptr + y_off, sizeof(float));
-        if (z_off >= 0) {
+        if (need_tf && z_off >= 0) {
           std::memcpy(&z, ptr + z_off, sizeof(float));
         }
         if (i_off >= 0) {
@@ -628,17 +637,17 @@ private:
           px = p_odom.x();
           py = p_odom.y();
         }
-        const double dist = std::hypot(px - rx, py - ry);
-        if (dist < wall_self_filter_radius_ || dist > wall_max_range_) {
+        const double dx = px - rx;
+        const double dy = py - ry;
+        const double r2 = dx * dx + dy * dy;
+        if (r2 < min_r2 || r2 > max_r2) {
           continue;
         }
-        merged.push_back({px, py});
+        wall_points_3d_odom_.push_back({px, py});
         if (inten >= 1.5f) {
-          merged_live.push_back({px, py});
+          live_wall_points_3d_odom_.push_back({px, py});
         }
       }
-      wall_points_3d_odom_ = std::move(merged);
-      live_wall_points_3d_odom_ = std::move(merged_live);
       received_wall_cloud_3d_ = true;
       return;
     }
@@ -684,8 +693,10 @@ private:
       if (pz < z_lo || pz > z_hi) {
         continue;
       }
-      const double dist = std::hypot(px - rx, py - ry);
-      if (dist < wall_self_filter_radius_ || dist > wall_max_range_) {
+      const double dx = px - rx;
+      const double dy = py - ry;
+      const double r2 = dx * dx + dy * dy;
+      if (r2 < min_r2 || r2 > max_r2) {
         continue;
       }
       frame_pts.push_back({px, py});
@@ -732,6 +743,13 @@ private:
 
   void terrainMapCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    // Once 3D/pre-filtered wall cloud is active, wall_points_odom_ is never read; skip parsing ~8k pts @ 10 Hz.
+    if (wall_cloud_use_z_band_ || wall_cloud_pre_filtered_) {
+      std::lock_guard<std::mutex> lk(data_mtx_);
+      if (received_wall_cloud_3d_) {
+        return;
+      }
+    }
     int x_off = -1, y_off = -1, i_off = -1;
     for (const auto & f : msg->fields) {
       if (f.name == "x") {
@@ -830,12 +848,25 @@ private:
     }
 
     pts.reserve(latest_plan_.poses.size());
-    for (const auto & ps : latest_plan_.poses) {
-      geometry_msgs::msg::PoseStamped out = ps;
-      if (need_tf) {
-        tf2::doTransform(ps, out, tf_plan_to_odom);
+    if (need_tf) {
+      tf2::Transform tf_p2o;
+      tf2::fromMsg(tf_plan_to_odom.transform, tf_p2o);
+      const auto & b = tf_p2o.getBasis();
+      const auto & o = tf_p2o.getOrigin();
+      const double r00 = b[0][0], r01 = b[0][1], r02 = b[0][2], tx = o.x();
+      const double r10 = b[1][0], r11 = b[1][1], r12 = b[1][2], ty = o.y();
+      for (const auto & ps : latest_plan_.poses) {
+        const double px = ps.pose.position.x;
+        const double py = ps.pose.position.y;
+        const double pz = ps.pose.position.z;
+        pts.push_back({
+          r00 * px + r01 * py + r02 * pz + tx,
+          r10 * px + r11 * py + r12 * pz + ty});
       }
-      pts.push_back({out.pose.position.x, out.pose.position.y});
+    } else {
+      for (const auto & ps : latest_plan_.poses) {
+        pts.push_back({ps.pose.position.x, ps.pose.position.y});
+      }
     }
     return pts.size() >= 2;
   }
@@ -1853,6 +1884,9 @@ private:
 
   void publishMarkers(const Point2D & robot_odom, const TunnelEstimate & est, double axis_rad)
   {
+    if (!marker_pub_ || marker_pub_->get_subscription_count() == 0) {
+      return;
+    }
     visualization_msgs::msg::MarkerArray arr;
     const auto stamp = now();
 
