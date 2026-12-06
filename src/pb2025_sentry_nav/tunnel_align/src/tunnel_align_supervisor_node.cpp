@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -1834,6 +1835,12 @@ private:
         ramp_surge_attempts_ = 0;
         target_lower_pos_ = 1U;
       }
+    } else if (next == State::APPROACH_DOORWAY) {
+      approach_lat_stall_sec_ = 0.0;
+      approach_prev_dv_sign_ = 0;
+    } else if (next == State::TRAVERSE) {
+      traverse_entry_lat_stall_sec_ = 0.0;
+      traverse_entry_prev_lat_sign_ = 0;
     } else if (next == State::HOLD_ALIGNED) {
       hold_opposing_plan_ticks_ = 0;
     }
@@ -2528,6 +2535,32 @@ private:
           publishStatus("NO_TUNNEL_FOUND -> RESTORE");
           return;
         }
+        // Never bypass APPROACH_DOORWAY straight into ALIGN_TUNNEL/TRAVERSE when heavily off-center
+        // (|lat| > 0.22 m, e.g. pinched against a side curb where spin_zone_blocked tripped).
+        if (est.valid && !align_only_mode_ && std::abs(est.lateral_offset_m) > 0.22) {
+          RCLCPP_WARN(
+            get_logger(),
+            "Refusing severely off-center direct ALIGN_TUNNEL (width=%.2fm lat=%.2fm spin_pts=%d) -> %s.",
+            est.corridor_width_m, est.lateral_offset_m, est.spin_zone_points,
+            (est.spin_zone_blocked && enable_blocked_back_out_) ? "BACK_OUT" : "RESTORE");
+          pending_action_success_ = false;
+          pending_action_msg_ = "Corridor entry too far off-center";
+          if (est.spin_zone_blocked && enable_blocked_back_out_) {
+            back_out_start_odom_ = robot_odom;
+            last_back_out_odom_ = robot_odom;
+            back_out_open_dist_ = 0.0;
+            back_out_heading_odom_ = normalizeAngleRad(est.axis_heading_rad + kPi);
+            locked_tunnel_heading_odom_ = est.axis_heading_rad;
+            locked_chassis_target_odom_ = selectNearestSymmetricHeading(
+              est.axis_heading_rad, chassis_odom_rad, chassis_symmetry_fold_);
+            enterStateLocked(State::BACK_OUT);
+            publishStatus("OFFCENTER_PINCH -> BACK_OUT");
+          } else {
+            enterStateLocked(State::RESTORE);
+            publishStatus("OFFCENTER_PINCH -> RESTORE");
+          }
+          return;
+        }
         locked_tunnel_heading_odom_ = est.axis_heading_rad;
         initial_tunnel_heading_odom_ = est.axis_heading_rad;
         initial_corridor_width_m_ = est.valid ? est.corridor_width_m : 0.0;
@@ -2760,12 +2793,10 @@ private:
           approach_last_progress_time_ = now();
         }
         const double stall_sec = (now() - approach_last_progress_time_).seconds();
-        // Gentle static-friction breakaway floor honoring min_entry_lateral_speed_ (no unconditional
-        // 0.28 m/s bang-bang hammer that overwrote D-damping under ~100 ms Point-LIO odom lag!).
-        // Ramp extra torque only when genuinely stalled > 0.35 s, and always gate with
-        // applyBreakawayFloor1D so active counter-braking and moving coast are never overridden.
-        const double base_lat_floor = std::clamp(min_entry_lateral_speed_, 0.08, 0.16);
-        const double breakaway_floor = (stall_sec > 0.35)
+        // Separate longitudinal stall ramp (for uphill ramps) from velocity/sign-flip-gated
+        // lateral static-friction breakaway so a fine 4-5 cm error NEVER latches 0.38 m/s ping-pong!
+        const double base_lat_floor = std::clamp(min_entry_lateral_speed_, 0.08, 0.14);
+        const double long_breakaway_floor = (stall_sec > 0.35)
           ? std::min(0.38, base_lat_floor + 0.32 * (stall_sec - 0.35))
           : 0.0;
         const double approach_climb_sin = has_lidar_odom_
@@ -2778,6 +2809,27 @@ private:
           ? est_vel_odom_ : Vec2D{0.0, 0.0};
         const double v_u_meas = vel_meas.vx * c_ax + vel_meas.vy * s_ax;
         const double v_v_meas = -vel_meas.vx * s_ax + vel_meas.vy * c_ax;
+
+        const double ctrl_dt = 1.0 / std::max(5.0, control_rate_hz_);
+        const int cur_dv_sign = (dv > 0.008) ? 1 : ((dv < -0.008) ? -1 : 0);
+        if (cur_dv_sign != 0 && approach_prev_dv_sign_ != 0 && cur_dv_sign != approach_prev_dv_sign_) {
+          // Crossed centerline: clearly NOT stuck in static friction — reset lateral ramp immediately!
+          approach_lat_stall_sec_ = 0.0;
+        }
+        if (cur_dv_sign != 0) {
+          approach_prev_dv_sign_ = cur_dv_sign;
+        }
+        if (std::abs(dv) > stage_dv_tol && std::abs(v_v_meas) < 0.035) {
+          approach_lat_stall_sec_ = std::min(2.5, approach_lat_stall_sec_ + ctrl_dt);
+        } else if (std::abs(v_v_meas) >= 0.06 || std::abs(dv) <= stage_dv_tol) {
+          approach_lat_stall_sec_ = 0.0;
+        }
+        const double max_lat_breakaway =
+          std::clamp(0.14 + 0.85 * std::abs(dv), 0.14, 0.30);
+        const double lat_breakaway_floor = (approach_lat_stall_sec_ > 0.25)
+          ? std::min(max_lat_breakaway, base_lat_floor + 0.18 * (approach_lat_stall_sec_ - 0.25))
+          : 0.0;
+
         const double pure_lat_thresh =
           (du <= 0.12) ? (tight_stage ? 0.055 : 0.085) : (tight_stage ? 0.085 : 0.115);
         const bool need_pure_lateral =
@@ -2792,8 +2844,8 @@ private:
             dv, v_v_meas, approach_kp_, approach_kd_, approach_max_decel_,
             std::min(approach_speed_, 0.90));
           const double eff_lat_floor = (std::abs(dv) > stage_dv_tol)
-            ? std::max(base_lat_floor, breakaway_floor) : breakaway_floor;
-          v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
+            ? std::max(base_lat_floor, lat_breakaway_floor) : 0.0;
+          v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.05);
           if (du < -0.35) {
             v_u = computeSqrtDampedVelocity1D(
               du, v_u_meas, 2.0, approach_kd_, approach_max_decel_, 0.45);
@@ -2812,8 +2864,8 @@ private:
                 : 0.24;
               v_u = applyBreakawayFloor1D(du, v_u, v_u_meas, fwd_floor, 0.12, fwd_floor);
             }
-            if (breakaway_floor > 0.0) {
-              v_u = applyBreakawayFloor1D(du, v_u, v_u_meas, breakaway_floor, 0.10, 0.08);
+            if (long_breakaway_floor > 0.0) {
+              v_u = applyBreakawayFloor1D(du, v_u, v_u_meas, long_breakaway_floor, 0.10, 0.08);
             }
           }
           if (std::abs(dv) > 0.012) {
@@ -2821,9 +2873,9 @@ private:
               dv, v_v_meas, approach_kp_, approach_kd_, approach_max_decel_, 0.75);
             const bool rolling_forward = (std::abs(v_u) > 0.12 || std::abs(v_u_meas) > 0.12);
             const double eff_lat_floor = (!rolling_forward && std::abs(dv) > stage_dv_tol)
-              ? std::max(base_lat_floor, breakaway_floor)
-              : breakaway_floor;
-            v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.06);
+              ? std::max(base_lat_floor, lat_breakaway_floor)
+              : 0.0;
+            v_v = applyBreakawayFloor1D(dv, v_v, v_v_meas, eff_lat_floor, breakaway_dv_min, 0.05);
           }
         }
 
@@ -2852,9 +2904,11 @@ private:
           return;
         }
         publishOverride(true, vx_odom, vy_odom);
-        publishStatus(
-          std::string(approach_centering_mode_ ? "APPROACH_CENTER dv=" : "APPROACH_STAGE du=") +
-          std::to_string(approach_centering_mode_ ? dv : du).substr(0, 5) + "m");
+        char status_buf[96];
+        std::snprintf(
+          status_buf, sizeof(status_buf), "%s dv=%+.3fm du=%+.3fm",
+          approach_centering_mode_ ? "APPROACH_CENTER" : "APPROACH_STAGE", dv, du);
+        publishStatus(status_buf);
       } else {
         publishOverride(true, 0.0, 0.0);
         if (!approach_arrived_) {
@@ -3877,22 +3931,40 @@ private:
       const double v_lat_meas_trav =
         -vel_meas_trav.vx * s_trav + vel_meas_trav.vy * c_trav;
       if (!entry_centered_) {
-        // Stationary pure-lateral centering: sqrt-deceleration + velocity-damped PD prevents
-        // overshooting ±2.8 cm; ramp a gentle breakaway floor only if stalled > 0.35 s.
+        // Stationary pure-lateral centering: sqrt-deceleration + velocity-damped PD with
+        // sign-flip & velocity-gated breakaway floor (never latches high boost across zero!).
         if (corridor_walls_present && abs_lat > eff_entry_tol) {
+          const double ctrl_dt = 1.0 / std::max(5.0, control_rate_hz_);
+          const int cur_lat_sign = (filtered_lat_err_ > 0.008) ? 1 : ((filtered_lat_err_ < -0.008) ? -1 : 0);
+          if (cur_lat_sign != 0 && traverse_entry_prev_lat_sign_ != 0 &&
+              cur_lat_sign != traverse_entry_prev_lat_sign_)
+          {
+            traverse_entry_lat_stall_sec_ = 0.0;
+          }
+          if (cur_lat_sign != 0) {
+            traverse_entry_prev_lat_sign_ = cur_lat_sign;
+          }
+          if (std::abs(v_lat_meas_trav) < 0.035) {
+            traverse_entry_lat_stall_sec_ = std::min(2.0, traverse_entry_lat_stall_sec_ + ctrl_dt);
+          } else if (std::abs(v_lat_meas_trav) >= 0.06) {
+            traverse_entry_lat_stall_sec_ = 0.0;
+          }
           const double min_spd = tight_precision_mode
             ? std::min(std::abs(min_entry_lateral_speed_), 0.10)
-            : std::min(std::abs(min_entry_lateral_speed_), 0.14);
+            : std::min(std::abs(min_entry_lateral_speed_), 0.13);
           const double max_spd = std::abs(max_lateral_speed_);
-          const double stall_boost = (elapsed > 0.35)
-            ? std::min(max_spd, min_spd + 0.30 * (elapsed - 0.35))
+          const double cap_boost = std::min(max_spd, std::clamp(0.14 + 0.85 * abs_lat, 0.14, 0.28));
+          const double stall_boost = (traverse_entry_lat_stall_sec_ > 0.25)
+            ? std::min(cap_boost, min_spd + 0.18 * (traverse_entry_lat_stall_sec_ - 0.25))
             : 0.0;
           double v_lat = computeSqrtDampedVelocity1D(
             -filtered_lat_err_, v_lat_meas_trav, eff_lat_kp, lateral_kd_,
             lateral_max_decel_, max_spd);
           v_lat = applyBreakawayFloor1D(
-            -filtered_lat_err_, v_lat, v_lat_meas_trav, stall_boost, eff_entry_tol, 0.06);
+            -filtered_lat_err_, v_lat, v_lat_meas_trav, stall_boost, eff_entry_tol, 0.05);
           vel_odom = {-v_lat * s_trav, v_lat * c_trav};
+        } else {
+          traverse_entry_lat_stall_sec_ = 0.0;
         }
       } else {
         vel_odom = computeCenteredTraverseVelocity(
@@ -4293,6 +4365,10 @@ private:
   Point2D approach_stage_odom_{0.0, 0.0};
   bool approach_arrived_{false};
   bool approach_centering_mode_{false};
+  double approach_lat_stall_sec_{0.0};
+  int approach_prev_dv_sign_{0};
+  double traverse_entry_lat_stall_sec_{0.0};
+  int traverse_entry_prev_lat_sign_{0};
   bool approach_from_plan_{false};
   double approach_best_dist_{0.0};
   rclcpp::Time approach_last_progress_time_{0, 0, RCL_ROS_TIME};

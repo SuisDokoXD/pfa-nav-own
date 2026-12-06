@@ -18,9 +18,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "example_interfaces/msg/float32.hpp"
 #include "geometry_msgs/msg/vector3.hpp"
@@ -97,9 +99,10 @@ public:
 
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
     yaw_kp_ = declare_parameter<double>("yaw_kp", 4.5);
-    yaw_kd_ = declare_parameter<double>("yaw_kd", 0.35);
-    max_wz_ = declare_parameter<double>("max_wz", 3.0);
-    min_align_wz_ = declare_parameter<double>("min_align_wz", 0.45);
+    yaw_kd_ = declare_parameter<double>("yaw_kd", 0.65);
+    yaw_max_decel_ = declare_parameter<double>("yaw_max_decel", 7.5);
+    max_wz_ = declare_parameter<double>("max_wz", 4.0);
+    min_align_wz_ = declare_parameter<double>("min_align_wz", 0.16);
     aligned_angle_tol_rad_ = declare_parameter<double>("aligned_angle_tol_deg", 2.5) * kPi / 180.0;
     aligned_vel_tol_rad_s_ = declare_parameter<double>("aligned_vel_tol_rad_s", 0.15);
     aligned_hold_sec_ = declare_parameter<double>("aligned_hold_sec", 0.18);
@@ -110,14 +113,16 @@ public:
       declare_parameter<bool>("align_gimbal_parallel_in_tunnel", true);
     gimbal_tunnel_yaw_offset_rad_ =
       declare_parameter<double>("gimbal_tunnel_yaw_offset_deg", 0.0) * kPi / 180.0;
-    gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 4.0);
-    gimbal_tunnel_align_kd_ = declare_parameter<double>("gimbal_tunnel_align_kd", 0.30);
+    gimbal_tunnel_align_kp_ = declare_parameter<double>("gimbal_tunnel_align_kp", 3.5);
+    gimbal_tunnel_align_kd_ = declare_parameter<double>("gimbal_tunnel_align_kd", 0.35);
+    gimbal_tunnel_max_decel_ = declare_parameter<double>("gimbal_tunnel_max_decel", 6.5);
     gimbal_tunnel_max_wz_ = declare_parameter<double>("gimbal_tunnel_max_wz", 4.5);
-    gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.18);
+    gimbal_tunnel_min_wz_ = declare_parameter<double>("gimbal_tunnel_min_wz", 0.16);
     gimbal_tunnel_align_tol_rad_ =
       declare_parameter<double>("gimbal_tunnel_align_tol_deg", 1.5) * kPi / 180.0;
     gimbal_tunnel_hold_sec_ = declare_parameter<double>("gimbal_tunnel_hold_sec", 0.06);
     gimbal_tunnel_timeout_sec_ = declare_parameter<double>("gimbal_tunnel_timeout_sec", 2.5);
+    gimbal_lock_settle_sec_ = declare_parameter<double>("gimbal_lock_settle_sec", 0.15);
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -128,6 +133,9 @@ public:
         const bool new_active = (msg->y != 0.0);
         const double new_deg = msg->x;
         // Clear latched aligned flag whenever target changes meaningfully or reactivates
+        if (new_active && !align_active_) {
+          align_activated_time_ = now();
+        }
         if (new_active != align_active_ || std::abs(normalizeAngleDeg(new_deg - target_angle_deg_)) > 3.5) {
           aligned_hold_accum_ = 0.0;
           tunnel_yaw_aligned_ = false;
@@ -428,20 +436,181 @@ private:
       }
     }
 
-    // In RELATIVE_GIMBAL mode prefer the high-rate, zero-LIO-lag gimbal_yaw_joint velocity estimate
+    // Step 1: Continuous gimbal yaw spin outside tunnels & forward-lock inside tunnels.
+    // Evaluated BEFORE chassis yaw PD so chassis holds wz=0 while the gimbal slews!
+    // Without this decoupling, mixing 10 Hz (~100 ms stale) gimbal_odom_rad in cmd_deg with
+    // 50 Hz zero-lag joint_states creates a +-26 deg phantom error AND joint_chassis_wz_est_
+    // = (w_c - w_g) feeds -yaw_kd * (-w_g) = +2.9 rad/s positive-feedback yaw whipping.
+    bool hold_chassis_for_gimbal = false;
+    if (std::abs(gimbal_spin_speed_rad_s_) > 1e-4) {
+      const bool startup_ready =
+        odom_ready_ && (t_now - odom_ready_time_).seconds() >= gimbal_spin_startup_delay_sec_;
+      const bool in_tunnel_or_lowered =
+        align_active_ || override_active_ || lifter_moving_ || lifter_current_pos_ != 0;
+
+      float cmd_spin = 0.0f;
+      bool should_spin_patrol = false;
+      bool gimbal_aligning_to_tunnel = false;
+
+      if (!in_tunnel_or_lowered) {
+        gimbal_tunnel_aligned_ = false;
+        has_gimbal_tunnel_target_ = false;
+        has_tunnel_axis_ = false;
+        gimbal_tunnel_hold_accum_ = 0.0;
+        should_spin_patrol = startup_ready;
+        cmd_spin = should_spin_patrol ? static_cast<float>(gimbal_spin_speed_rad_s_) : 0.0f;
+      } else if (
+        align_gimbal_parallel_in_tunnel_ && !gimbal_tunnel_aligned_ &&
+        !lifter_moving_ && lifter_current_pos_ == 0 &&
+        (align_active_ || override_active_) &&
+        has_tunnel_axis_ && (has_odom_gimbal_yaw_ || has_odom_tf))
+      {
+        const double raw_g_yaw = has_odom_gimbal_yaw_ ? odom_gimbal_yaw_rad_ : gimbal_odom_rad;
+        // Phase-lead extrapolation across ~85-110 ms 10 Hz Point-LIO lag using recent issued
+        // world-frame gimbal velocity commands (GimbalController tracks cmd_gimbal_spin at 100 Hz).
+        double pred_dyaw = 0.0;
+        if (has_odom_gimbal_yaw_ && !cmd_spin_history_.empty()) {
+          const double age = (t_now - last_odom_gimbal_stamp_).seconds();
+          if (age > 0.0 && age <= 0.25) {
+            const rclcpp::Time win_start =
+              (age <= 0.16) ? last_odom_gimbal_stamp_
+                            : (t_now - rclcpp::Duration::from_seconds(0.16));
+            for (size_t i = 0; i < cmd_spin_history_.size(); ++i) {
+              const rclcpp::Time t0 = std::max(cmd_spin_history_[i].first, win_start);
+              const rclcpp::Time t1 = (i + 1 < cmd_spin_history_.size())
+                ? std::min(cmd_spin_history_[i + 1].first, t_now)
+                : t_now;
+              const double seg_dt = (t1 - t0).seconds();
+              if (seg_dt > 0.0 && seg_dt < 0.20) {
+                pred_dyaw += cmd_spin_history_[i].second * seg_dt;
+              }
+            }
+            pred_dyaw = std::clamp(0.85 * pred_dyaw, -0.65, 0.65);
+          }
+        }
+        const double pred_g_yaw = normalizeAngleRad(raw_g_yaw + pred_dyaw);
+
+        if (!has_gimbal_tunnel_target_) {
+          gimbal_locked_axis_rad_ = normalizeAngleRad(tunnel_axis_odom_rad_);
+          gimbal_tunnel_target_odom_ =
+            normalizeAngleRad(gimbal_locked_axis_rad_ + gimbal_tunnel_yaw_offset_rad_);
+          has_gimbal_tunnel_target_ = true;
+          gimbal_tunnel_hold_accum_ = 0.0;
+          gimbal_tunnel_align_start_ = t_now;
+        }
+        const double raw_g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - raw_g_yaw);
+        const double g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - pred_g_yaw);
+        const double abs_g_err = std::abs(g_err);
+        const double g_elapsed = (t_now - gimbal_tunnel_align_start_).seconds();
+        const double gimbal_wz_odom =
+          (has_odom_gimbal_yaw_ && (t_now - last_odom_gimbal_stamp_).seconds() <= 0.35)
+          ? odom_gimbal_wz_ : 0.0;
+        const double gimbal_wz = 0.45 * gimbal_wz_odom + 0.55 * last_cmd_spin_;
+        const bool g_in_tol =
+          (std::abs(raw_g_err) <= gimbal_tunnel_align_tol_rad_) &&
+          (abs_g_err <= gimbal_tunnel_align_tol_rad_) &&
+          (std::abs(gimbal_wz_odom) <= 0.45);
+        if (g_in_tol) {
+          gimbal_tunnel_hold_accum_ += dt;
+        } else {
+          gimbal_tunnel_hold_accum_ = 0.0;
+        }
+        if (
+          gimbal_tunnel_hold_accum_ >= gimbal_tunnel_hold_sec_ ||
+          g_elapsed >= gimbal_tunnel_timeout_sec_)
+        {
+          gimbal_tunnel_aligned_ = true;
+          gimbal_locked_time_ = t_now;
+          cmd_spin = 0.0f;
+          RCLCPP_INFO(
+            get_logger(),
+            "Gimbal forward-locked to tunnel (axis=%.1fdeg target=%.1fdeg cur=%.1fdeg err=%.1fdeg, %.2fs).",
+            gimbal_locked_axis_rad_ * 180.0 / kPi,
+            gimbal_tunnel_target_odom_ * 180.0 / kPi,
+            raw_g_yaw * 180.0 / kPi,
+            raw_g_err * 180.0 / kPi, g_elapsed);
+        } else {
+          double gwz = 0.0;
+          if (abs_g_err > gimbal_tunnel_align_tol_rad_) {
+            gwz = computeSqrtDampedVelocity1D(
+              g_err, gimbal_wz, gimbal_tunnel_align_kp_, gimbal_tunnel_align_kd_,
+              gimbal_tunnel_max_decel_, gimbal_tunnel_max_wz_);
+            const double fine_band =
+              std::max(gimbal_tunnel_align_tol_rad_ * 4.0, 6.0 * kPi / 180.0);
+            const double eff_min = (abs_g_err < fine_band)
+              ? (0.06 + (gimbal_tunnel_min_wz_ - 0.06) *
+                 ((abs_g_err - gimbal_tunnel_align_tol_rad_) /
+                  std::max(fine_band - gimbal_tunnel_align_tol_rad_, 1e-4)))
+              : gimbal_tunnel_min_wz_;
+            gwz = applyBreakawayFloor1D(
+              g_err, gwz, gimbal_wz, eff_min, gimbal_tunnel_align_tol_rad_, 0.12);
+          }
+          cmd_spin = static_cast<float>(gwz);
+          gimbal_aligning_to_tunnel = true;
+        }
+      }
+
+      if (gimbal_aligning_to_tunnel) {
+        hold_chassis_for_gimbal = true;
+      } else if (
+        align_gimbal_parallel_in_tunnel_ && gimbal_tunnel_aligned_ &&
+        gimbal_locked_time_.nanoseconds() > 0 &&
+        (t_now - gimbal_locked_time_).seconds() < gimbal_lock_settle_sec_)
+      {
+        // Wait ~1.5 Point-LIO odom frames after gimbal hard-lock so tunnel_align_supervisor's
+        // cmd_deg reflects the locked stationary gimbal with zero residual lag step.
+        hold_chassis_for_gimbal = true;
+      } else if (
+        align_gimbal_parallel_in_tunnel_ && align_active_ && !gimbal_tunnel_aligned_ &&
+        !has_tunnel_axis_ && !lifter_moving_ && lifter_current_pos_ == 0 &&
+        align_activated_time_.nanoseconds() > 0 &&
+        (t_now - align_activated_time_).seconds() < 0.08)
+      {
+        // Avoid a 1-tick chassis kick if tunnel_align arrives milliseconds before tunnel_axis_odom_rad.
+        hold_chassis_for_gimbal = true;
+      }
+
+      if (should_spin_patrol != gimbal_spin_active_) {
+        gimbal_spin_active_ = should_spin_patrol;
+        RCLCPP_INFO(
+          get_logger(),
+          "Gimbal continuous spin %s (cmd=%.2f rad/s).",
+          should_spin_patrol ? "ACTIVE" : "PAUSED", cmd_spin);
+      }
+      last_cmd_spin_ = static_cast<double>(cmd_spin);
+      cmd_spin_history_.emplace_back(t_now, last_cmd_spin_);
+      while (cmd_spin_history_.size() > 25 &&
+             (t_now - cmd_spin_history_.front().first).seconds() > 0.35)
+      {
+        cmd_spin_history_.pop_front();
+      }
+      example_interfaces::msg::Float32 spin_msg;
+      spin_msg.data = cmd_spin;
+      gimbal_spin_pub_->publish(spin_msg);
+    }
+
+    // Step 2: Chassis yaw alignment (runs cleanly once gimbal is stationary and locked).
+    // In RELATIVE_GIMBAL mode with locked gimbal (w_g == 0), joint_chassis_wz_est_ == w_c is exact
+    // zero-LIO-lag 50 Hz chassis yaw rate.
     const double active_chassis_wz =
       (align_mode_ == AlignAngleMode::RELATIVE_GIMBAL && has_joint_wz_est_)
       ? joint_chassis_wz_est_
       : est_chassis_wz_;
 
-    // Chassis yaw alignment PID when align_active_ is true
     std_msgs::msg::Bool active_msg;
     active_msg.data = align_active_;
     align_wz_active_pub_->publish(active_msg);
 
     const bool has_align_feedback =
       (align_mode_ == AlignAngleMode::RELATIVE_GIMBAL) ? has_rel_tf : has_odom_tf;
-    if (align_active_ && has_align_feedback) {
+    if (align_active_ && hold_chassis_for_gimbal) {
+      // Actively hold chassis wz=0 to damp patrol spin smoothly while gimbal snaps forward.
+      aligned_hold_accum_ = 0.0;
+      tunnel_yaw_aligned_ = false;
+      example_interfaces::msg::Float32 wz_msg;
+      wz_msg.data = 0.0f;
+      align_wz_pub_->publish(wz_msg);
+    } else if (align_active_ && has_align_feedback) {
       const double signed_target_rad =
         normalizeAngleRad(align_angle_sign_ * target_angle_deg_ * kPi / 180.0);
       double err_rad = 0.0;
@@ -452,9 +621,9 @@ private:
         err_rad = normalizeAngleRad(signed_target_rad - chassis_imu_yaw);
       }
 
-      double wz = std::clamp(yaw_kp_ * err_rad - yaw_kd_ * active_chassis_wz, -max_wz_, max_wz_);
-      // Apply gentle breakaway speed only outside angle tolerance (ramping smoothly down to 0.06 rad/s
-      // near the tolerance edge so the chassis settles crisply without ±3 deg limit-cycle oscillation).
+      double wz = computeSqrtDampedVelocity1D(
+        err_rad, active_chassis_wz, yaw_kp_, yaw_kd_, yaw_max_decel_, max_wz_);
+      // Apply gentle breakaway speed only when genuinely creeping outside angle tolerance.
       const double abs_err = std::abs(err_rad);
       if (abs_err > aligned_angle_tol_rad_) {
         const double fine_band = std::max(aligned_angle_tol_rad_ * 2.5, 6.0 * kPi / 180.0);
@@ -463,7 +632,7 @@ private:
              std::max(fine_band - aligned_angle_tol_rad_, 1e-4)))
           : min_align_wz_;
         wz = applyBreakawayFloor1D(
-          err_rad, wz, active_chassis_wz, eff_min_wz, aligned_angle_tol_rad_, eff_min_wz);
+          err_rad, wz, active_chassis_wz, eff_min_wz, aligned_angle_tol_rad_, 0.12);
       }
       example_interfaces::msg::Float32 wz_msg;
       wz_msg.data = static_cast<float>(wz);
@@ -490,106 +659,6 @@ private:
       example_interfaces::msg::Float32 wz_msg;
       wz_msg.data = 0.0f;
       align_wz_pub_->publish(wz_msg);
-    }
-
-    // Continuous gimbal yaw spin for 360-deg dual-LiDAR scanning outside tunnels:
-    //  - Wait until Point-LIO odom TF has settled (IMU_init done) before spinning.
-    //  - Upon entering a tunnel, align gimbal_yaw strictly FORWARD along tunnel_axis_odom_rad_
-    //    (fold=1, NEVER 180-deg backward!) plus gimbal_tunnel_yaw_offset_rad_ so the physical
-    //    turret barrel points dead-straight down the tunnel centerline within <= 1.5 deg, then
-    //    hard-lock for the entire crossing.
-    if (std::abs(gimbal_spin_speed_rad_s_) > 1e-4) {
-      const bool startup_ready =
-        odom_ready_ && (t_now - odom_ready_time_).seconds() >= gimbal_spin_startup_delay_sec_;
-      const bool in_tunnel_or_lowered =
-        align_active_ || override_active_ || lifter_moving_ || lifter_current_pos_ != 0;
-
-      float cmd_spin = 0.0f;
-      bool should_spin_patrol = false;
-      bool gimbal_aligning_to_tunnel = false;
-
-      if (!in_tunnel_or_lowered) {
-        gimbal_tunnel_aligned_ = false;
-        has_gimbal_tunnel_target_ = false;
-        has_tunnel_axis_ = false;
-        gimbal_tunnel_hold_accum_ = 0.0;
-        should_spin_patrol = startup_ready;
-        cmd_spin = should_spin_patrol ? static_cast<float>(gimbal_spin_speed_rad_s_) : 0.0f;
-      } else if (
-        align_gimbal_parallel_in_tunnel_ && !gimbal_tunnel_aligned_ &&
-        !lifter_moving_ && lifter_current_pos_ == 0 &&
-        (align_active_ || override_active_) &&
-        has_tunnel_axis_ && (has_odom_gimbal_yaw_ || has_odom_tf))
-      {
-        const double cur_g_yaw = has_odom_gimbal_yaw_ ? odom_gimbal_yaw_rad_ : gimbal_odom_rad;
-        if (!has_gimbal_tunnel_target_) {
-          gimbal_locked_axis_rad_ = normalizeAngleRad(tunnel_axis_odom_rad_);
-          gimbal_tunnel_target_odom_ =
-            normalizeAngleRad(gimbal_locked_axis_rad_ + gimbal_tunnel_yaw_offset_rad_);
-          has_gimbal_tunnel_target_ = true;
-          gimbal_tunnel_hold_accum_ = 0.0;
-          gimbal_tunnel_align_start_ = t_now;
-        }
-        const double g_err = normalizeAngleRad(gimbal_tunnel_target_odom_ - cur_g_yaw);
-        const double abs_g_err = std::abs(g_err);
-        const double g_elapsed = (t_now - gimbal_tunnel_align_start_).seconds();
-        if (abs_g_err <= gimbal_tunnel_align_tol_rad_) {
-          gimbal_tunnel_hold_accum_ += dt;
-        } else {
-          gimbal_tunnel_hold_accum_ = 0.0;
-        }
-        if (
-          gimbal_tunnel_hold_accum_ >= gimbal_tunnel_hold_sec_ ||
-          g_elapsed >= gimbal_tunnel_timeout_sec_)
-        {
-          gimbal_tunnel_aligned_ = true;
-          cmd_spin = 0.0f;
-          RCLCPP_INFO(
-            get_logger(),
-            "Gimbal forward-locked to tunnel (axis=%.1fdeg target=%.1fdeg cur=%.1fdeg err=%.1fdeg, %.2fs).",
-            gimbal_locked_axis_rad_ * 180.0 / kPi,
-            gimbal_tunnel_target_odom_ * 180.0 / kPi,
-            cur_g_yaw * 180.0 / kPi,
-            g_err * 180.0 / kPi, g_elapsed);
-        } else {
-          double gwz = 0.0;
-          if (abs_g_err > gimbal_tunnel_align_tol_rad_) {
-            const double gimbal_wz =
-              (has_odom_gimbal_yaw_ && (t_now - last_odom_gimbal_stamp_).seconds() <= 0.35)
-              ? odom_gimbal_wz_ : 0.0;
-            gwz = std::clamp(
-              gimbal_tunnel_align_kp_ * g_err - gimbal_tunnel_align_kd_ * gimbal_wz,
-              -gimbal_tunnel_max_wz_, gimbal_tunnel_max_wz_);
-            const double fine_band =
-              std::max(gimbal_tunnel_align_tol_rad_ * 4.0, 6.0 * kPi / 180.0);
-            const double eff_min = (abs_g_err < fine_band)
-              ? (0.06 + (gimbal_tunnel_min_wz_ - 0.06) *
-                 ((abs_g_err - gimbal_tunnel_align_tol_rad_) /
-                  std::max(fine_band - gimbal_tunnel_align_tol_rad_, 1e-4)))
-              : gimbal_tunnel_min_wz_;
-            gwz = applyBreakawayFloor1D(
-              g_err, gwz, gimbal_wz, eff_min, gimbal_tunnel_align_tol_rad_, eff_min);
-          }
-          cmd_spin = static_cast<float>(gwz);
-          gimbal_aligning_to_tunnel = true;
-        }
-      }
-
-      if (gimbal_aligning_to_tunnel) {
-        // Hold off reporting chassis yaw aligned until the gimbal parallel snap finishes & locks.
-        aligned_hold_accum_ = 0.0;
-        tunnel_yaw_aligned_ = false;
-      }
-      if (should_spin_patrol != gimbal_spin_active_) {
-        gimbal_spin_active_ = should_spin_patrol;
-        RCLCPP_INFO(
-          get_logger(),
-          "Gimbal continuous spin %s (cmd=%.2f rad/s).",
-          should_spin_patrol ? "ACTIVE" : "PAUSED", cmd_spin);
-      }
-      example_interfaces::msg::Float32 spin_msg;
-      spin_msg.data = cmd_spin;
-      gimbal_spin_pub_->publish(spin_msg);
     }
 
     // Publish /lifter_state matching gimbal_bridge layout:
@@ -643,9 +712,10 @@ private:
   double imu_yaw_offset_rad_{0.0};
   double control_rate_hz_{50.0};
   double yaw_kp_{4.5};
-  double yaw_kd_{0.35};
-  double max_wz_{3.0};
-  double min_align_wz_{0.45};
+  double yaw_kd_{0.65};
+  double yaw_max_decel_{7.5};
+  double max_wz_{4.0};
+  double min_align_wz_{0.16};
   double aligned_angle_tol_rad_{0.0436};
   double aligned_vel_tol_rad_s_{0.15};
   double aligned_hold_sec_{0.18};
@@ -654,13 +724,15 @@ private:
   double gimbal_spin_startup_delay_sec_{1.0};
   bool align_gimbal_parallel_in_tunnel_{true};
   double gimbal_tunnel_yaw_offset_rad_{0.0};
-  double gimbal_tunnel_align_kp_{4.0};
-  double gimbal_tunnel_align_kd_{0.30};
+  double gimbal_tunnel_align_kp_{3.5};
+  double gimbal_tunnel_align_kd_{0.35};
+  double gimbal_tunnel_max_decel_{6.5};
   double gimbal_tunnel_max_wz_{4.5};
-  double gimbal_tunnel_min_wz_{0.18};
+  double gimbal_tunnel_min_wz_{0.16};
   double gimbal_tunnel_align_tol_rad_{0.02618};
   double gimbal_tunnel_hold_sec_{0.06};
   double gimbal_tunnel_timeout_sec_{2.5};
+  double gimbal_lock_settle_sec_{0.15};
   double lifter_pos_top_m_{0.0};
   double lifter_pos_bottom_m_{-0.19179};
   double lifter_pos_middle_m_{-0.095895};
@@ -685,6 +757,10 @@ private:
   double gimbal_tunnel_hold_accum_{0.0};
   bool gimbal_tunnel_aligned_{false};
   rclcpp::Time gimbal_tunnel_align_start_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time gimbal_locked_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time align_activated_time_{0, 0, RCL_ROS_TIME};
+  double last_cmd_spin_{0.0};
+  std::deque<std::pair<rclcpp::Time, double>> cmd_spin_history_;
   double target_angle_deg_{0.0};
   double aligned_hold_accum_{0.0};
   bool tunnel_yaw_aligned_{false};

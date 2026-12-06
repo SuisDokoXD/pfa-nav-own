@@ -264,8 +264,61 @@ TunnelEstimate evaluateSingleHeadingRel(
     }
   }
 
-  const double med_left_y = computeMedianInPlace(left_ys, nl);
-  const double med_right_y = computeMedianInPlace(right_ys, nr);
+  const double req_wall_len_pre =
+    require_forward_walls ? params.min_wall_length : std::min(params.min_wall_length, 0.30);
+  const int min_fwd_pre = std::max(1, params.min_slices_per_side - 1);
+
+  // Prefer the innermost well-supported parallel wall band when a shorter lane curb lies inside
+  // a longer outer arena wall across a wide discovery ROI (prevents the median from jumping past
+  // a real lane curb onto the arena perimeter wall and synthesizing a double-wide fake corridor!).
+  auto selectInnerWallRefY = [&](const Point2D * pts, double * ys, size_t n, bool is_left) -> double {
+    const double med = computeMedianInPlace(ys, n);
+    if (static_cast<int>(n) < params.min_slices_per_side * 2) {
+      return med;
+    }
+    // Sort ys by ascending distance from centerline (|y|): left is positive, right is negative.
+    std::sort(ys, ys + n, [is_left](double a, double b) {
+      return is_left ? (a < b) : (a > b);
+    });
+    const double med_abs = std::abs(med);
+    for (size_t i = 0; i < n; ++i) {
+      const double cand = ys[i];
+      if (std::abs(cand) >= med_abs - 0.5 * params.wall_inlier_band) {
+        break;
+      }
+      int cnt = 0;
+      int fwd = 0;
+      double min_x = std::numeric_limits<double>::infinity();
+      double max_x = -std::numeric_limits<double>::infinity();
+      double sum_y = 0.0;
+      for (size_t j = 0; j < n; ++j) {
+        if (std::abs(pts[j].y - cand) <= params.wall_inlier_band) {
+          ++cnt;
+          sum_y += pts[j].y;
+          if (pts[j].x > 0.0) {
+            ++fwd;
+          }
+          if (pts[j].x < min_x) {
+            min_x = pts[j].x;
+          }
+          if (pts[j].x > max_x) {
+            max_x = pts[j].x;
+          }
+        }
+      }
+      if (
+        cnt >= params.min_slices_per_side &&
+        (max_x - min_x) >= req_wall_len_pre &&
+        (!require_forward_walls || fwd >= min_fwd_pre))
+      {
+        return sum_y / static_cast<double>(cnt);
+      }
+    }
+    return med;
+  };
+
+  const double med_left_y = selectInnerWallRefY(raw_left, left_ys, nl, true);
+  const double med_right_y = selectInnerWallRefY(raw_right, right_ys, nr, false);
 
   size_t nil = 0;
   size_t nir = 0;
@@ -448,17 +501,25 @@ TunnelEstimate evaluateSingleHeadingRel(
 
   const double refined_heading = normalizeAngleRad(seed_heading_rad + delta_rad);
 
-  // During corridor discovery, verify the overlapping corridor interior is passable (not capped by
-  // a solid perpendicular room wall across >=45% of the corridor width).
+  // During corridor discovery, verify the overlapping corridor interior is passable:
+  //  1) Not capped by a solid perpendicular room wall across >=45% of the corridor width;
+  //  2) Not split down the middle by a longitudinal dividing curb/wall (e.g. a lane curb between
+  //     an inner wall and a farther arena perimeter wall).
   if (require_forward_walls && params.max_interior_block_points > 0) {
     const double cr = std::cos(refined_heading);
     const double sr = std::sin(refined_heading);
     const double w_lo = -right_dist + params.interior_margin_m;
     const double w_hi = left_dist - params.interior_margin_m;
+    const double mid_margin = std::max(params.interior_margin_m, 0.18);
+    const double mid_lo = -right_dist + mid_margin;
+    const double mid_hi = left_dist - mid_margin;
     if (w_hi > w_lo) {
       int interior_hits = 0;
       double min_int_w = std::numeric_limits<double>::infinity();
       double max_int_w = -std::numeric_limits<double>::infinity();
+      int divider_hits = 0;
+      double min_div_u = std::numeric_limits<double>::infinity();
+      double max_div_u = -std::numeric_limits<double>::infinity();
       for (const auto & d : rel_pts) {
         const double u = d.x * cr + d.y * sr;
         const double w = -d.x * sr + d.y * cr;
@@ -470,12 +531,26 @@ TunnelEstimate evaluateSingleHeadingRel(
           if (w > max_int_w) {
             max_int_w = w;
           }
+          if (mid_hi > mid_lo && w >= mid_lo && w <= mid_hi) {
+            divider_hits++;
+            if (u < min_div_u) {
+              min_div_u = u;
+            }
+            if (u > max_div_u) {
+              max_div_u = u;
+            }
+          }
         }
       }
       if (
         interior_hits >= params.max_interior_block_points &&
         (max_int_w - min_int_w) >= 0.45 * corridor_width)
       {
+        return est;
+      }
+      const int min_div_pts = std::max(6, params.max_interior_block_points);
+      const double min_div_span = std::min(0.45, 0.55 * overlap_u);
+      if (divider_hits >= min_div_pts && (max_div_u - min_div_u) >= min_div_span) {
         return est;
       }
     }

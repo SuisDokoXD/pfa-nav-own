@@ -35,13 +35,13 @@ global_costmap:
       robot_radius: 0.20
       footprint_padding: 0.0
       inflation_layer:
-        cost_scaling_factor: 10.0
-        inflation_radius: 0.38
+        cost_scaling_factor: 12.0
+        inflation_radius: 0.34
 
 planner_server:
   ros__parameters:
     GridBased:
-      cost_travel_multiplier: 1.5
+      cost_travel_multiplier: 1.2
 
 bt_navigator:
   ros__parameters:

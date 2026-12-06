@@ -895,4 +895,192 @@ TEST(TunnelGeometryTest, ApproachCenteringWith100msLagDoesNotPingPong)
   (void)err_old;
 }
 
+TEST(TunnelGeometryTest, InnerLaneCurbPreferredOverLongerArenaPerimeterWall)
+{
+  // Reproduces stage1_left_v2 outer lane geometry in a 5.0 m discovery ROI:
+  // Robot at (10.5, 6.95) facing west (-180 deg).
+  // South divider wall at y=6.55 (+0.40 left), shorter north lane curb at y=7.35 (-0.40 right,
+  // x in [8.2, 10.6]), and long arena perimeter wall at y=8.02 (-1.07 right, x in [5.5, 11.2]).
+  // Previously the 5.0 m ROI median jumped across y=7.35 to y=8.02 -> false width=1.47 m centered
+  // directly on top of the y=7.35 curb!
+  std::vector<Point2D> pts;
+  for (double x = 8.2; x <= 10.6; x += 0.12) {
+    pts.push_back({x, 6.55});
+    pts.push_back({x, 7.35});
+  }
+  for (double x = 5.5; x <= 11.2; x += 0.12) {
+    pts.push_back({x, 8.02});
+  }
+
+  TunnelEstimatorParams p;
+  p.roi_min_x = -0.7;
+  p.roi_max_x = 5.0;
+  p.min_half_width = 0.05;
+  p.max_half_width = 1.25;
+  p.min_corridor_width = 0.68;
+  p.max_corridor_width = 1.55;  // Even with wide limit, MUST lock the true 0.80 m inner lane!
+  p.slice_length = 0.18;
+  p.wall_inlier_band = 0.25;
+  p.min_slices_per_side = 3;
+
+  const TunnelEstimate est = estimateTunnelFromWalls(pts, {10.5, 6.95}, deg2rad(180.0), p, false);
+  ASSERT_TRUE(est.valid);
+  EXPECT_NEAR(est.corridor_width_m, 0.80, 0.05);
+  EXPECT_NEAR(est.lateral_offset_m, 0.00, 0.05);
+}
+
+TEST(TunnelGeometryTest, LongitudinalDividerWallInsideWideSpanRejected)
+{
+  // Two outer walls 1.48 m apart (y = +-0.74 m) with a sparse longitudinal dividing curb running
+  // down the interior (y = +0.02 m, x in [0.5, 2.1]) -> MUST reject as a fake split corridor!
+  std::vector<Point2D> pts;
+  for (double x = -0.5; x <= 3.5; x += 0.15) {
+    pts.push_back({x, +0.74});
+    pts.push_back({x, -0.74});
+  }
+  for (double x = 0.6; x <= 2.0; x += 0.20) {
+    pts.push_back({x, +0.02});
+  }
+
+  TunnelEstimatorParams p;
+  p.roi_min_x = -0.7;
+  p.roi_max_x = 3.5;
+  p.min_half_width = 0.05;
+  p.max_half_width = 1.25;
+  p.min_corridor_width = 0.68;
+  p.max_corridor_width = 1.55;
+  p.slice_length = 0.18;
+  p.wall_inlier_band = 0.20;
+  p.min_slices_per_side = 3;
+  p.max_interior_block_points = 5;
+
+  const TunnelEstimate est = estimateTunnelFromWalls(pts, {0.0, 0.0}, 0.0, p, false);
+  EXPECT_FALSE(est.valid);
+}
+
+TEST(TunnelGeometryTest, ChassisYawDecoupledFromGimbalSlewEliminatesWhip)
+{
+  // Closed-loop 50 Hz simulation reproducing STOP_AND_ALIGN_GIMBAL:
+  // Chassis starts at +20 deg (target 0 deg); gimbal starts at -120 deg (target +17.5 deg).
+  // 10 Hz Point-LIO odometry has 100 ms transport lag (5 ticks at 50 Hz).
+  auto runSim = [](bool coupled_legacy) {
+    const double dt = 0.02;
+    const double target_c = 0.0;
+    const double target_g = deg2rad(17.54);
+    double th_c = deg2rad(20.0);
+    double w_c = 0.0;
+    double th_g = deg2rad(-120.0);
+    double w_g = 0.0;
+    double g_pipe[6];
+    for (double & v : g_pipe) {
+      v = th_g;
+    }
+    double held_g_odom = th_g;
+    double est_gwz = 0.0;
+    double cmd_spin_hist[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double joint_wz = 0.0;
+    double prev_joint = normalizeAngleRad(th_g - th_c);
+    bool g_locked = false;
+    double g_hold = 0.0;
+    double g_lock_t = -1.0;
+    int c_reversals = 0;
+    int prev_c_sign = 1;
+    double max_c_overshoot_deg = 0.0;
+    double max_c_wrong_way_deg = 0.0;
+    double g_overshoot_deg = 0.0;
+
+    for (int k = 0; k < 150; ++k) {
+      const double t = k * dt;
+      if (k % 5 == 0) {
+        const double ng = g_pipe[0];
+        const double raw_gwz = normalizeAngleRad(ng - held_g_odom) / 0.10;
+        est_gwz = 0.35 * est_gwz + 0.65 * raw_gwz;
+        held_g_odom = ng;
+      }
+      const double cur_joint = normalizeAngleRad(th_g - th_c);
+      const double raw_jwz = normalizeAngleRad(-(cur_joint - prev_joint)) / dt;
+      joint_wz = 0.65 * joint_wz + 0.35 * raw_jwz;
+      prev_joint = cur_joint;
+
+      double cmd_spin = 0.0;
+      if (!g_locked) {
+        double pred_g = held_g_odom;
+        if (!coupled_legacy) {
+          double dy = 0.0;
+          for (int i = 0; i < 5; ++i) {
+            dy += cmd_spin_hist[i] * dt;
+          }
+          pred_g = normalizeAngleRad(held_g_odom + 0.85 * dy);
+        }
+        const double raw_ge = normalizeAngleRad(target_g - held_g_odom);
+        const double ge = normalizeAngleRad(target_g - pred_g);
+        const bool in_tol = coupled_legacy
+          ? (std::abs(raw_ge) <= deg2rad(1.5))
+          : (std::abs(raw_ge) <= deg2rad(1.5) && std::abs(ge) <= deg2rad(1.5) && std::abs(est_gwz) <= 0.45);
+        g_hold = in_tol ? (g_hold + dt) : 0.0;
+        if (g_hold >= 0.06) {
+          g_locked = true;
+          g_lock_t = t;
+        } else if (std::abs(ge) > deg2rad(1.5)) {
+          if (coupled_legacy) {
+            cmd_spin = std::clamp(4.0 * ge - 0.30 * est_gwz, -4.5, 4.5);
+          } else {
+            const double gwz_mix = 0.45 * est_gwz + 0.55 * cmd_spin_hist[5];
+            cmd_spin = computeSqrtDampedVelocity1D(ge, gwz_mix, 3.5, 0.35, 6.5, 4.5);
+          }
+        }
+      }
+
+      const double cmd_deg = rad2deg(normalizeAngleRad(target_c - held_g_odom));
+      const double chassis_rel_g = -cur_joint;
+      const double c_err = normalizeAngleRad(deg2rad(cmd_deg) - chassis_rel_g);
+      double cmd_wz = 0.0;
+      if (coupled_legacy) {
+        cmd_wz = std::clamp(6.0 * c_err - 0.65 * joint_wz, -5.0, 5.0);
+      } else if (g_locked && (t - g_lock_t) >= 0.15) {
+        cmd_wz = computeSqrtDampedVelocity1D(c_err, joint_wz, 4.5, 0.65, 7.5, 4.0);
+      }
+
+      // First-order actuator response (gimbal tau=0.05s, chassis yaw tau=0.14s)
+      w_g += (dt / 0.05) * (cmd_spin - w_g);
+      w_c += (dt / 0.14) * (cmd_wz - w_c);
+      th_g = normalizeAngleRad(th_g + w_g * dt);
+      th_c = normalizeAngleRad(th_c + w_c * dt);
+      for (int i = 0; i < 5; ++i) {
+        g_pipe[i] = g_pipe[i + 1];
+        cmd_spin_hist[i] = cmd_spin_hist[i + 1];
+      }
+      g_pipe[5] = th_g;
+      cmd_spin_hist[5] = cmd_spin;
+
+      const double c_deg = rad2deg(th_c);
+      max_c_overshoot_deg = std::max(max_c_overshoot_deg, -c_deg);
+      max_c_wrong_way_deg = std::max(max_c_wrong_way_deg, c_deg - 20.0);
+      g_overshoot_deg = std::max(g_overshoot_deg, rad2deg(normalizeAngleRad(th_g - target_g)));
+      if (std::abs(c_deg) > 3.5) {
+        const int s = (c_deg > 0.0) ? 1 : -1;
+        if (s != prev_c_sign) {
+          ++c_reversals;
+          prev_c_sign = s;
+        }
+      }
+    }
+    return std::tuple<int, double, double, double>(
+      c_reversals, max_c_wrong_way_deg, max_c_overshoot_deg, g_overshoot_deg);
+  };
+
+  const auto [rev_old, wrong_old, ov_old, gov_old] = runSim(true);
+  const auto [rev_new, wrong_new, ov_new, gov_new] = runSim(false);
+  // Legacy coupled loop violently whips the chassis the WRONG way (+>30 deg!) while gimbal slews
+  EXPECT_GT(wrong_old, 25.0);
+  // Decoupled loop has ZERO wrong-way whip, ZERO sign reversals, and near-zero overshoot!
+  EXPECT_EQ(rev_new, 0);
+  EXPECT_LT(wrong_new, 0.5);
+  EXPECT_LT(ov_new, 1.5);
+  EXPECT_LT(gov_new, 3.0);
+  (void)rev_old;
+  (void)ov_old;
+  (void)gov_old;
+}
+
 }  // namespace tunnel_align
