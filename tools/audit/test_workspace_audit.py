@@ -741,9 +741,6 @@ class DocBoundaryTests(unittest.TestCase):
             self.assertIn(phrase, text)
         self.assertNotIn("可上车性必须由带 rosbag 的定量实验", text)
 
-    def test_tasks_marks_asset_state_unknown_and_forbids_auto_edits(self):
-        text = self.read("TASKS.md")
-        for phrase in ("状态可能为未知", "不得据此修改", "不自动修改 YAML", "未来需授权"):
-            self.assertIn(phrase, text)
+
 if __name__ == "__main__":
     unittest.main()

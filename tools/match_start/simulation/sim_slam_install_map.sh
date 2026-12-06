@@ -4,6 +4,31 @@ set -Eeuo pipefail
 # One-key Gazebo + simulation SLAM helper.
 # Start Gazebo and simulation SLAM, then press Ctrl+C after mapping. The script saves the
 # final grid map and installs the newest PCD into simulation prior-navigation paths.
+# Defaults to robot_model:=new_sentry_robot (override with ROBOT_MODEL=simulation_robot).
+
+usage() {
+  cat <<'EOF'
+Usage: sim_slam_install_map.sh [gazebo_world] [key:=value ...]
+
+Defaults:
+  WORLD                   rmuc_2027
+  INSTALL_NAME            game
+  ROBOT_MODEL             new_sentry_robot (enables voxel_clearance & tunnel_align by default)
+  NAMESPACE               red_standard_robot1
+  GAZEBO_STARTUP_SECONDS  8
+  SAVE_TIMEOUT            20s
+
+Examples:
+  ./tools/match_start/simulation/sim_slam_install_map.sh
+  INSTALL_NAME=rmuc_2027 ./tools/match_start/simulation/sim_slam_install_map.sh rmuc_2027
+  ROBOT_MODEL=simulation_robot ./tools/match_start/simulation/sim_slam_install_map.sh
+EOF
+}
+
+if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+  usage
+  exit 0
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 BRINGUP_DIR="$SCRIPT_DIR/src/pb2025_sentry_nav/pb2025_nav_bringup"
@@ -13,6 +38,7 @@ SIM_PCD_DIR="$BRINGUP_DIR/pcd/simulation"
 
 NAMESPACE="${NAMESPACE:-red_standard_robot1}"
 WORLD="${WORLD:-rmuc_2027}"
+ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 INSTALL_NAME="${INSTALL_NAME:-game}"
 MAP_NAME="${MAP_NAME:-}"
 SAVE_TIMEOUT="${SAVE_TIMEOUT:-20s}"
@@ -21,6 +47,14 @@ GAZEBO_STARTUP_SECONDS="${GAZEBO_STARTUP_SECONDS:-8}"
 SESSION_ID="$(date +%Y%m%d_%H%M%S)"
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/build/sim_slam_install/$SESSION_ID}"
 BACKUP_DIR="${PFA_BACKUP_DIR:-${HOME:-/home/pfa}/.cache/pfa-nav-backups}"
+
+if [[ "$ROBOT_MODEL" == "new_sentry_robot" ]]; then
+  USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-True}"
+  USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-True}"
+else
+  USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-False}"
+  USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-False}"
+fi
 
 if [[ $# -gt 0 && "$1" != *":="* ]]; then
   WORLD="$1"
@@ -34,6 +68,15 @@ fi
 MAP_BASE="$WORK_DIR/$MAP_NAME"
 
 launch_args=("$@")
+
+has_launch_arg() {
+  local key="$1"
+  local item
+  for item in "${launch_args[@]}"; do
+    [[ "$item" == "${key}:="* ]] && return 0
+  done
+  return 1
+}
 
 log() {
   echo "[sim_slam_install] $*"
@@ -188,7 +231,9 @@ cleanup() {
 Done.
 
 Simulation prior navigation can now be started with:
-  ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py world:=$INSTALL_NAME slam:=False
+  NAV_WORLD=$INSTALL_NAME ROBOT_MODEL=$ROBOT_MODEL ./tools/match_start/simulation/sim_prior_nav_game.sh $WORLD
+  # or directly:
+  ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py world:=$INSTALL_NAME robot_model:=$ROBOT_MODEL slam:=False use_voxel_clearance:=$USE_VOXEL_CLEARANCE use_tunnel_align:=$USE_TUNNEL_ALIGN
 
 Installed:
   $SIM_MAP_DIR/$INSTALL_NAME.yaml
@@ -209,19 +254,27 @@ export ROS_LOG_DIR
 gazebo_cmd=(
   ros2 launch rmu_gazebo_simulator bringup_sim.launch.py
   world:="$WORLD"
+  robot_model:="$ROBOT_MODEL"
 )
 
 slam_cmd=(
   ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py
   world:="$WORLD"
+  robot_model:="$ROBOT_MODEL"
   slam:=True
   namespace:="$NAMESPACE"
   auto_save_map:=False
   auto_save_pcd:=True
-  "${launch_args[@]}"
 )
+if ! has_launch_arg "use_voxel_clearance"; then
+  slam_cmd+=(use_voxel_clearance:="$USE_VOXEL_CLEARANCE")
+fi
+if ! has_launch_arg "use_tunnel_align"; then
+  slam_cmd+=(use_tunnel_align:="$USE_TUNNEL_ALIGN")
+fi
+slam_cmd+=("${launch_args[@]}")
 
-log "Starting Gazebo world: $WORLD"
+log "Starting Gazebo world: $WORLD (robot_model=$ROBOT_MODEL)"
 printf '[sim_slam_install] gazebo command:'
 printf ' %q' "${gazebo_cmd[@]}"
 printf '\n'

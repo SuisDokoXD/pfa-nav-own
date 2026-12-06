@@ -314,14 +314,18 @@ ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
 python3 tools/map/paint_tunnel_mask.py <MAP_YAML>
 ```
 
-- **工作区维护与审计**：
+- **工作区维护、测试场与回归工具**（完整索引见 `tools/README.md`）：
 
 ```bash
-# 预览可清理的未跟踪/gitignored 运行垃圾（默认 --dry-run，不删除任何文件）
+# 预览 / 执行清理未跟踪/gitignored 运行垃圾（默认 --dry-run，不删除任何文件）
 bash tools/maintenance/clean_workspace.sh
-
-# 执行清理（保留 Git 跟踪文件、实车配置/地图/点云及仿真 game.* 先验资产）
 bash tools/maintenance/clean_workspace.sh --apply
+
+# 启动合成/裁剪测试场景（--list 查看全部 5 个场景）
+bash tools/match_start/simulation/sim_test_world.sh --list
+
+# 仿真自动回归（详见 tools/regression/README.md）
+bash tools/regression/run_slam_regression.sh
 
 # 工作区静态审计
 python3 tools/audit/workspace_audit.py --root .

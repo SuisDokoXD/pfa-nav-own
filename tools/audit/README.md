@@ -45,16 +45,16 @@
 推荐的"干净运行"方式（不生成字节码、临时与输出都落在本次会话的 scratch 目录）：
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=$PI_SCRATCH_DIR python3 -B tools/audit/workspace_audit.py \
-  --root /home/tompig/src/sight/pfa-nav-own \
-  --output $PI_SCRATCH_DIR/workspace_audit.json
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/audit/workspace_audit.py \
+  --root . \
+  --output /tmp/workspace_audit.json
 ```
 
 默认只把 JSON 打到 stdout（不写文件）：
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=$PI_SCRATCH_DIR python3 -B tools/audit/workspace_audit.py \
-  --root /home/tompig/src/sight/pfa-nav-own
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/audit/workspace_audit.py \
+  --root .
 ```
 
 参数：

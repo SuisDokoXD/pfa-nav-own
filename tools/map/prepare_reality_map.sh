@@ -6,6 +6,8 @@ BRINGUP_DIR="$SCRIPT_DIR/src/pb2025_sentry_nav/pb2025_nav_bringup"
 POINT_LIO_PCD_DIR="$SCRIPT_DIR/src/pb2025_sentry_nav/point_lio/PCD"
 REALITY_MAP_DIR="$BRINGUP_DIR/map/reality"
 REALITY_PCD_DIR="$BRINGUP_DIR/pcd/reality"
+BACKUP_DIR="${PFA_BACKUP_DIR:-${HOME:-/home/pfa}/.cache/pfa-nav-backups}"
+SESSION_ID="$(date +%Y%m%d_%H%M%S)"
 
 WORLD=""
 MAP_NAME=""
@@ -13,6 +15,7 @@ MAP_INPUT_DIR="$PWD"
 PCD_FILE=""
 ACTION="move"
 FORCE=false
+KEEP_TUNNEL_MASK=false
 
 usage() {
     cat <<EOF
@@ -24,9 +27,10 @@ Options:
   -m, --map-name NAME   Saved map basename, without .yaml/.pgm. Defaults to <world>.
       --map-dir DIR     Directory containing the saved .yaml/.pgm. Defaults to current dir.
       --pcd FILE        PCD file to install. Defaults to point_lio/PCD/scans.pcd or scan.pcd.
-      --copy            Copy files instead of moving them.
-      --force           Overwrite existing target files.
-  -h, --help            Show this help.
+      --copy              Copy files instead of moving them.
+      --force             Overwrite existing target files.
+      --keep-tunnel-mask  Keep existing <world>_tunnel_mask.{yaml,pgm} instead of backing it up.
+  -h, --help              Show this help.
 
 Examples:
   $(basename "$0") game
@@ -176,6 +180,10 @@ while [[ $# -gt 0 ]]; do
             FORCE=true
             shift
             ;;
+        --keep-tunnel-mask)
+            KEEP_TUNNEL_MASK=true
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -222,10 +230,34 @@ for i in "${!SOURCES[@]}"; do
     fi
 done
 
+MAP_REPLACED=false
+if [[ "$(real_path "$MAP_YAML")" != "$(real_path "$DEST_YAML")" ]] || \
+   [[ "$(real_path "$MAP_PGM")" != "$(real_path "$DEST_PGM")" ]]; then
+    MAP_REPLACED=true
+fi
+
 place_file "$MAP_YAML" "$DEST_YAML"
 place_file "$MAP_PGM" "$DEST_PGM"
 place_file "$PCD_SOURCE" "$DEST_PCD"
 rewrite_yaml_image "$DEST_YAML" "$WORLD.pgm"
+
+# When the 2D grid map is replaced, move any stale <world>_tunnel_mask.{yaml,pgm}
+# into BACKUP_DIR (matching sim_slam_install_map.sh) to prevent misaligned mask reuse.
+STALE_MASK_YAML="$REALITY_MAP_DIR/${WORLD}_tunnel_mask.yaml"
+STALE_MASK_PGM="$REALITY_MAP_DIR/${WORLD}_tunnel_mask.pgm"
+if [[ "$MAP_REPLACED" == true && "$KEEP_TUNNEL_MASK" != true ]] && \
+   [[ -e "$STALE_MASK_YAML" || -e "$STALE_MASK_PGM" ]]; then
+    mkdir -p "$BACKUP_DIR"
+    for mask_path in "$STALE_MASK_YAML" "$STALE_MASK_PGM"; do
+        if [[ -e "$mask_path" ]]; then
+            backup_path="$BACKUP_DIR/$(basename -- "$mask_path").bak_${SESSION_ID}"
+            mv "$mask_path" "$backup_path"
+            log "Backed up stale tunnel mask: $mask_path -> $backup_path"
+        fi
+    done
+    log "Moved stale tunnel mask for '$WORLD' to $BACKUP_DIR to prevent misalignment with the new map."
+    log "Re-paint tunnel zones on the new map with: python3 tools/map/paint_tunnel_mask.py --map $DEST_YAML"
+fi
 
 cat <<EOF
 
@@ -233,6 +265,12 @@ Done.
 
 Reality navigation can now be started with:
   ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py world:=$WORLD slam:=False use_robot_state_pub:=True
+  # For new_sentry_robot (dual-Mid360 lifting sentry):
+  WORLD=$WORLD bash tools/match_start/reality/nav_new_sentry.sh
+
+Optional offline map edit & tunnel mask before waypoint annotation:
+  python3 tools/map/paint_tunnel_mask.py --map $DEST_YAML
+  tools/map/annotate_map.sh --map $DEST_YAML --rviz
 
 No colcon build is required after this map/pcd move because the launch file reads these source-tree paths directly.
 EOF

@@ -3,14 +3,14 @@ set -Eeuo pipefail
 
 # Safer ROS 2 bag recording for machines that may lose power directly.
 # Usage:
-#   ~/ros2_record_safe.sh /topic1 /topic2 /topic3
-#   ~/ros2_record_safe.sh
-#   RECORD_ALL=1 ~/ros2_record_safe.sh   # force all topics even with arguments
+#   bash tools/recording/ros2_record_safe.sh /topic1 /topic2 /topic3
+#   bash tools/recording/ros2_record_safe.sh
+#   RECORD_ALL=1 bash tools/recording/ros2_record_safe.sh   # force all topics even with arguments
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Keep generic recordings outside the source checkout as well.
-BAG_ROOT="${BAG_ROOT:-/home/pfa/sight/rosbag/general}"
+BAG_ROOT="${BAG_ROOT:-${HOME:-/home/pfa}/sight/rosbag/general}"
 BAG_NAME="${BAG_NAME:-run_$(date +%F_%H-%M-%S)}"
 OUTPUT_DIR="$BAG_ROOT/$BAG_NAME"
 
