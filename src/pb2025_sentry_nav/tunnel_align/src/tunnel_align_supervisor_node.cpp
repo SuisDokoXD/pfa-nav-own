@@ -2097,6 +2097,21 @@ private:
     }
 
     if (state_ == State::IDLE) {
+      if (spin_suppressed_in_tight_space_ && has_pose) {
+        const TunnelEstimate est_idle =
+          evaluateLockedCorridorOdom(robot_odom, locked_tunnel_heading_odom_);
+        const bool still_tight =
+          est_idle.spin_zone_blocked ||
+          hasLowClearanceAroundRobotLocked(robot_odom, raise_clearance_radius_m_);
+        if (!still_tight) {
+          spin_suppressed_in_tight_space_ = false;
+          publishSpin(resume_spin_speed_);
+          RCLCPP_INFO(
+            get_logger(),
+            "Exited tight corridor in IDLE -> resumed normal spin (%.2f rad/s).",
+            resume_spin_speed_);
+        }
+      }
       publishStatus("IDLE");
       return;
     }
@@ -3682,6 +3697,32 @@ private:
       const bool live_front_blocked =
         !post_lifter_grace && isLiveFrontBlockedOdom(robot_odom, locked_tunnel_heading_odom_);
       if (live_front_blocked && fwd_speed > 0.05) {
+        // When still at TOP descending toward a known low overhead beam (e.g. 0.45-0.85 m ahead,
+        // inside front_obstacle_check_dist=0.65 m before on-ramp lower_lookahead=0.44 m fires),
+        // lower to peek/pass under the beam instead of triggering a false BACK_OUT loop!
+        // If a real ground-level blocker exists, live_front_blocked still holds once lowered.
+        const bool beam_ahead_at_top =
+          enable_lifter_control_ && lifter_pos_ == 0 &&
+          beam_phase_ == BeamPhase::BEFORE_BEAM &&
+          hasLowClearanceAlongAxisLocked(
+            robot_odom, locked_tunnel_heading_odom_, 0.10, 0.90, 0.28, 2);
+        if (beam_ahead_at_top) {
+          int lc_med = 0;
+          int lc_ultra = 0;
+          target_lower_pos_ = chooseLowerPostureLocked(
+            robot_odom, locked_tunnel_heading_odom_, &lc_med, &lc_ultra);
+          RCLCPP_INFO(
+            get_logger(),
+            "Front hits at TOP right before low overhead beam (odom=(%.2f,%.2f) tilt=%.1fdeg target_pos=%u med=%d ultra=%d) -> LOWER_CHASSIS instead of false BACK_OUT.",
+            robot_odom.x, robot_odom.y, robot_tilt_rad_ * 180.0 / kPi,
+            target_lower_pos_, lc_med, lc_ultra);
+          publishOverride(true, 0.0, 0.0);
+          mid_traverse_lower_resume_ = true;
+          publishLifterCmd(target_lower_pos_);
+          enterStateLocked(State::LOWER_CHASSIS);
+          publishStatus("TRAVERSE_LOW_FRONT -> LOWER_CHASSIS");
+          return;
+        }
         // Hold aligned at zero velocity (do NOT resume spinning inside a tight tunnel!).
         RCLCPP_WARN(
           get_logger(),
@@ -4065,9 +4106,25 @@ private:
           publishLifterCmd(rescue_pos);
         }
       }
-      if ((!est.spin_zone_blocked && !back_overhead_low && back_out_open_dist_ >= exit_clear_distance_) ||
-          back_traveled >= max_traverse_distance_ || elapsed >= 6.0)
-      {
+      const bool back_exited_cleanly =
+        (!est.spin_zone_blocked && !back_overhead_low && back_out_open_dist_ >= exit_clear_distance_) ||
+        (back_traveled >= max_traverse_distance_ && !est.spin_zone_blocked && !back_overhead_low);
+      if (back_exited_cleanly || elapsed >= 6.0) {
+        if (!back_exited_cleanly && (est.spin_zone_blocked || back_overhead_low)) {
+          // NEVER turn on 3.14 rad/s chassis spin while still trapped between tight tunnel walls!
+          RCLCPP_WARN(
+            get_logger(),
+            "BACK_OUT timed out still inside narrow/low tunnel (back_dist=%.2fm open=%.2fm spin_pts=%d overhead=%d) -> aborting with spin OFF.",
+            back_traveled, back_out_open_dist_, est.spin_zone_points, back_overhead_low ? 1 : 0);
+          publishOverride(true, 0.0, 0.0);
+          publishSpin(0.0);
+          spin_suppressed_in_tight_space_ = true;
+          pending_action_success_ = false;
+          pending_action_msg_ = "BACK_OUT timed out inside tight tunnel (spin kept off)";
+          enterStateLocked(State::RESTORE);
+          publishStatus("BACK_OUT_TIMEOUT_TIGHT -> RESTORE_NOSPIN");
+          return;
+        }
         const bool need_raise = enable_lifter_control_ && lifter_pos_ != 0 && !back_overhead_low;
         RCLCPP_INFO(
           get_logger(),
@@ -4103,12 +4160,22 @@ private:
       const Vec2D vel_meas_back =
         (has_est_vel_odom_ && (now() - last_odom_vel_stamp_).seconds() <= 0.35)
         ? est_vel_odom_ : Vec2D{0.0, 0.0};
-      const double v_lat_meas_back =
-        -vel_meas_back.vx * std::sin(back_out_heading_odom_) +
-        vel_meas_back.vy * std::cos(back_out_heading_odom_);
-      // Boost reverse command if stuck against an uphill 18 deg slope during BACK_OUT.
-      const double eff_back_speed =
-        (elapsed >= 1.5 && back_traveled < 0.08) ? std::max(back_out_speed_, 0.90) : back_out_speed_;
+      const double cb = std::cos(back_out_heading_odom_);
+      const double sb = std::sin(back_out_heading_odom_);
+      const double v_back_meas = vel_meas_back.vx * cb + vel_meas_back.vy * sb;
+      const double v_lat_meas_back = -vel_meas_back.vx * sb + vel_meas_back.vy * cb;
+      // Gravity-compensated uphill reverse feedforward + velocity-based stall boost so BACK_OUT
+      // climbs all the way out of sunken 11-18 deg ramps (instead of stalling after rolling 0.20 m!).
+      const double back_climb_sin = has_lidar_odom_
+        ? -(robot_body_z_x_ * cb + robot_body_z_y_ * sb) : 0.0;
+      double eff_back_speed = back_out_speed_;
+      if (back_climb_sin >= 0.03) {
+        eff_back_speed = std::max(
+          eff_back_speed, std::clamp(back_out_speed_ + 5.5 * back_climb_sin, 0.90, 1.85));
+      }
+      if (elapsed >= 1.0 && v_back_meas < 0.08) {
+        eff_back_speed = std::max(eff_back_speed, 1.25);
+      }
       const Vec2D vel_odom = computeCenteredTraverseVelocity(
         back_out_heading_odom_, lat_err, eff_back_speed, lateral_kp_, max_lateral_speed_,
         lateral_kd_, v_lat_meas_back, lateral_max_decel_);
@@ -4214,9 +4281,19 @@ private:
     if (state_ == State::RESTORE) {
       publishOverride(true, 0.0, 0.0);
       if (elapsed >= restore_settle_sec_) {
+        const TunnelEstimate est_rest =
+          evaluateLockedCorridorOdom(robot_odom, locked_tunnel_heading_odom_);
+        const bool tight_now =
+          est_rest.spin_zone_blocked ||
+          hasLowClearanceAroundRobotLocked(robot_odom, raise_clearance_radius_m_);
         publishTunnelAlign(false, 0.0);
         publishOverride(false, 0.0, 0.0);
-        publishSpin(resume_spin_speed_);
+        if (tight_now || spin_suppressed_in_tight_space_) {
+          spin_suppressed_in_tight_space_ = true;
+          publishSpin(0.0);
+        } else {
+          publishSpin(resume_spin_speed_);
+        }
         has_action_seed_heading_ = false;
         cooldown_until_ = now() + rclcpp::Duration::from_seconds(post_crossing_cooldown_sec_);
         enterStateLocked(State::IDLE);
@@ -4407,6 +4484,7 @@ private:
   bool tried_middle_this_traverse_{false};
   bool middle_stalled_this_traverse_{false};
   bool back_out_unwedged_{false};
+  bool spin_suppressed_in_tight_space_{false};
   int hold_opposing_plan_ticks_{0};
   bool lifter_stationary_{true};
   bool tunnel_yaw_aligned_{false};
