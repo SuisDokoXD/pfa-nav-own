@@ -31,6 +31,11 @@ extern V3D Lidar_T_wrt_IMU; //(Zero3d);
 extern M3D Lidar_R_wrt_IMU; //(Eye3d);
 extern double G_m_s2;
 extern input_ikfom input_in;
+extern point_lio_dyn::DynamicVoxelFilter dyn_voxel_filter;
+extern std::vector<std::uint8_t> point_is_dynamic_frame;
+extern std::size_t dyn_ekf_processed_in_frame;
+extern std::size_t dyn_ekf_skipped_in_frame;
+extern bool dyn_ekf_filter_active;
 
 Eigen::Matrix<double, 24, 24> process_noise_cov_input();
 

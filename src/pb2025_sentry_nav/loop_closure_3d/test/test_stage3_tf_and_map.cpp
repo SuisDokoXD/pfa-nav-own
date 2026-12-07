@@ -309,5 +309,49 @@ TEST(Stage3TfAndMapTest, Symmetric180DegDecoyLeavesLiveMapToOdomUncorrupted)
   EXPECT_NEAR(step.published_m2o.yaw, 0.0, 1e-9);
 }
 
+TEST(Stage3TfAndMapTest, FilterDynamicCells2DStripsMovingRobotButPreservesStaticWallsAndFreeSpace)
+{
+  std::vector<RawPoint2DI> pts = {
+    // Dynamic enemy obstacle points around (2.0, 0.5)
+    {2.00f, 0.50f, 1.0f},
+    {2.10f, 0.55f, 1.0f},
+    {1.90f, 0.45f, 1.0f},
+    // FREE and CARVE_FREE points at the same spot (MUST be preserved!)
+    {2.00f, 0.50f, 0.0f},
+    {2.05f, 0.50f, -1.0f},
+    // Adjacent static wall at x = 3.0 m (> 0.25 m away, MUST be preserved!)
+    {3.00f, 0.50f, 1.0f},
+    {3.00f, 0.60f, 1.0f},
+  };
+  const std::vector<std::pair<float, float>> dyn_xy = {
+    {2.00f, 0.50f},
+    {2.10f, 0.52f},
+  };
+
+  const std::size_t removed = Map2DRasterizer::filterDynamicCells2D(pts, dyn_xy, 0.25);
+  EXPECT_EQ(removed, 3U);
+  ASSERT_EQ(pts.size(), 4U);
+
+  int free_kept = 0;
+  int wall_kept = 0;
+  for (const auto & p : pts) {
+    if (p.intensity < 0.5f) {
+      ++free_kept;
+    } else if (p.x > 2.8f) {
+      ++wall_kept;
+    }
+  }
+  EXPECT_EQ(free_kept, 2);
+  EXPECT_EQ(wall_kept, 2);
+}
+
+TEST(Stage3TfAndMapTest, FilterDynamicCells2DEmptyInputsNoOp)
+{
+  std::vector<RawPoint2DI> pts = {{1.0f, 1.0f, 1.0f}, {2.0f, 2.0f, 0.0f}};
+  const std::size_t removed = Map2DRasterizer::filterDynamicCells2D(pts, {}, 0.25);
+  EXPECT_EQ(removed, 0U);
+  EXPECT_EQ(pts.size(), 2U);
+}
+
 }  // namespace
 }  // namespace loop_closure_3d

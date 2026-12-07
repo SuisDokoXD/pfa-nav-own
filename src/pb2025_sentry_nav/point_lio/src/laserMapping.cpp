@@ -16,6 +16,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
+#include <std_msgs/msg/int32_multi_array.hpp>
 
 
 #include "li_initialization.h"
@@ -142,6 +143,11 @@ void MapIncremental()
 
   for (size_t i = 0; i < cur_pts; ++i) {
     /* decide if need add to map */
+    if (dyn_filter_params.enable && i < point_is_dynamic_frame.size() &&
+        point_is_dynamic_frame[i] != 0)
+    {
+      continue;
+    }
     PointType & point_world = feats_down_world->points[i];
     if (!Nearest_Points[i].empty()) {
       const PointVector & points_near = Nearest_Points[i];
@@ -210,21 +216,86 @@ void prune_old_pcd_snapshots()
 }
 
 void publish_frame_world(
-  const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudFullRes)
+  const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudFullRes,
+  const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudStatic,
+  const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudDynamic)
 {
   if (scan_pub_en) {
+    const auto stamp = get_ros_time(lidar_end_time);
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*feats_down_world, laserCloudmsg);
 
-    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
+    laserCloudmsg.header.stamp = stamp;
     laserCloudmsg.header.frame_id = "camera_init";
+    // Always publish ALL points on cloud_registered so voxel_clearance / Nav2 / tunnel_align
+    // maintain 100% obstacle awareness of dynamic enemy/ally robots.
     pubLaserCloudFullRes->publish(laserCloudmsg);
+
+    const bool has_mask =
+      dyn_filter_params.enable && (point_is_dynamic_frame.size() == feats_down_world->size());
+    const bool want_static_pub =
+      pubLaserCloudStatic && (pubLaserCloudStatic->get_subscription_count() > 0);
+    const bool want_dyn_pub =
+      dyn_filter_params.enable && pubLaserCloudDynamic &&
+      (pubLaserCloudDynamic->get_subscription_count() > 0);
+
+    PointCloudXYZI::Ptr static_cloud;
+    if (has_mask && (want_static_pub || pcd_save_en)) {
+      static_cloud.reset(new PointCloudXYZI());
+      static_cloud->points.reserve(feats_down_world->size());
+      for (size_t i = 0; i < feats_down_world->size(); ++i) {
+        if (point_is_dynamic_frame[i] == 0) {
+          static_cloud->points.push_back(feats_down_world->points[i]);
+        }
+      }
+      static_cloud->width = static_cast<uint32_t>(static_cloud->points.size());
+      static_cloud->height = 1;
+      static_cloud->is_dense = true;
+    }
+
+    if (want_static_pub) {
+      if (static_cloud) {
+        sensor_msgs::msg::PointCloud2 static_msg;
+        pcl::toROSMsg(*static_cloud, static_msg);
+        static_msg.header.stamp = stamp;
+        static_msg.header.frame_id = "camera_init";
+        pubLaserCloudStatic->publish(static_msg);
+      } else {
+        // When dynamic filtering is disabled, forward the full cloud so downstream static
+        // subscribers keep running cleanly without remapping changes.
+        pubLaserCloudStatic->publish(laserCloudmsg);
+      }
+    }
+
+    if (want_dyn_pub) {
+      PointCloudXYZI dyn_cloud;
+      if (has_mask) {
+        dyn_cloud.points.reserve(256);
+        for (size_t i = 0; i < feats_down_world->size(); ++i) {
+          if (point_is_dynamic_frame[i] != 0) {
+            dyn_cloud.points.push_back(feats_down_world->points[i]);
+          }
+        }
+      }
+      dyn_cloud.width = static_cast<uint32_t>(dyn_cloud.points.size());
+      dyn_cloud.height = 1;
+      dyn_cloud.is_dense = true;
+      sensor_msgs::msg::PointCloud2 dyn_msg;
+      pcl::toROSMsg(dyn_cloud, dyn_msg);
+      dyn_msg.header.stamp = stamp;
+      dyn_msg.header.frame_id = "camera_init";
+      pubLaserCloudDynamic->publish(dyn_msg);
+    }
 
     //--------------------------save map-----------------------------------
     // 1. make sure you have enough memories
     // 2. noted that pcd save will influence the real-time performances
     if (pcd_save_en) {
-      *pcl_wait_save += *feats_down_world;
+      if (static_cloud) {
+        *pcl_wait_save += *static_cloud;
+      } else {
+        *pcl_wait_save += *feats_down_world;
+      }
 
       static int scan_wait_num = 0;
       scan_wait_num++;
@@ -359,6 +430,14 @@ int main(int argc, char ** argv)
   readParameters(nh);
   std::cout << "lidar_type: " << lidar_type << '\n';
   ivox_ = std::make_shared<IVoxType>(ivox_options_);
+  dyn_voxel_filter.setParams(dyn_filter_params);
+  RCLCPP_INFO(
+    LOGGER,
+    "point_lio dynamic_filter=%s (voxel=%.2fm min_free=%d ray=[%.2f..%.2f]m ttl=%.1fs hold=%.1fs)",
+    dyn_filter_params.enable ? "ON" : "OFF", dyn_filter_params.voxel_size_m,
+    dyn_filter_params.min_free_hits, dyn_filter_params.ray_min_start_range_m,
+    dyn_filter_params.max_ray_range_m, dyn_filter_params.free_ttl_sec,
+    dyn_filter_params.dynamic_hold_sec);
 
   path.header.stamp = get_ros_time(lidar_end_time);
   path.header.frame_id = "camera_init";
@@ -421,8 +500,45 @@ int main(int argc, char ** argv)
     nh->create_subscription<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS(), imu_cbk);
   auto pub_laser_cloud_full_res =
     nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered", 20);
+  auto pub_laser_cloud_static =
+    nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered_static", 20);
+  auto pub_laser_cloud_dynamic =
+    nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered_dynamic", 20);
   auto pub_laser_cloud_full_res_body =
     nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered_body", 20);
+
+  // Optional lifter_state subscription: pauses ever_free promotion during 4-bar lifter strokes.
+  std::mutex lifter_mtx;
+  bool lifter_transformable = true;
+  double lift_settled_since_sec = -1.0;
+  rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr sub_lifter_state;
+  if (dyn_filter_params.enable && !dyn_lifter_state_topic.empty()) {
+    sub_lifter_state = nh->create_subscription<std_msgs::msg::Int32MultiArray>(
+      dyn_lifter_state_topic, 10,
+      [&](const std_msgs::msg::Int32MultiArray::SharedPtr msg) {
+        if (msg->data.size() < 2) {
+          return;
+        }
+        const bool transformable = (msg->data[1] != 0);
+        const double now_s = nh->now().seconds();
+        std::lock_guard<std::mutex> lk(lifter_mtx);
+        if (!transformable) {
+          lifter_transformable = false;
+          lift_settled_since_sec = -1.0;
+        } else {
+          if (!lifter_transformable) {
+            lift_settled_since_sec = now_s;
+          }
+          lifter_transformable = true;
+        }
+      });
+  }
+  std::vector<Eigen::Vector3d> dyn_pts_world_buf;
+  std::size_t dyn_diag_frames = 0;
+  std::size_t dyn_diag_pts_sum = 0;
+  std::size_t dyn_diag_ekf_skip_sum = 0;
+  std::size_t dyn_diag_fallbacks = 0;
+  double dyn_diag_ms_sum = 0.0;
   auto pub_laser_cloud_effect =
     nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_effected", 20);
   auto pub_laser_cloud_map = nh->create_publisher<sensor_msgs::msg::PointCloud2>("Laser_map", 20);
@@ -469,6 +585,8 @@ int main(int argc, char ** argv)
 
         {
           ivox_.reset(new IVoxType(ivox_options_));
+          dyn_voxel_filter.reset();
+          point_is_dynamic_frame.clear();
         }
       }
 
@@ -724,6 +842,9 @@ int main(int argc, char ** argv)
           crossmat_list[i] = point_crossmat;
         }
       }
+      dyn_ekf_processed_in_frame = 0;
+      dyn_ekf_skipped_in_frame = 0;
+      dyn_ekf_filter_active = dyn_filter_params.enable && init_map;
       if (!use_imu_as_input) {
         bool imu_upda_cov = false;
         effct_feat_num = 0;
@@ -1120,6 +1241,47 @@ int main(int argc, char ** argv)
         publish_odometry(pub_odom_aft_mapped, tf_broadcaster);
       }
 
+      /*** classify dynamic objects & update 3D free-space visibility BEFORE MapIncremental ***/
+      if (dyn_filter_params.enable && feats_down_size > 0) {
+        const double t_dyn0 = omp_get_wtime();
+        const Eigen::Vector3d sensor_origin =
+          use_imu_as_input ? Eigen::Vector3d(kf_input.x_.pos) : Eigen::Vector3d(kf_output.x_.pos);
+        dyn_pts_world_buf.resize(feats_down_world->size());
+        for (size_t i = 0; i < feats_down_world->size(); ++i) {
+          const auto & p = feats_down_world->points[i];
+          dyn_pts_world_buf[i] = Eigen::Vector3d(p.x, p.y, p.z);
+        }
+        bool pause_free = false;
+        {
+          const double now_s = nh->now().seconds();
+          std::lock_guard<std::mutex> lk(lifter_mtx);
+          pause_free = !lifter_transformable ||
+                       (lift_settled_since_sec >= 0.0 &&
+                        (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
+        }
+        const auto dyn_st = dyn_voxel_filter.classifyAndUpdate(
+          sensor_origin, dyn_pts_world_buf, lidar_end_time, pause_free, point_is_dynamic_frame);
+        const double dyn_ms = (omp_get_wtime() - t_dyn0) * 1000.0;
+        ++dyn_diag_frames;
+        dyn_diag_pts_sum += dyn_st.dynamic_points;
+        dyn_diag_ekf_skip_sum += dyn_ekf_skipped_in_frame;
+        if (dyn_st.fallback_triggered) {
+          ++dyn_diag_fallbacks;
+        }
+        dyn_diag_ms_sum += dyn_ms;
+        if (dyn_diag_frames % 50U == 0U) {
+          const double n_f = static_cast<double>(dyn_diag_frames);
+          RCLCPP_INFO(
+            LOGGER,
+            "[PLIO_DYN] frames=%zu avg_dyn_pts=%.1f avg_ekf_skip=%.1f fb=%zu avg=%.2fms",
+            dyn_diag_frames, static_cast<double>(dyn_diag_pts_sum) / n_f,
+            static_cast<double>(dyn_diag_ekf_skip_sum) / n_f, dyn_diag_fallbacks,
+            dyn_diag_ms_sum / n_f);
+        }
+      } else {
+        point_is_dynamic_frame.clear();
+      }
+
       /*** add the feature points to map ***/
       t3 = omp_get_wtime();
       if (feats_down_size > 4) {
@@ -1135,7 +1297,10 @@ int main(int argc, char ** argv)
       t5 = omp_get_wtime();
       /******* Publish points *******/
       if (path_en) publish_path(pub_path);
-      if (scan_pub_en || pcd_save_en) publish_frame_world(pub_laser_cloud_full_res);
+      if (scan_pub_en || pcd_save_en) {
+        publish_frame_world(
+          pub_laser_cloud_full_res, pub_laser_cloud_static, pub_laser_cloud_dynamic);
+      }
       if (scan_pub_en && scan_body_pub_en) publish_frame_body(pub_laser_cloud_full_res_body);
 
       /*** Debug variables Logging ***/
@@ -1159,7 +1324,10 @@ int main(int argc, char ** argv)
           t1 - t0, aver_time_match, aver_time_solve, t3 - t1, t5 - t3, aver_time_consu,
           aver_time_icp, aver_time_propag);
         if (!publish_odometry_without_downsample) {
-          if (!use_imu_as_input) {
+          dyn_ekf_processed_in_frame = 0;
+      dyn_ekf_skipped_in_frame = 0;
+      dyn_ekf_filter_active = dyn_filter_params.enable && init_map;
+      if (!use_imu_as_input) {
             euler_cur = SO3ToEuler(kf_output.x_.rot);
             fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " "
                      << euler_cur.transpose() << " " << kf_output.x_.pos.transpose() << " "

@@ -49,6 +49,27 @@ target_link_libraries(localization_smoother
     gtsam_unstable
 )
 
+# Pure C++ prior-map residual dynamic filter (unit-testable without ROS)
+add_library(prior_map_dynamic_filter SHARED
+  src/prior_map_dynamic_filter.cpp
+)
+target_include_directories(prior_map_dynamic_filter
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_include_directories(prior_map_dynamic_filter
+  SYSTEM PUBLIC
+    ${EIGEN3_INCLUDE_DIRS}
+    ${PCL_INCLUDE_DIRS}
+)
+target_link_libraries(prior_map_dynamic_filter
+  PUBLIC
+    small_gicp::small_gicp
+    OpenMP::OpenMP_CXX
+    ${PCL_LIBRARIES}
+)
+
 ament_auto_add_library(${PROJECT_NAME} SHARED
   src/small_gicp_relocalization.cpp
 )
@@ -59,6 +80,7 @@ target_include_directories(${PROJECT_NAME}
 )
 target_link_libraries(${PROJECT_NAME}
   localization_smoother
+  prior_map_dynamic_filter
   OpenMP::OpenMP_CXX
   small_gicp::small_gicp
 )
@@ -68,7 +90,7 @@ rclcpp_components_register_node(${PROJECT_NAME}
   EXECUTABLE ${PROJECT_NAME}_node
 )
 
-install(TARGETS localization_smoother
+install(TARGETS localization_smoother prior_map_dynamic_filter
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
@@ -91,6 +113,18 @@ if(BUILD_TESTING)
       ${EIGEN3_INCLUDE_DIRS}
       ${GTSAM_INCLUDE_DIR}
       ${GTSAM_UNSTABLE_INCLUDE_DIR}
+  )
+
+  ament_add_gtest(test_prior_map_dynamic_filter
+    test/test_prior_map_dynamic_filter.cpp
+  )
+  target_link_libraries(test_prior_map_dynamic_filter
+    prior_map_dynamic_filter
+  )
+  target_include_directories(test_prior_map_dynamic_filter
+    SYSTEM PRIVATE
+      ${EIGEN3_INCLUDE_DIRS}
+      ${PCL_INCLUDE_DIRS}
   )
 
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")

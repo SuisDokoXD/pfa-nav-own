@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "IMU_Processing.h"
+#include "dynamic_voxel_filter.hpp"
 #include "preprocess.h"
 
 // #define IVOX_NODE_TYPE_PHC
@@ -78,6 +79,10 @@ extern double time_update_last, time_current, time_predict_last_const, t_last;
 extern bool enable_prior_pcd;
 extern string prior_pcd_map_path;
 extern std::vector<double> init_pose;
+
+extern point_lio_dyn::DynamicVoxelFilterParams dyn_filter_params;
+extern std::string dyn_lifter_state_topic;
+extern double dyn_lift_settle_sec;
 
 extern MeasureGroup Measures;
 

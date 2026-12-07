@@ -25,12 +25,16 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
 {
   this->declare_parameter<std::string>("state_estimation_topic", "");
   this->declare_parameter<std::string>("registered_scan_topic", "");
+  this->declare_parameter<std::string>("static_scan_topic", "cloud_registered_static");
+  this->declare_parameter<std::string>("dynamic_scan_topic", "cloud_registered_dynamic");
   this->declare_parameter<std::string>("odom_frame", "odom");
   this->declare_parameter<std::string>("base_frame", "");
   this->declare_parameter<std::string>("lidar_frame", "");
 
   this->get_parameter("state_estimation_topic", state_estimation_topic_);
   this->get_parameter("registered_scan_topic", registered_scan_topic_);
+  this->get_parameter("static_scan_topic", static_scan_topic_);
+  this->get_parameter("dynamic_scan_topic", dynamic_scan_topic_);
   this->get_parameter("odom_frame", odom_frame_);
   this->get_parameter("base_frame", base_frame_);
   this->get_parameter("lidar_frame", lidar_frame_);
@@ -43,11 +47,25 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   // tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);
 
   pcd_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("registered_scan", 5);
+  static_pcd_pub_ =
+    this->create_publisher<sensor_msgs::msg::PointCloud2>("registered_scan_static", 5);
+  dynamic_pcd_pub_ =
+    this->create_publisher<sensor_msgs::msg::PointCloud2>("registered_scan_dynamic", 5);
   odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("lidar_odometry", 5);
 
   pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     registered_scan_topic_, 5,
     std::bind(&LoamInterfaceNode::pointCloudCallback, this, std::placeholders::_1));
+  if (!static_scan_topic_.empty()) {
+    static_pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+      static_scan_topic_, 5,
+      std::bind(&LoamInterfaceNode::staticPointCloudCallback, this, std::placeholders::_1));
+  }
+  if (!dynamic_scan_topic_.empty()) {
+    dynamic_pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+      dynamic_scan_topic_, 5,
+      std::bind(&LoamInterfaceNode::dynamicPointCloudCallback, this, std::placeholders::_1));
+  }
   odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
     state_estimation_topic_, 5,
     std::bind(&LoamInterfaceNode::odometryCallback, this, std::placeholders::_1));
@@ -63,6 +81,32 @@ void LoamInterfaceNode::pointCloudCallback(const sensor_msgs::msg::PointCloud2::
   auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
   pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
   pcd_pub_->publish(*out);
+}
+
+void LoamInterfaceNode::staticPointCloudCallback(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if (!base_frame_to_lidar_initialized_ || !static_pcd_pub_ ||
+      static_pcd_pub_->get_subscription_count() == 0)
+  {
+    return;
+  }
+  auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
+  pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
+  static_pcd_pub_->publish(*out);
+}
+
+void LoamInterfaceNode::dynamicPointCloudCallback(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if (!base_frame_to_lidar_initialized_ || !dynamic_pcd_pub_ ||
+      dynamic_pcd_pub_->get_subscription_count() == 0)
+  {
+    return;
+  }
+  auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
+  pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
+  dynamic_pcd_pub_->publish(*out);
 }
 
 void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)

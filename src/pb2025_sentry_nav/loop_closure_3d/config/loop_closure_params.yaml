@@ -1,7 +1,10 @@
 loop_closure_3d:
   ros__parameters:
     # Topic & frame wiring (aligned with loam_interface odom frame)
-    cloud_topic: "registered_scan"
+    cloud_topic: "registered_scan_static"
+    dynamic_cloud_topic: "registered_scan_dynamic"
+    dynamic_mask_radius_m: 0.35
+    dynamic_mask_window_sec: 1.80
     odom_topic: "lidar_odometry"
     terrain_map_topic: "terrain_map_ext"
     map_topic: "map"

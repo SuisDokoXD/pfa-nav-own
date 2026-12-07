@@ -44,6 +44,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclpy REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
@@ -74,6 +75,16 @@ link_directories(
   ${PCL_LIBRARY_DIRS}
 )
 
+# Pure C++ mapless 3D rolling free-space dynamic filter (unit-testable without ROS)
+add_library(dynamic_voxel_filter STATIC
+  src/dynamic_voxel_filter.cpp
+)
+target_include_directories(dynamic_voxel_filter
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIR}
+)
+
 # Declare a ROS2 executable
 add_executable(pointlio_mapping
   src/laserMapping.cpp
@@ -89,6 +100,7 @@ ament_target_dependencies(pointlio_mapping
   rclpy
   geometry_msgs
   nav_msgs
+  std_msgs
   sensor_msgs
   visualization_msgs
   pcl_ros
@@ -98,7 +110,7 @@ ament_target_dependencies(pointlio_mapping
   livox_ros_driver2
 )
 
-target_link_libraries(pointlio_mapping ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
+target_link_libraries(pointlio_mapping dynamic_voxel_filter ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
 target_include_directories(pointlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
 
 # Install the executable
@@ -126,5 +138,19 @@ ament_export_dependencies(
   Eigen3
   PCL
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_dynamic_voxel_filter
+    test/test_dynamic_voxel_filter.cpp
+  )
+  target_link_libraries(test_dynamic_voxel_filter
+    dynamic_voxel_filter
+  )
+  target_include_directories(test_dynamic_voxel_filter PRIVATE
+    include
+    ${EIGEN3_INCLUDE_DIR}
+  )
+endif()
 
 ament_package()

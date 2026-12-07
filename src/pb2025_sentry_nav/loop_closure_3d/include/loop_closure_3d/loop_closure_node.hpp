@@ -70,6 +70,12 @@ struct StampedPose
   Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
 };
 
+struct StampedDynamicXY
+{
+  double stamp_sec = 0.0;
+  std::vector<std::pair<float, float>> points_xy;
+};
+
 class LoopClosureNode : public rclcpp::Node
 {
 public:
@@ -78,6 +84,7 @@ public:
 
 private:
   void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
+  void dynamicCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
   void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
   void terrainMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg);
@@ -105,6 +112,7 @@ private:
 
   // ROS interfaces
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr dynamic_cloud_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr terrain_map_sub_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
@@ -125,6 +133,7 @@ private:
 
   // Topic & frame parameters
   std::string cloud_topic_;
+  std::string dynamic_cloud_topic_;
   std::string odom_topic_;
   std::string terrain_map_topic_;
   std::string map_topic_;
@@ -170,6 +179,8 @@ private:
   bool freeze_tf_in_tunnel_;
   double tf_future_offset_sec_;
   double map_publish_period_sec_;
+  double dynamic_mask_radius_m_ = 0.25;
+  double dynamic_mask_window_sec_ = 0.60;
   bool clear_global_costmap_on_reproject_;
   SlewTfParams slew_tf_params_;
   Map2DRasterParams map_raster_params_;
@@ -215,6 +226,8 @@ private:
   bool has_published_initial_map_ = false;
   bool deferred_loop_map_reproject_ = false;
   std::vector<std::pair<std::uint64_t, Pose2D>> last_rasterized_poses_;
+  std::deque<StampedDynamicXY> recent_dynamic_clouds_;
+  std::size_t masked_dynamic_terrain_pts_ = 0;
 
   // Lifter & tunnel state
   bool lifter_transformable_ = true;

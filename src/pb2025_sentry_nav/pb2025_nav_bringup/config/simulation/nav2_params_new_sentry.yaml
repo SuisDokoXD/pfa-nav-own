@@ -89,6 +89,26 @@ point_lio:
                                                         # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
       max_saved_files: 20                               # keep only the latest N accumulated PCD snapshots (scans_N.pcd); <=0 disables pruning.
 
+    dynamic_filter:
+      enable: True                                      # Layer 2: mapless 3D rolling free-space visibility dynamic robot filter
+      voxel_size_m: 0.20
+      min_rel_z_m: -0.18
+      max_rel_z_m: 0.85
+      ray_min_start_range_m: 0.85
+      ray_end_margin_m: 0.40
+      max_ray_range_m: 8.5
+      min_free_hits: 3
+      occ_guard_sec: 1.5
+      free_ttl_sec: 4.0
+      dynamic_hold_sec: 10.0
+      static_wall_lock_hits: 3
+      min_cluster_points: 2
+      max_cluster_xy_extent_m: 2.2
+      max_dynamic_ratio: 0.45
+      min_static_points: 80
+      lifter_state_topic: "lifter_state"
+      lift_settle_sec: 0.15
+
 loam_interface:
   ros__parameters:
     use_sim_time: True
@@ -181,6 +201,19 @@ small_gicp_relocalization:
     use_isam2_smoother: True
     smoother_lag_sec: 5.0
     smoother_degenerate_trans_eig_ratio: 0.04
+    scan_topic: "registered_scan_static"
+    # Layer 1: prior-map residual + cluster dynamic robot rejection (catches moving AND parked robots)
+    dynamic_filter_enable: True
+    dynamic_dist_thresh_m: 0.35
+    dynamic_min_rel_z_m: -0.35
+    dynamic_max_rel_z_m: 1.00
+    dynamic_cluster_cell_m: 0.20
+    dynamic_min_cluster_points: 3
+    dynamic_max_cluster_diameter_m: 2.5
+    dynamic_cluster_xy_margin_m: 0.15
+    dynamic_ground_protect_z_m: 0.12
+    dynamic_max_dynamic_ratio: 0.45
+    dynamic_min_static_points: 120
     map_frame: "map"
     odom_frame: "odom"
     odom_topic: "lidar_odometry"

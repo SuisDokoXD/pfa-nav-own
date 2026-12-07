@@ -22,6 +22,11 @@ int feats_down_size = 0;
 V3D Lidar_T_wrt_IMU(Zero3d);
 M3D Lidar_R_wrt_IMU(Eye3d);
 double G_m_s2 = 9.81;
+point_lio_dyn::DynamicVoxelFilter dyn_voxel_filter;
+std::vector<std::uint8_t> point_is_dynamic_frame;
+std::size_t dyn_ekf_processed_in_frame = 0;
+std::size_t dyn_ekf_skipped_in_frame = 0;
+bool dyn_ekf_filter_active = false;
 
 Eigen::Matrix<double, 24, 24> process_noise_cov_input()
 {
@@ -124,6 +129,21 @@ void h_model_input(
     PointType & point_body_j = feats_down_body->points[idx + j + 1];
     PointType & point_world_j = feats_down_world->points[idx + j + 1];
     pointBodyToWorld(&point_body_j, &point_world_j);
+    if (dyn_ekf_filter_active) {
+      ++dyn_ekf_processed_in_frame;
+      const bool ratio_safe =
+        (dyn_ekf_processed_in_frame < 60U) ||
+        (static_cast<double>(dyn_ekf_skipped_in_frame) <
+         dyn_filter_params.max_dynamic_ratio * static_cast<double>(dyn_ekf_processed_in_frame));
+      if (ratio_safe &&
+          dyn_voxel_filter.isPointActiveFree(
+            point_world_j.x, point_world_j.y, point_world_j.z, s.pos(2), lidar_end_time))
+      {
+        point_selected_surf[idx + j + 1] = false;
+        ++dyn_ekf_skipped_in_frame;
+        continue;
+      }
+    }
     V3D p_body = pbody_list[idx + j + 1];
     double p_norm = p_body.norm();
     V3D p_world;
@@ -231,6 +251,21 @@ void h_model_output(
     PointType & point_body_j = feats_down_body->points[idx + j + 1];
     PointType & point_world_j = feats_down_world->points[idx + j + 1];
     pointBodyToWorld(&point_body_j, &point_world_j);
+    if (dyn_ekf_filter_active) {
+      ++dyn_ekf_processed_in_frame;
+      const bool ratio_safe =
+        (dyn_ekf_processed_in_frame < 60U) ||
+        (static_cast<double>(dyn_ekf_skipped_in_frame) <
+         dyn_filter_params.max_dynamic_ratio * static_cast<double>(dyn_ekf_processed_in_frame));
+      if (ratio_safe &&
+          dyn_voxel_filter.isPointActiveFree(
+            point_world_j.x, point_world_j.y, point_world_j.z, s.pos(2), lidar_end_time))
+      {
+        point_selected_surf[idx + j + 1] = false;
+        ++dyn_ekf_skipped_in_frame;
+        continue;
+      }
+    }
     V3D p_body = pbody_list[idx + j + 1];
     double p_norm = p_body.norm();
     V3D p_world;

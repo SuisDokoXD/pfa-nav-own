@@ -33,6 +33,7 @@
 #include "small_gicp/registration/reduction_omp.hpp"
 #include "small_gicp/registration/registration.hpp"
 #include "small_gicp_relocalization/localization_smoother.hpp"
+#include "small_gicp_relocalization/prior_map_dynamic_filter.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -61,6 +62,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dynamic_cloud_pub_;
 
   int num_threads_;
   int num_neighbors_;
@@ -78,6 +80,7 @@ private:
 
   std::string map_frame_;
   std::string odom_frame_;
+  std::string scan_topic_;
   std::string odom_topic_;
   std::string lifter_state_topic_;
   std::string prior_pcd_file_;
@@ -108,6 +111,8 @@ private:
 
   SmootherParams smoother_params_;
   std::unique_ptr<LocalizationSmoother> smoother_;
+  PriorMapDynamicFilterParams dyn_filter_params_;
+  PriorMapDynamicFilter dyn_filter_;
 
   pcl::PointCloud<pcl::PointXYZ>::Ptr accumulated_cloud_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr target_;
@@ -134,6 +139,11 @@ private:
   double last_mean_error_ = 0.0;
   double last_lambda_min_t_ = 0.0;
   double last_lambda_max_t_ = 0.0;
+  std::size_t dyn_filter_runs_ = 0;
+  std::size_t dyn_fallback_count_ = 0;
+  std::size_t dyn_pts_sum_ = 0;
+  double dyn_ratio_sum_ = 0.0;
+  double dyn_ms_sum_ = 0.0;
 
   rclcpp::TimerBase::SharedPtr transform_timer_;
   rclcpp::TimerBase::SharedPtr register_timer_;

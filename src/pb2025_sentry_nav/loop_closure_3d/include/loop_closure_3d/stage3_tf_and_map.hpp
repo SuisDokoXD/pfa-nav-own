@@ -176,6 +176,13 @@ struct OccupancyGrid2D
 class Map2DRasterizer
 {
 public:
+  /// Filter OCCUPIED 2D terrain cells (intensity >= 0.5) falling within mask_radius_m of any
+  /// recent dynamic object XY point, while preserving FREE/CARVE_FREE rays and static walls.
+  static std::size_t filterDynamicCells2D(
+    std::vector<RawPoint2DI> & odom_points,
+    const std::vector<std::pair<float, float>> & dynamic_xy_odom,
+    double mask_radius_m);
+
   /// Transform odom-frame terrain_map_ext XYZI points into keyframe local 2D frame and
   /// deduplicate onto a compact local grid.
   static std::shared_ptr<LocalScan2D> extractLocalScan2D(

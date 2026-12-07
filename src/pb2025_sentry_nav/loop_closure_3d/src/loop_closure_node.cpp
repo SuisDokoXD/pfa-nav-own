@@ -243,6 +243,7 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
 {
   // Topics & frames (aligned with loam_interface odom frame by default)
   cloud_topic_ = this->declare_parameter<std::string>("cloud_topic", "registered_scan");
+  dynamic_cloud_topic_ = this->declare_parameter<std::string>("dynamic_cloud_topic", "");
   odom_topic_ = this->declare_parameter<std::string>("odom_topic", "lidar_odometry");
   terrain_map_topic_ = this->declare_parameter<std::string>("terrain_map_topic", "terrain_map_ext");
   map_topic_ = this->declare_parameter<std::string>("map_topic", "map");
@@ -309,6 +310,10 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
     "map_reproject_yaw_thresh_deg", map_raster_params_.reproject_yaw_thresh_deg);
   map_publish_period_sec_ =
     std::max(0.1, this->declare_parameter<double>("map_publish_period_sec", 0.5));
+  dynamic_mask_radius_m_ =
+    std::max(0.0, this->declare_parameter<double>("dynamic_mask_radius_m", 0.25));
+  dynamic_mask_window_sec_ =
+    std::max(0.05, this->declare_parameter<double>("dynamic_mask_window_sec", 0.60));
   clear_global_costmap_on_reproject_ =
     this->declare_parameter<bool>("clear_global_costmap_on_reproject", true);
 
@@ -409,6 +414,11 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
     terrain_map_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
       terrain_map_topic_, rclcpp::SensorDataQoS(),
       std::bind(&LoopClosureNode::terrainMapCallback, this, std::placeholders::_1));
+    if (!dynamic_cloud_topic_.empty()) {
+      dynamic_cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        dynamic_cloud_topic_, 10,
+        std::bind(&LoopClosureNode::dynamicCloudCallback, this, std::placeholders::_1));
+    }
     if (clear_global_costmap_on_reproject_) {
       clear_global_costmap_client_ = this->create_client<nav2_msgs::srv::ClearEntireCostmap>(
         "global_costmap/clear_entirely_global_costmap");
@@ -528,6 +538,40 @@ void LoopClosureNode::odometryCallback(const nav_msgs::msg::Odometry::ConstShare
   has_odom_ = true;
 }
 
+void LoopClosureNode::dynamicCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if (!publish_2d_map_ || shutting_down_.load()) {
+    return;
+  }
+  const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+  const std::size_t n =
+    static_cast<std::size_t>(msg->width) * static_cast<std::size_t>(msg->height);
+  StampedDynamicXY snap;
+  snap.stamp_sec = stamp_sec;
+  if (n > 0) {
+    snap.points_xy.reserve(n);
+    sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg, "y");
+    for (; iter_x != iter_x.end(); ++iter_x, ++iter_y) {
+      if (std::isfinite(*iter_x) && std::isfinite(*iter_y)) {
+        snap.points_xy.emplace_back(*iter_x, *iter_y);
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  if (!snap.points_xy.empty()) {
+    recent_dynamic_clouds_.push_back(std::move(snap));
+  }
+  while (!recent_dynamic_clouds_.empty() &&
+         (stamp_sec - recent_dynamic_clouds_.front().stamp_sec) > (dynamic_mask_window_sec_ * 2.0))
+  {
+    recent_dynamic_clouds_.pop_front();
+  }
+  while (recent_dynamic_clouds_.size() > 60U) {
+    recent_dynamic_clouds_.pop_front();
+  }
+}
+
 void LoopClosureNode::terrainMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
 {
   if (!publish_2d_map_ || shutting_down_.load()) {
@@ -571,6 +615,29 @@ void LoopClosureNode::terrainMapCallback(const sensor_msgs::msg::PointCloud2::Co
   if (raw_pts.empty()) {
     return;
   }
+
+  // Mask out OCCUPIED terrain cells falling on recent dynamic robot footprints so Stage 3 /map
+  // does not bake moving robots as permanent black streaks (Nav2 costmap stays untouched).
+  if (!dynamic_cloud_topic_.empty() && dynamic_mask_radius_m_ > 1e-4) {
+    std::vector<std::pair<float, float>> dyn_xy;
+    {
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      for (const auto & snap : recent_dynamic_clouds_) {
+        if (std::abs(stamp_sec - snap.stamp_sec) <= dynamic_mask_window_sec_) {
+          dyn_xy.insert(dyn_xy.end(), snap.points_xy.begin(), snap.points_xy.end());
+        }
+      }
+    }
+    if (!dyn_xy.empty()) {
+      const std::size_t masked =
+        Map2DRasterizer::filterDynamicCells2D(raw_pts, dyn_xy, dynamic_mask_radius_m_);
+      if (masked > 0) {
+        std::lock_guard<std::mutex> lock(data_mtx_);
+        masked_dynamic_terrain_pts_ += masked;
+      }
+    }
+  }
+
   auto local_scan = Map2DRasterizer::extractLocalScan2D(raw_pts, odom_pose_2d, map_raster_params_);
   if (!local_scan || local_scan->empty()) {
     return;

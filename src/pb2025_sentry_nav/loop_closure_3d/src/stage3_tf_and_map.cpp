@@ -190,6 +190,77 @@ SlewStepResult SlewLimitedTf2D::step(bool frozen, const Pose2D & robot_odom_pose
   return res;
 }
 
+std::size_t Map2DRasterizer::filterDynamicCells2D(
+  std::vector<RawPoint2DI> & odom_points,
+  const std::vector<std::pair<float, float>> & dynamic_xy_odom,
+  double mask_radius_m)
+{
+  if (odom_points.empty() || dynamic_xy_odom.empty() || mask_radius_m <= 1e-4) {
+    return 0;
+  }
+
+  const double r = mask_radius_m;
+  const double r_sq = r * r;
+  const double inv_cell = 1.0 / r;
+
+  auto keyOf = [](std::int32_t cx, std::int32_t cy) -> std::uint64_t {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32U) ^
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
+  };
+
+  std::unordered_map<std::uint64_t, std::vector<std::pair<float, float>>> dyn_grid;
+  dyn_grid.reserve(dynamic_xy_odom.size());
+  for (const auto & dp : dynamic_xy_odom) {
+    if (!std::isfinite(dp.first) || !std::isfinite(dp.second)) {
+      continue;
+    }
+    const auto cx = static_cast<std::int32_t>(std::floor(static_cast<double>(dp.first) * inv_cell));
+    const auto cy = static_cast<std::int32_t>(std::floor(static_cast<double>(dp.second) * inv_cell));
+    dyn_grid[keyOf(cx, cy)].push_back(dp);
+  }
+  if (dyn_grid.empty()) {
+    return 0;
+  }
+
+  std::size_t removed = 0;
+  std::size_t write_idx = 0;
+  for (std::size_t i = 0; i < odom_points.size(); ++i) {
+    const auto & pt = odom_points[i];
+    // Preserve all FREE / CARVE_FREE observations; only mask OCCUPIED cells (intensity >= 0.5)
+    bool is_dyn = false;
+    if (pt.intensity >= 0.5f && std::isfinite(pt.x) && std::isfinite(pt.y)) {
+      const auto cx = static_cast<std::int32_t>(std::floor(static_cast<double>(pt.x) * inv_cell));
+      const auto cy = static_cast<std::int32_t>(std::floor(static_cast<double>(pt.y) * inv_cell));
+      for (int dx = -1; dx <= 1 && !is_dyn; ++dx) {
+        for (int dy = -1; dy <= 1 && !is_dyn; ++dy) {
+          const auto it = dyn_grid.find(keyOf(cx + dx, cy + dy));
+          if (it == dyn_grid.end()) {
+            continue;
+          }
+          for (const auto & dp : it->second) {
+            const double ddx = static_cast<double>(pt.x - dp.first);
+            const double ddy = static_cast<double>(pt.y - dp.second);
+            if (ddx * ddx + ddy * ddy <= r_sq) {
+              is_dyn = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (is_dyn) {
+      ++removed;
+    } else {
+      if (write_idx != i) {
+        odom_points[write_idx] = pt;
+      }
+      ++write_idx;
+    }
+  }
+  odom_points.resize(write_idx);
+  return removed;
+}
+
 std::shared_ptr<LocalScan2D> Map2DRasterizer::extractLocalScan2D(
   const std::vector<RawPoint2DI> & odom_points,
   const Pose2D & kf_odom_pose,

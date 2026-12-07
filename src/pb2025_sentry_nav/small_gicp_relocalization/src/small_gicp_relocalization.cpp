@@ -19,6 +19,7 @@
 #include <cmath>
 #include <limits>
 
+#include "pcl_conversions/pcl_conversions.h"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "small_gicp/pcl/pcl_point_traits.hpp"
 #include "small_gicp/pcl/pcl_registration.hpp"
@@ -100,6 +101,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("max_accumulated_points", 40000);
   this->declare_parameter("map_frame", "map");
   this->declare_parameter("odom_frame", "odom");
+  this->declare_parameter("scan_topic", "registered_scan");
   this->declare_parameter("odom_topic", "lidar_odometry");
   this->declare_parameter("lifter_state_topic", "lifter_state");
   this->declare_parameter("base_frame", "");
@@ -137,6 +139,20 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("smoother_max_rot_info", smoother_params_.max_rot_info);
   this->declare_parameter("smoother_huber_k", smoother_params_.huber_k);
 
+  // Optional prior-map residual dynamic object filter (default false preserves legacy/reality 100%)
+  this->declare_parameter("dynamic_filter_enable", dyn_filter_params_.enable);
+  this->declare_parameter("dynamic_dist_thresh_m", dyn_filter_params_.dist_thresh_m);
+  this->declare_parameter("dynamic_min_rel_z_m", dyn_filter_params_.min_rel_z_m);
+  this->declare_parameter("dynamic_max_rel_z_m", dyn_filter_params_.max_rel_z_m);
+  this->declare_parameter("dynamic_cluster_cell_m", dyn_filter_params_.cluster_cell_m);
+  this->declare_parameter("dynamic_min_cluster_points", dyn_filter_params_.min_cluster_points);
+  this->declare_parameter(
+    "dynamic_max_cluster_diameter_m", dyn_filter_params_.max_cluster_diameter_m);
+  this->declare_parameter("dynamic_cluster_xy_margin_m", dyn_filter_params_.cluster_xy_margin_m);
+  this->declare_parameter("dynamic_ground_protect_z_m", dyn_filter_params_.ground_protect_z_m);
+  this->declare_parameter("dynamic_max_dynamic_ratio", dyn_filter_params_.max_dynamic_ratio);
+  this->declare_parameter("dynamic_min_static_points", dyn_filter_params_.min_static_points);
+
   this->get_parameter("num_threads", num_threads_);
   this->get_parameter("num_neighbors", num_neighbors_);
   this->get_parameter("max_iterations", max_iterations_);
@@ -149,6 +165,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("max_accumulated_points", max_accumulated_points_);
   this->get_parameter("map_frame", map_frame_);
   this->get_parameter("odom_frame", odom_frame_);
+  this->get_parameter("scan_topic", scan_topic_);
   this->get_parameter("odom_topic", odom_topic_);
   this->get_parameter("lifter_state_topic", lifter_state_topic_);
   this->get_parameter("base_frame", base_frame_);
@@ -183,7 +200,21 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("smoother_max_rot_info", smoother_params_.max_rot_info);
   this->get_parameter("smoother_huber_k", smoother_params_.huber_k);
 
+  this->get_parameter("dynamic_filter_enable", dyn_filter_params_.enable);
+  this->get_parameter("dynamic_dist_thresh_m", dyn_filter_params_.dist_thresh_m);
+  this->get_parameter("dynamic_min_rel_z_m", dyn_filter_params_.min_rel_z_m);
+  this->get_parameter("dynamic_max_rel_z_m", dyn_filter_params_.max_rel_z_m);
+  this->get_parameter("dynamic_cluster_cell_m", dyn_filter_params_.cluster_cell_m);
+  this->get_parameter("dynamic_min_cluster_points", dyn_filter_params_.min_cluster_points);
+  this->get_parameter("dynamic_max_cluster_diameter_m", dyn_filter_params_.max_cluster_diameter_m);
+  this->get_parameter("dynamic_cluster_xy_margin_m", dyn_filter_params_.cluster_xy_margin_m);
+  this->get_parameter("dynamic_ground_protect_z_m", dyn_filter_params_.ground_protect_z_m);
+  this->get_parameter("dynamic_max_dynamic_ratio", dyn_filter_params_.max_dynamic_ratio);
+  this->get_parameter("dynamic_min_static_points", dyn_filter_params_.min_static_points);
+
   num_threads_ = std::max(1, num_threads_);
+  dyn_filter_params_.num_threads = num_threads_;
+  dyn_filter_.setParams(dyn_filter_params_);
 
   // [x, y, z, roll, pitch, yaw] - init_pose parameters
   if (!init_pose_.empty() && init_pose_.size() >= 6) {
@@ -209,8 +240,11 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   loadGlobalMap(prior_pcd_file_);
 
+  dynamic_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "small_gicp_dynamic_cloud", 5);
+
   pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-    "registered_scan", 10,
+    scan_topic_, 10,
     std::bind(&SmallGicpRelocalizationNode::registeredPcdCallback, this, std::placeholders::_1));
 
   if (use_isam2_smoother_) {
@@ -242,10 +276,11 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   RCLCPP_INFO(
     this->get_logger(),
-    "small_gicp_relocalization ready: smoother=%s lag=%.1fs reg_leaf=%.2fm max_dist_sq=%.2f "
-    "freeze_lift=%s threads=%d",
-    use_isam2_smoother_ ? "ON" : "OFF", smoother_params_.lag_sec, registered_leaf_size_,
-    max_dist_sq_, freeze_during_lift_ ? "ON" : "OFF", num_threads_);
+    "small_gicp_relocalization ready: scan='%s' smoother=%s lag=%.1fs reg_leaf=%.2fm "
+    "max_dist_sq=%.2f freeze_lift=%s dyn_filter=%s(dist=%.2fm) threads=%d",
+    scan_topic_.c_str(), use_isam2_smoother_ ? "ON" : "OFF", smoother_params_.lag_sec,
+    registered_leaf_size_, max_dist_sq_, freeze_during_lift_ ? "ON" : "OFF",
+    dyn_filter_params_.enable ? "ON" : "OFF", dyn_filter_params_.dist_thresh_m, num_threads_);
 }
 
 Eigen::Affine3d SmallGicpRelocalizationNode::poseVectorToAffine(
@@ -501,6 +536,47 @@ void SmallGicpRelocalizationNode::performRegistration()
       return;
     }
     transformPointCovarianceInPlace(*source_, Eigen::Affine3d(odom_body.inverse()));
+
+    // Layer 1: strip dynamic/parked non-map vehicle clusters BEFORE covariance estimation & GICP.
+    // Automatically bypassed during warmup or consecutive non-convergence so recovery never strips walls.
+    if (dyn_filter_params_.enable) {
+      const bool bypass_dyn = smoother_->inWarmup() || reg_consec_not_converged_ >= 2;
+      const bool pub_dyn =
+        dynamic_cloud_pub_ && (dynamic_cloud_pub_->get_subscription_count() > 0);
+      const auto t_dyn0 = std::chrono::steady_clock::now();
+      const auto dyn_res =
+        dyn_filter_.filter(source_, *target_tree_, pred_map_body, bypass_dyn, pub_dyn);
+      const double dyn_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dyn0)
+          .count();
+      if (dyn_res.applied) {
+        source_ = dyn_res.static_cloud;
+        {
+          std::lock_guard<std::mutex> lock(data_mtx_);
+          ++dyn_filter_runs_;
+          dyn_ms_sum_ += dyn_ms;
+          dyn_pts_sum_ += dyn_res.dynamic_points;
+          if (dyn_res.input_points > 0) {
+            dyn_ratio_sum_ += static_cast<double>(dyn_res.dynamic_points) /
+                              static_cast<double>(dyn_res.input_points);
+          }
+          if (dyn_res.fallback_triggered) {
+            ++dyn_fallback_count_;
+          }
+        }
+        if (pub_dyn && dyn_res.dynamic_cloud_map) {
+          sensor_msgs::msg::PointCloud2 dyn_msg;
+          pcl::toROSMsg(*dyn_res.dynamic_cloud_map, dyn_msg);
+          dyn_msg.header.frame_id = map_frame_;
+          {
+            std::lock_guard<std::mutex> lock(data_mtx_);
+            dyn_msg.header.stamp = has_scan_time_ ? last_scan_time_ : this->now();
+          }
+          dynamic_cloud_pub_->publish(dyn_msg);
+        }
+      }
+    }
+
     small_gicp::estimate_covariances_omp(*source_, num_neighbors_, num_threads_);
 
     // Note: unused source_tree_ removed (GICPFactor::linearize queries target_tree_ only).
@@ -601,6 +677,46 @@ void SmallGicpRelocalizationNode::performRegistration()
   if (!source_ || source_->empty()) {
     return;
   }
+
+  if (dyn_filter_params_.enable) {
+    const bool bypass_dyn = (reg_total_ < 2) || (reg_consec_not_converged_ >= 2);
+    const bool pub_dyn =
+      dynamic_cloud_pub_ && (dynamic_cloud_pub_->get_subscription_count() > 0);
+    const Eigen::Vector3d sensor_orig =
+      has_odom ? Eigen::Vector3d(odom_body.translation()) : Eigen::Vector3d::Zero();
+    const auto t_dyn0 = std::chrono::steady_clock::now();
+    const auto dyn_res =
+      dyn_filter_.filter(source_, *target_tree_, guess, bypass_dyn, pub_dyn, sensor_orig);
+    const double dyn_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dyn0).count();
+    if (dyn_res.applied) {
+      source_ = dyn_res.static_cloud;
+      {
+        std::lock_guard<std::mutex> lock(data_mtx_);
+        ++dyn_filter_runs_;
+        dyn_ms_sum_ += dyn_ms;
+        dyn_pts_sum_ += dyn_res.dynamic_points;
+        if (dyn_res.input_points > 0) {
+          dyn_ratio_sum_ += static_cast<double>(dyn_res.dynamic_points) /
+                            static_cast<double>(dyn_res.input_points);
+        }
+        if (dyn_res.fallback_triggered) {
+          ++dyn_fallback_count_;
+        }
+      }
+      if (pub_dyn && dyn_res.dynamic_cloud_map) {
+        sensor_msgs::msg::PointCloud2 dyn_msg;
+        pcl::toROSMsg(*dyn_res.dynamic_cloud_map, dyn_msg);
+        dyn_msg.header.frame_id = map_frame_;
+        {
+          std::lock_guard<std::mutex> lock(data_mtx_);
+          dyn_msg.header.stamp = has_scan_time_ ? last_scan_time_ : this->now();
+        }
+        dynamic_cloud_pub_->publish(dyn_msg);
+      }
+    }
+  }
+
   small_gicp::estimate_covariances_omp(*source_, num_neighbors_, num_threads_);
 
   // Unused source_tree_ removed in both modes.
@@ -680,14 +796,25 @@ void SmallGicpRelocalizationNode::publishDiagnostics()
   }
   const double avg_reg = reg_ms_sum_ / static_cast<double>(reg_total_);
   const double avg_sm = smooth_ms_sum_ / static_cast<double>(reg_total_);
+  const double avg_dyn_pts =
+    (dyn_filter_runs_ > 0)
+      ? (static_cast<double>(dyn_pts_sum_) / static_cast<double>(dyn_filter_runs_))
+      : 0.0;
+  const double avg_dyn_pct =
+    (dyn_filter_runs_ > 0) ? (100.0 * dyn_ratio_sum_ / static_cast<double>(dyn_filter_runs_)) : 0.0;
+  const double avg_dyn_ms =
+    (dyn_filter_runs_ > 0) ? (dyn_ms_sum_ / static_cast<double>(dyn_filter_runs_)) : 0.0;
   RCLCPP_INFO(
     this->get_logger(),
     "[SGR_DIAG] mode=%s regs=%zu acc=%zu odom_only=%zu degen=%zu "
     "rej(inl=%zu,err=%zu,innov=%zu) drop_lift=%zu avg_reg=%.2fms avg_smooth=%.2fms "
+    "dyn(en=%d,runs=%zu,avg_pts=%.1f,avg_pct=%.1f%%,fb=%zu,avg=%.2fms) "
     "last(inl=%.2f,err=%.3f,lmin=%.0f,lmax=%.0f)",
     use_isam2_smoother_ ? "isam2" : "stateless", reg_total_, reg_accepted_, reg_odom_only_,
     reg_degen_steps_, reg_rej_inlier_, reg_rej_error_, reg_rej_innov_, dropped_lift_scans_, avg_reg,
-    avg_sm, last_inlier_ratio_, last_mean_error_, last_lambda_min_t_, last_lambda_max_t_);
+    avg_sm, dyn_filter_params_.enable ? 1 : 0, dyn_filter_runs_, avg_dyn_pts, avg_dyn_pct,
+    dyn_fallback_count_, avg_dyn_ms, last_inlier_ratio_, last_mean_error_, last_lambda_min_t_,
+    last_lambda_max_t_);
 }
 
 void SmallGicpRelocalizationNode::initialPoseCallback(

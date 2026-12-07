@@ -40,6 +40,10 @@ bool enable_prior_pcd;
 string prior_pcd_map_path;
 std::vector<double> init_pose;
 
+point_lio_dyn::DynamicVoxelFilterParams dyn_filter_params;
+std::string dyn_lifter_state_topic = "lifter_state";
+double dyn_lift_settle_sec = 0.15;
+
 double lidar_time_inte = 0.1, first_imu_time = 0.0;
 int cut_frame_num = 1, orig_odom_freq = 10;
 double online_refine_time = 20.0;  //unit: s
@@ -231,6 +235,74 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<int>("ivox_nearby_type", 18);
     nh->get_parameter("ivox_nearby_type", ivox_nearby_type);
+
+    // Optional mapless 3D rolling free-space dynamic filter (default false preserves legacy/reality)
+    nh->declare_parameter<bool>("dynamic_filter.enable", dyn_filter_params.enable);
+    nh->get_parameter("dynamic_filter.enable", dyn_filter_params.enable);
+
+    nh->declare_parameter<double>("dynamic_filter.voxel_size_m", dyn_filter_params.voxel_size_m);
+    nh->get_parameter("dynamic_filter.voxel_size_m", dyn_filter_params.voxel_size_m);
+
+    nh->declare_parameter<double>("dynamic_filter.min_rel_z_m", dyn_filter_params.min_rel_z_m);
+    nh->get_parameter("dynamic_filter.min_rel_z_m", dyn_filter_params.min_rel_z_m);
+
+    nh->declare_parameter<double>("dynamic_filter.max_rel_z_m", dyn_filter_params.max_rel_z_m);
+    nh->get_parameter("dynamic_filter.max_rel_z_m", dyn_filter_params.max_rel_z_m);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.ray_min_start_range_m", dyn_filter_params.ray_min_start_range_m);
+    nh->get_parameter(
+      "dynamic_filter.ray_min_start_range_m", dyn_filter_params.ray_min_start_range_m);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.ray_end_margin_m", dyn_filter_params.ray_end_margin_m);
+    nh->get_parameter("dynamic_filter.ray_end_margin_m", dyn_filter_params.ray_end_margin_m);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.max_ray_range_m", dyn_filter_params.max_ray_range_m);
+    nh->get_parameter("dynamic_filter.max_ray_range_m", dyn_filter_params.max_ray_range_m);
+
+    nh->declare_parameter<int>("dynamic_filter.min_free_hits", dyn_filter_params.min_free_hits);
+    nh->get_parameter("dynamic_filter.min_free_hits", dyn_filter_params.min_free_hits);
+
+    nh->declare_parameter<double>("dynamic_filter.occ_guard_sec", dyn_filter_params.occ_guard_sec);
+    nh->get_parameter("dynamic_filter.occ_guard_sec", dyn_filter_params.occ_guard_sec);
+
+    nh->declare_parameter<double>("dynamic_filter.free_ttl_sec", dyn_filter_params.free_ttl_sec);
+    nh->get_parameter("dynamic_filter.free_ttl_sec", dyn_filter_params.free_ttl_sec);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.dynamic_hold_sec", dyn_filter_params.dynamic_hold_sec);
+    nh->get_parameter("dynamic_filter.dynamic_hold_sec", dyn_filter_params.dynamic_hold_sec);
+
+    nh->declare_parameter<int>(
+      "dynamic_filter.static_wall_lock_hits", dyn_filter_params.static_wall_lock_hits);
+    nh->get_parameter(
+      "dynamic_filter.static_wall_lock_hits", dyn_filter_params.static_wall_lock_hits);
+
+    nh->declare_parameter<int>(
+      "dynamic_filter.min_cluster_points", dyn_filter_params.min_cluster_points);
+    nh->get_parameter("dynamic_filter.min_cluster_points", dyn_filter_params.min_cluster_points);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.max_cluster_xy_extent_m", dyn_filter_params.max_cluster_xy_extent_m);
+    nh->get_parameter(
+      "dynamic_filter.max_cluster_xy_extent_m", dyn_filter_params.max_cluster_xy_extent_m);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.max_dynamic_ratio", dyn_filter_params.max_dynamic_ratio);
+    nh->get_parameter("dynamic_filter.max_dynamic_ratio", dyn_filter_params.max_dynamic_ratio);
+
+    nh->declare_parameter<int>(
+      "dynamic_filter.min_static_points", dyn_filter_params.min_static_points);
+    nh->get_parameter("dynamic_filter.min_static_points", dyn_filter_params.min_static_points);
+
+    nh->declare_parameter<std::string>(
+      "dynamic_filter.lifter_state_topic", dyn_lifter_state_topic);
+    nh->get_parameter("dynamic_filter.lifter_state_topic", dyn_lifter_state_topic);
+
+    nh->declare_parameter<double>("dynamic_filter.lift_settle_sec", dyn_lift_settle_sec);
+    nh->get_parameter("dynamic_filter.lift_settle_sec", dyn_lift_settle_sec);
   } catch (const rclcpp::ParameterTypeException & e) {
     RCLCPP_ERROR(nh->get_logger(), "Parameter type exception: %s", e.what());
   } catch (const std::exception & e) {
