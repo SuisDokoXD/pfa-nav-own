@@ -9,12 +9,12 @@
                         - {fl,fr,rl,rr}_lower_arm_joint  : revolute Y [-0.026, +1.234] rad (synchronized +q)
                         - {fl,fr,rl,rr}_carrier_joint    : revolute Y [-1.234, +0.026] rad (synchronized -q, keeps wheels vertical!)
                         - {front,rear}_{left,right}_wheel_joint : continuous X omni wheels (R = 0.073579 m)
-    Envelope          : TOP    (q = 1.234 rad) -> base_z = 0.1601 m, total H = 0.3280 m, LiDAR Z = 0.3048 m, W = 0.581 m
-                        BOTTOM (q = 0.040 rad) -> base_z = 0.0689 m, total H = 0.2368 m, LiDAR Z = 0.2136 m, W = 0.625 m
+    Envelope          : TOP    (q = 1.234 rad) -> base_z = 0.1601 m, total H = 0.3280 m, LiDAR Z = 0.3003 m, W = 0.581 m
+                        BOTTOM (q = 0.040 rad) -> base_z = 0.0689 m, total H = 0.2368 m, LiDAR Z = 0.2091 m, W = 0.625 m
                         (85-88 mm/side clearance inside real 0.795 m RMUC 2027 tunnels; clears 0.241 m outer & 0.259 m inner beams!)
-    Dual Mid-360      : Mounted on gimbal_yaw:
-                        1) livox_horizontal_link : ( 0.1343, -0.1379, 0.0880) rpy=(0, 0, 0)
-                        2) livox_tilted_link     : (-0.1199,  0.1363, 0.0880) rpy=(-0.523599, 0, 0)
+    Dual Mid-360      : Mounted on gimbal_yaw (aligned to yaw_link.stl -17.5444 deg CAD dome optical centers, +47 mm above base):
+                        1) livox_horizontal_link : ( 0.0768, -0.1900, 0.0835) rpy=(0, 0, 0)
+                        2) livox_tilted_link     : (-0.0544,  0.2068, 0.0862) rpy=(-0.523599, 0, -0.306208)
   -->
 
   <xmacro_include uri="model://mid360/model.sdf.xmacro" />
@@ -50,7 +50,6 @@
       </inertial>
       <visual name="${prefix}_upper_arm_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
         <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_upper_arm.stl</uri></mesh></geometry>
         <material>
           <ambient>0.82 0.64 0.08 1.0</ambient>
@@ -93,7 +92,6 @@
       </inertial>
       <visual name="${prefix}_lower_arm_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
         <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_lower_arm.stl</uri></mesh></geometry>
         <material>
           <ambient>0.78 0.81 0.85 1.0</ambient>
@@ -131,8 +129,7 @@
       </inertial>
       <visual name="${prefix}_carrier_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
-        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_carrier.stl</uri></mesh></geometry>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/leg_carrier_opaque.stl</uri></mesh></geometry>
         <material>
           <ambient>0.10 0.54 0.38 1.0</ambient>
           <diffuse>0.14 0.74 0.52 1.0</diffuse>
@@ -173,8 +170,7 @@
       </inertial>
       <visual name="${wheel_prefix}_wheel_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
-        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/omni_wheel.stl</uri></mesh></geometry>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/omni_wheel_opaque.stl</uri></mesh></geometry>
         <material>
           <ambient>0.12 0.13 0.15 1.0</ambient>
           <diffuse>0.18 0.19 0.22 1.0</diffuse>
@@ -252,9 +248,8 @@
       </inertial>
       <visual name="chassis_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
         <geometry>
-          <mesh><uri>model://new_sentry/meshes/dongbu/visual/base_link.stl</uri></mesh>
+          <mesh><uri>model://new_sentry/meshes/dongbu/visual/base_link_opaque.stl</uri></mesh>
         </geometry>
         <material>
           <ambient>0.10 0.28 0.58 1.0</ambient>
@@ -330,14 +325,25 @@
           <iyy>0.046088</iyy><iyz>0.001433</iyz><izz>0.100248</izz>
         </inertia>
       </inertial>
-      <visual name="gimbal_yaw_visual">
+      <!-- Opaque turret mechanical structure (visible to gpu_lidar for realistic self-occlusion) -->
+      <visual name="gimbal_yaw_body_visual">
         <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
-        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link.stl</uri></mesh></geometry>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link_body.stl</uri></mesh></geometry>
         <material>
           <ambient>0.78 0.26 0.08 1.0</ambient>
           <diffuse>0.95 0.34 0.10 1.0</diffuse>
           <specular>0.32 0.22 0.16 1.0</specular>
+        </material>
+      </visual>
+      <!-- Dual Mid-360 360-deg optical & protective glass domes ONLY (visibility_flags=1 -> transparent to gpu_lidar) -->
+      <visual name="gimbal_yaw_lidar_domes_visual">
+        <cast_shadows>false</cast_shadows>
+        <visibility_flags>1</visibility_flags>
+        <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link_lidar_domes.stl</uri></mesh></geometry>
+        <material>
+          <ambient>0.12 0.72 0.86 0.30</ambient>
+          <diffuse>0.16 0.84 0.96 0.30</diffuse>
+          <specular>0.65 0.85 0.92 0.45</specular>
         </material>
       </visual>
       <!-- Gimbal turret barrel front heading strip (GUI-only, invisible to gpu_lidar; aligned to yaw_link.stl -17.542 deg barrel) -->
@@ -354,7 +360,7 @@
       </visual>
       <!-- Dual Mid-360 top cap markers (cyan=horizontal, magenta=30-deg tilted; GUI-only) -->
       <visual name="livox_horizontal_cap_visual">
-        <pose>0.1343 -0.1379 0.113 0 0 0</pose>
+        <pose>0.0768 -0.1900 0.1090 0 0 0</pose>
         <cast_shadows>false</cast_shadows>
         <visibility_flags>1</visibility_flags>
         <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
@@ -365,7 +371,7 @@
         </material>
       </visual>
       <visual name="livox_tilted_cap_visual">
-        <pose>-0.1199 0.1488 0.1097 -0.523599 0 0</pose>
+        <pose>-0.0505 0.2189 0.1083 -0.523599 0 -0.306208</pose>
         <cast_shadows>false</cast_shadows>
         <visibility_flags>1</visibility_flags>
         <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
@@ -382,21 +388,21 @@
     </link>
 
     <!-- ======================== DUAL LIVOX MID-360 ON GIMBAL_YAW ======================== -->
-    <!-- 1) Primary front-right horizontal Mid-360 (0 deg tilt, 400 horiz x 32 vert @ 10 Hz) -->
+    <!-- 1) Primary front-right horizontal Mid-360 (exact CAD dome optical center, 0 deg tilt, 400 x 32 @ 10 Hz) -->
     <xmacro_block name="livox_optical"
                   link_name="livox_horizontal_link"
                   sensor_prefix="livox_horizontal_"
                   parent="gimbal_yaw"
-                  pose="0.1343 -0.1379 0.0880 0 0 0"
+                  pose="0.0768 -0.1900 0.0835 0 0 0"
                   update_rate="10"
                   samples="400" />
 
-    <!-- 2) Secondary rear-left 30-deg tilted Mid-360 (roll = -30 deg toward +Y left, 240 x 32 @ 10 Hz) -->
+    <!-- 2) Secondary rear-left 30-deg tilted Mid-360 (exact CAD dome optical center, roll=-30 deg, yaw=-17.5444 deg, 240 x 32 @ 10 Hz) -->
     <xmacro_block name="livox_optical"
                   link_name="livox_tilted_link"
                   sensor_prefix="livox_tilted_"
                   parent="gimbal_yaw"
-                  pose="-0.1199 0.1363 0.0880 -0.523599 0 0"
+                  pose="-0.0544 0.2068 0.0862 -0.523599 0 -0.306208"
                   update_rate="10"
                   samples="240" />
 

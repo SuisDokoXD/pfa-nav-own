@@ -5,9 +5,17 @@ ign_sim_pointcloud_tool:
     # (both bolted to gimbal_yaw -> exact static extrinsic T_horiz_from_tilted, giving Point-LIO
     # both 360-deg horizontal walls AND dense -37 deg floor planes for zero Z/pitch drift!)
     extra_pcd_topic: livox_tilted/lidar
-    extra_pcd_extrinsic: [-0.2542, 0.2742, 0.0, -0.523599, 0.0, 0.0]
+    extra_pcd_extrinsic: [-0.1312, 0.3968, 0.0027, -0.523599, 0.0, -0.306208]
+    # Sim-only gimbal_yaw-axis wheel/leg self-filter for the secondary 30-deg tilted Mid-360:
+    # at BOTTOM (q=0.040), extended omni-wheel self-hits reach r=0.45..0.565 m from livox_horizontal_link
+    # (> point_lio blind=0.45 m). Raw livox/lidar & livox_tilted/lidar topics stay completely untouched.
+    extra_self_filter_radius: 0.365
+    extra_self_filter_center_xy: [-0.0768, 0.1900]
+    extra_self_filter_z_min: -0.190
+    extra_self_filter_z_max: -0.030
     extra_horizon_scan: 240
     extra_max_age_sec: 0.02
+    extra_wait_timeout_sec: 0.14
     n_scan: 32
     horizon_scan: 400
     ang_bottom: 7.0

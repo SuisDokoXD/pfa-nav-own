@@ -82,9 +82,9 @@ voxel_clearance:
     treat_low_clearance_as_obstacle: true
     freeze_during_lift: true
     # Fallback static offsets matching exact CAD optical height of livox_horizontal_link
-    lidar_z_offset_high: 0.3048
+    lidar_z_offset_high: 0.3003
     # Matches sim BOTTOM q_act ~= 0.10 rad (+9 mm belly clearance vs q=0.00)
-    lidar_z_offset_low: 0.2226
+    lidar_z_offset_low: 0.2181
     # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
     # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
     # dense non-repetitive 0.6 deg pitch spacing so 0.242..0.259 m gantries pass cleanly.
