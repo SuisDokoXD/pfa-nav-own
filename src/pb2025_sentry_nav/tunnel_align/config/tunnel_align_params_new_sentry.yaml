@@ -46,6 +46,10 @@ tunnel_align_supervisor:
     enable_lifter_control: true
     lifter_lower_only_on_low_clearance: true
     stop_for_mid_traverse_raise: true
+    # Under realistic dual Mid-360 mechanical self-occlusion, TOP-height scans can misclassify
+    # 0.253-0.259 m beams as medium-low (>= 0.274 m). Always lower to BOTTOM (0.2425 m) first
+    # and proactively lift to MIDDLE (0.264 m) only on verified steep ramp crests.
+    conservative_lower_posture: true
     enable_tunnel_memory: false
     trigger_only_on_tunnel_mask: true
     lifter_timeout_sec: 4.5
@@ -83,9 +87,9 @@ tunnel_align_supervisor:
     wall_cloud_use_z_band: true
     wall_z_min_rel: 0.08
     wall_z_max_rel: 0.23
-    lidar_z_offset: 0.3048
-    lidar_z_offset_high: 0.3048
-    lidar_z_offset_low: 0.2136
+    lidar_z_offset: 0.3003
+    lidar_z_offset_high: 0.3003
+    lidar_z_offset_low: 0.2181
     wall_cloud_decay_sec: 3.0
     front_obstacle_decay_sec: 0.5
     wall_voxel_size: 0.02

@@ -1161,4 +1161,86 @@ TEST(TunnelGeometryTest, SingleWallExitClearanceHoldsExitAndPushesAwayFromRetain
   EXPECT_FALSE(r_both.single_wall_too_close);
 }
 
+TEST(TunnelGeometryTest, ConservativeLowerPosturePreventsOccludedBeamBumps)
+{
+  // Reproduces real dual Mid-360 self-occlusion on 0.253-0.259 m ENEMY_DIRECT beam (v4 Legs 5/6/7):
+  // from TOP height, horizontal -7 deg cutoff + turret occlusion yields med >= ultra or ultra == 0.
+  LowerPostureInputs leg5;
+  leg5.has_live_lc = true;
+  leg5.has_lidar_odom = true;
+  leg5.robot_tilt_rad = 0.7 * kPi / 180.0;
+  leg5.medium_low = 10;
+  leg5.ultra_low = 1;
+  // Legacy mode (default false) preserves existing behavior -> MIDDLE (2).
+  EXPECT_EQ(selectLoweredLifterPosture(leg5), 2U);
+  // Conservative mode prefers BOTTOM (1) initially so turret/barrel clears low beams cleanly.
+  leg5.conservative_bottom_first = true;
+  EXPECT_EQ(selectLoweredLifterPosture(leg5), 1U);
+
+  // Leg 6 downhill ramp approach (tilt=11.1 deg, med=11, ultra=8) -> BOTTOM under conservative mode.
+  LowerPostureInputs leg6 = leg5;
+  leg6.robot_tilt_rad = 11.1 * kPi / 180.0;
+  leg6.medium_low = 11;
+  leg6.ultra_low = 8;
+  EXPECT_EQ(selectLoweredLifterPosture(leg6), 1U);
+
+  // Leg 7 zero-ultra reading (med=10, ultra=0) -> still BOTTOM under conservative mode.
+  LowerPostureInputs leg7 = leg5;
+  leg7.medium_low = 10;
+  leg7.ultra_low = 0;
+  leg7.using_static_tunnel_mask = true;
+  EXPECT_EQ(selectLoweredLifterPosture(leg7), 1U);
+
+  // After a prior BOTTOM unstick on the same traverse (and MIDDLE untried), allows MIDDLE (2).
+  LowerPostureInputs retry = leg5;
+  retry.stall_unstick_count = 1;
+  EXPECT_EQ(selectLoweredLifterPosture(retry), 2U);
+
+  // If MIDDLE already stalled this traverse, strictly forces BOTTOM (1).
+  retry.middle_stalled_this_traverse = true;
+  EXPECT_EQ(selectLoweredLifterPosture(retry), 1U);
+}
+
+TEST(TunnelGeometryTest, ProactiveRampLiftSeparatesOutpostCrestFromDirectApproach)
+{
+  // Uphill OUTPOST ramp (v4 Leg 3: climb=10.3 deg, med=8, ultra=1) -> proactively lift to MIDDLE.
+  ProactiveMiddleInputs uphill;
+  uphill.has_live_lc = true;
+  uphill.climb_sin = std::sin(10.3 * kPi / 180.0);
+  uphill.ahead_med = 8;
+  uphill.ahead_ultra = 1;
+  EXPECT_TRUE(shouldProactivelyLiftBottomToMiddle(uphill));
+
+  // Flat DIRECT beam even with occluded med=24, ultra=0 -> NEVER lift on flat ground.
+  ProactiveMiddleInputs flat = uphill;
+  flat.allow_downhill_crest_lift = true;
+  flat.climb_sin = std::sin(0.3 * kPi / 180.0);
+  flat.ahead_med = 24;
+  flat.ahead_ultra = 0;
+  flat.roof_med = 20;
+  flat.roof_ultra = 0;
+  EXPECT_FALSE(shouldProactivelyLiftBottomToMiddle(flat));
+
+  // Downhill convex OUTPOST crest (v3_clean Leg 2: -8.7 deg, roof 15:3, ahead 25:2) -> lift.
+  ProactiveMiddleInputs outpost_down;
+  outpost_down.has_live_lc = true;
+  outpost_down.climb_sin = -std::sin(8.7 * kPi / 180.0);
+  outpost_down.roof_med = 15;
+  outpost_down.roof_ultra = 3;
+  outpost_down.ahead_med = 25;
+  outpost_down.ahead_ultra = 2;
+  EXPECT_FALSE(shouldProactivelyLiftBottomToMiddle(outpost_down));  // disabled by default
+  outpost_down.allow_downhill_crest_lift = true;
+  EXPECT_TRUE(shouldProactivelyLiftBottomToMiddle(outpost_down));
+
+  // Downhill DIRECT approach (v4 Leg 6: -11.1 deg, beam ahead so roof=0, ahead 11:8) -> stay BOTTOM.
+  ProactiveMiddleInputs direct_down = outpost_down;
+  direct_down.climb_sin = -std::sin(11.1 * kPi / 180.0);
+  direct_down.roof_med = 0;
+  direct_down.roof_ultra = 0;
+  direct_down.ahead_med = 11;
+  direct_down.ahead_ultra = 8;
+  EXPECT_FALSE(shouldProactivelyLiftBottomToMiddle(direct_down));
+}
+
 }  // namespace tunnel_align

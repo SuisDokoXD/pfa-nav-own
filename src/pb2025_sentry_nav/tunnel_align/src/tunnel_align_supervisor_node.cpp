@@ -179,6 +179,8 @@ public:
       declare_parameter<bool>("lifter_lower_only_on_low_clearance", true);
     stop_for_mid_traverse_raise_ =
       declare_parameter<bool>("stop_for_mid_traverse_raise", true);
+    conservative_lower_posture_ =
+      declare_parameter<bool>("conservative_lower_posture", false);
     enable_tunnel_memory_ =
       declare_parameter<bool>("enable_tunnel_memory", false);
     trigger_only_on_tunnel_mask_ =
@@ -1299,21 +1301,18 @@ private:
     if (out_ultra_low) {
       *out_ultra_low = ultra_low;
     }
-    if (middle_stalled_this_traverse_) {
-      return 1U;
-    }
-    const bool steep_ramp = has_lidar_odom_ && (robot_tilt_rad_ >= 5.5 * kPi / 180.0);
-    const bool majority_medium = (medium_low >= 2 && medium_low >= ultra_low);
-    const bool no_ultra_live =
-      (ultra_low == 0) &&
-      (medium_low >= 1 || steep_ramp || (usingStaticTunnelMaskLocked() && has_live_lc));
-    const bool after_bottom_unstick =
-      (stall_unstick_count_ > 0) && !tried_middle_this_traverse_ &&
-      (medium_low >= 1 || ultra_low <= 2);
-    if (no_ultra_live || majority_medium || after_bottom_unstick) {
-      return 2U;
-    }
-    return 1U;
+    LowerPostureInputs in;
+    in.conservative_bottom_first = conservative_lower_posture_;
+    in.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+    in.tried_middle_this_traverse = tried_middle_this_traverse_;
+    in.has_live_lc = has_live_lc;
+    in.using_static_tunnel_mask = usingStaticTunnelMaskLocked();
+    in.has_lidar_odom = has_lidar_odom_;
+    in.robot_tilt_rad = robot_tilt_rad_;
+    in.medium_low = medium_low;
+    in.ultra_low = ultra_low;
+    in.stall_unstick_count = stall_unstick_count_;
+    return selectLoweredLifterPosture(in);
   }
 
   enum class BeamPhase
@@ -3878,24 +3877,45 @@ private:
         traverse_last_progress_time_ = now();
       }
       const double stall_sec = (now() - traverse_last_progress_time_).seconds();
-      // Proactive uphill-ramp BOTTOM -> MIDDLE upgrade: if the robot lowered to BOTTOM on the
-      // flat approach floor before seeing the full ramp clearance, and once pitched uphill
-      // (>= 4.6 deg) close-up live clearance confirms a strong >= 2:1 medium-low majority,
-      // step up to MIDDLE immediately before belly-stalling on the ramp crest!
+      // Proactive ramp BOTTOM -> MIDDLE upgrade: once lowered to BOTTOM (primary LiDAR sits
+      // below 0.253-0.259 m beams for unobstructed underside visibility), if pitched steeply on
+      // an uphill ramp (or a verified convex downhill crest with high roof & ahead clearance
+      // when conservative_lower_posture is enabled), lift to MIDDLE before belly-stalling.
+      const bool ramp_tilt_candidate =
+        (climb_sin >= 0.08) || (conservative_lower_posture_ && climb_sin <= -0.10);
       if (entry_centered_ && enable_lifter_control_ && lifter_pos_ == 1 &&
           !tried_middle_this_traverse_ && !middle_stalled_this_traverse_ &&
-          climb_sin >= 0.08 && has_low_clearance_map_ &&
+          ramp_tilt_candidate && has_low_clearance_map_ &&
           ((now() - latest_lc_stamp_).seconds() <= 2.0))
       {
         int ahead_ultra = 0;
         int ahead_med = 0;
         inspectLiveClearanceTierLocked(
           robot_odom, locked_tunnel_heading_odom_, -0.25, 0.85, 0.24, ahead_ultra, ahead_med);
-        if (ahead_med >= 6 && ahead_med >= 2 * ahead_ultra) {
+        int roof_ultra = 0;
+        int roof_med = 0;
+        if (climb_sin <= -0.10) {
+          inspectLiveClearanceTierLocked(
+            robot_odom, locked_tunnel_heading_odom_, -0.24, 0.24, 0.22, roof_ultra, roof_med);
+        }
+        ProactiveMiddleInputs pin;
+        pin.allow_downhill_crest_lift = conservative_lower_posture_;
+        pin.has_live_lc = true;
+        pin.tried_middle_this_traverse = tried_middle_this_traverse_;
+        pin.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+        pin.climb_sin = climb_sin;
+        pin.ahead_med = ahead_med;
+        pin.ahead_ultra = ahead_ultra;
+        pin.roof_med = roof_med;
+        pin.roof_ultra = roof_ultra;
+        if (shouldProactivelyLiftBottomToMiddle(pin)) {
           RCLCPP_INFO(
             get_logger(),
-            "TRAVERSE uphill ramp at BOTTOM (climb=%.1fdeg med=%d ultra=%d) -> proactively lifting to MIDDLE (pos=2)!",
-            std::asin(std::clamp(climb_sin, -1.0, 1.0)) * 180.0 / kPi, ahead_med, ahead_ultra);
+            "TRAVERSE %s ramp at BOTTOM (climb=%.1fdeg med=%d ultra=%d roof_m=%d roof_u=%d) -> proactively lifting to MIDDLE (pos=2)!",
+            (climb_sin >= 0.0) ? "uphill" : "downhill-crest",
+            std::asin(std::clamp(climb_sin, -1.0, 1.0)) * 180.0 / kPi,
+            ahead_med, ahead_ultra, roof_med, roof_ultra);
+          tried_middle_this_traverse_ = true;
           publishOverride(true, 0.0, 0.0);
           mid_traverse_lower_resume_ = true;
           target_lower_pos_ = 2U;
@@ -4523,6 +4543,7 @@ private:
   bool enable_lifter_control_{false};
   bool lifter_lower_only_on_low_clearance_{true};
   bool stop_for_mid_traverse_raise_{true};
+  bool conservative_lower_posture_{false};
   bool enable_tunnel_memory_{false};
   bool trigger_only_on_tunnel_mask_{true};
   double lifter_timeout_sec_{4.0};

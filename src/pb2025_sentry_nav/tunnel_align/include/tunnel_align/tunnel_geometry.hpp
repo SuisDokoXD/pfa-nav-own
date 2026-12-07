@@ -277,6 +277,47 @@ GoalClampResult clampGoalToBounds(
   const Point2D & start, const Point2D & goal,
   double min_x, double min_y, double max_x, double max_y, double inset_m = 0.25);
 
+struct LowerPostureInputs
+{
+  bool conservative_bottom_first = false;
+  bool middle_stalled_this_traverse = false;
+  bool tried_middle_this_traverse = false;
+  bool has_live_lc = false;
+  bool using_static_tunnel_mask = false;
+  bool has_lidar_odom = false;
+  double robot_tilt_rad = 0.0;
+  int medium_low = 0;
+  int ultra_low = 0;
+  int stall_unstick_count = 0;
+};
+
+/// Select initial lowered lifter posture before entering a low overhead beam:
+/// returns 1 (BOTTOM) or 2 (MIDDLE).
+/// When `conservative_bottom_first` is true, always prefers BOTTOM initially so real
+/// dual-LiDAR self-occlusion at TOP height cannot misclassify a 0.253-0.259 m beam as
+/// medium-low and bump the turret/barrel at MIDDLE height (~0.264 m). Only selects MIDDLE
+/// after a prior BOTTOM unstick on the same traverse (or via proactive ramp-crest lift).
+uint8_t selectLoweredLifterPosture(const LowerPostureInputs & in);
+
+struct ProactiveMiddleInputs
+{
+  bool allow_downhill_crest_lift = false;
+  bool has_live_lc = false;
+  bool tried_middle_this_traverse = false;
+  bool middle_stalled_this_traverse = false;
+  /// Signed slope sin(theta) along locked tunnel heading (>0 uphill, <0 downhill).
+  double climb_sin = 0.0;
+  int ahead_med = 0;
+  int ahead_ultra = 0;
+  int roof_med = 0;
+  int roof_ultra = 0;
+};
+
+/// Decide whether a robot currently traversing at BOTTOM (where the primary LiDAR sits below
+/// low beams and measures true beam underside unobstructed) should proactively lift to MIDDLE
+/// on a steep ramp to prevent convex-crest belly stalling without risking low-beam collision.
+bool shouldProactivelyLiftBottomToMiddle(const ProactiveMiddleInputs & in);
+
 /// Circular exponential moving average filter for angular offsets (handles ±pi smoothly).
 class CircularOffsetFilter
 {

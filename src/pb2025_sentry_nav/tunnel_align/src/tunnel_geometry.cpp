@@ -1584,6 +1584,48 @@ double CircularOffsetFilter::update(double measured_offset_rad)
   return value();
 }
 
+uint8_t selectLoweredLifterPosture(const LowerPostureInputs & in)
+{
+  if (in.middle_stalled_this_traverse) {
+    return 1U;
+  }
+  const bool after_bottom_unstick =
+    (in.stall_unstick_count > 0) && !in.tried_middle_this_traverse &&
+    (in.medium_low >= 1 || in.ultra_low <= 2);
+  if (in.conservative_bottom_first) {
+    return after_bottom_unstick ? 2U : 1U;
+  }
+  const bool steep_ramp = in.has_lidar_odom && (in.robot_tilt_rad >= 5.5 * kPi / 180.0);
+  const bool majority_medium = (in.medium_low >= 2 && in.medium_low >= in.ultra_low);
+  const bool no_ultra_live =
+    (in.ultra_low == 0) &&
+    (in.medium_low >= 1 || steep_ramp || (in.using_static_tunnel_mask && in.has_live_lc));
+  if (no_ultra_live || majority_medium || after_bottom_unstick) {
+    return 2U;
+  }
+  return 1U;
+}
+
+bool shouldProactivelyLiftBottomToMiddle(const ProactiveMiddleInputs & in)
+{
+  if (!in.has_live_lc || in.tried_middle_this_traverse || in.middle_stalled_this_traverse) {
+    return false;
+  }
+  // Uphill ramp (>= 4.6 deg): lift when close-up clearance shows >= 2:1 medium-low majority.
+  if (in.climb_sin >= 0.08) {
+    return (in.ahead_med >= 6) && (in.ahead_med >= 2 * in.ahead_ultra);
+  }
+  // Downhill convex ramp crest (<= -5.7 deg, opt-in): require strong medium-low clearance
+  // BOTH directly overhead and ahead so a downhill approach toward a flat low beam never lifts.
+  if (in.allow_downhill_crest_lift && in.climb_sin <= -0.10) {
+    const bool roof_high = (in.roof_med >= 6) && (in.roof_med >= 3 * in.roof_ultra);
+    const bool ahead_high =
+      (in.ahead_med >= 10) && (in.ahead_med >= 3 * in.ahead_ultra) && (in.ahead_ultra <= 3);
+    return roof_high && ahead_high;
+  }
+  return false;
+}
+
 double CircularOffsetFilter::value() const
 {
   return std::atan2(ema_sin_, ema_cos_);
