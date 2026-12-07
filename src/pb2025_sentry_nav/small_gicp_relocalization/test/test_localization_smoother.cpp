@@ -278,5 +278,92 @@ TEST(LocalizationSmootherTest, ConsistentThreeFramePriorRelocksAfterOdomZJump)
   }
 }
 
+TEST(LocalizationSmootherTest, DecoupledPureZInnovationAcceptedImmediately)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.max_trans_innovation_m = 0.80;
+  params.max_z_innovation_m = 1.50;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+  ASSERT_FALSE(smoother.inWarmup());
+
+  // Pure-Z jump of +0.92 m with tight XY (0.02 m) and yaw (0.0 deg) & high quality -> accepted!
+  const auto odom_z = makePose(1.0, 0.0, 0.92, 0.0, 0.0, 0.0);
+  const auto gicp_z = makePose(1.02, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement mz{true, true, gicp_z, makeIsoHessian(), 0.99, 0.05};
+  const auto rz = smoother.update(2.5, odom_z, mz);
+  EXPECT_EQ(rz.prior_status, PriorStatus::ACCEPTED);
+  EXPECT_NEAR(rz.innovation_z_m, 0.92, 1e-3);
+  EXPECT_NEAR(rz.innovation_xy_m, 0.02, 1e-3);
+  EXPECT_LT(std::abs(rz.T_map_body_opt.translation().z()), 0.25);
+}
+
+TEST(LocalizationSmootherTest, LargeHorizontalInnovationStillRejectedWhenZDecoupled)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.max_trans_innovation_m = 0.80;
+  params.max_z_innovation_m = 1.50;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Horizontal jump of 0.95 m MUST still be rejected even with max_z_innovation_m = 1.50
+  const auto odom_p = makePose(1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  const auto gicp_bad = makePose(1.95, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement mb{true, true, gicp_bad, makeIsoHessian(), 0.99, 0.04};
+  const auto rb = smoother.update(2.5, odom_p, mb);
+  EXPECT_EQ(rb.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+}
+
+TEST(LocalizationSmootherTest, SingleAxisTunnelDegeneracyAllowsPureZThreeFrameRelock)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.max_trans_innovation_m = 0.80;
+  params.max_z_innovation_m = 1.50;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Build single-axis degenerate Hessian (degenerate along corridor X, well-constrained in Y & Z)
+  Eigen::Matrix<double, 6, 6> H_tun = Eigen::Matrix<double, 6, 6>::Zero();
+  H_tun.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+  H_tun.bottomRightCorner<3, 3>() = Eigen::Vector3d(400.0, 2e5, 2e5).asDiagonal();
+
+  // Huge +2.10 m pure-Z jump (> max_z_innovation_m=1.50) in a 1-axis degenerate tunnel:
+  // relocks cleanly on frame 3 instead of resetting relock_confirm_count_!
+  for (int k = 1; k <= 3; ++k) {
+    const double x = 0.8 + 0.2 * k;
+    const auto odom_j = makePose(x, 0.0, 2.10, 0.0, 0.0, 0.0);
+    const auto gicp_t = makePose(x, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, gicp_t, H_tun, 0.96, 0.05};
+    const auto r = smoother.update(2.0 + 0.5 * k, odom_j, m);
+    if (k < 3) {
+      EXPECT_EQ(r.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+    } else {
+      EXPECT_EQ(r.prior_status, PriorStatus::ACCEPTED_WARMUP_SNAP);
+      EXPECT_NEAR(r.T_map_odom_opt.translation().z(), -2.10, 1e-4);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization

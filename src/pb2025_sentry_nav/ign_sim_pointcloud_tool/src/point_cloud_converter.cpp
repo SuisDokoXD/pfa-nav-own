@@ -61,11 +61,6 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   this->declare_parameter<float>("ang_res_y", 1.0);
   this->declare_parameter<double>("extra_max_age_sec", 0.02);
   this->declare_parameter<double>("extra_wait_timeout_sec", 0.06);
-  this->declare_parameter<double>("extra_self_filter_radius", 0.0);
-  this->declare_parameter<std::vector<double>>(
-    "extra_self_filter_center_xy", std::vector<double>{0.0, 0.0});
-  this->declare_parameter<double>("extra_self_filter_z_min", 0.0);
-  this->declare_parameter<double>("extra_self_filter_z_max", 0.0);
 
   pcd_topic_ = this->get_parameter("pcd_topic").as_string();
   extra_pcd_topic_ = this->get_parameter("extra_pcd_topic").as_string();
@@ -76,25 +71,6 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   ang_res_y_ = this->get_parameter("ang_res_y").as_double();
   extra_max_age_sec_ = this->get_parameter("extra_max_age_sec").as_double();
   extra_wait_timeout_sec_ = this->get_parameter("extra_wait_timeout_sec").as_double();
-  const double sf_r = this->get_parameter("extra_self_filter_radius").as_double();
-  const auto sf_c = this->get_parameter("extra_self_filter_center_xy").as_double_array();
-  const double sf_zmin = this->get_parameter("extra_self_filter_z_min").as_double();
-  const double sf_zmax = this->get_parameter("extra_self_filter_z_max").as_double();
-  if (sf_r > 0.0 && sf_zmax > sf_zmin) {
-    extra_self_filter_enabled_ = true;
-    extra_self_filter_radius_sq_ = static_cast<float>(sf_r * sf_r);
-    if (sf_c.size() >= 2) {
-      extra_self_filter_cx_ = static_cast<float>(sf_c[0]);
-      extra_self_filter_cy_ = static_cast<float>(sf_c[1]);
-    }
-    extra_self_filter_z_min_ = static_cast<float>(sf_zmin);
-    extra_self_filter_z_max_ = static_cast<float>(sf_zmax);
-    RCLCPP_INFO(
-      this->get_logger(),
-      "Extra lidar cylinder self-filter enabled: center=(%.4f, %.4f), r=%.3fm, z=[%.3f, %.3f]m",
-      extra_self_filter_cx_, extra_self_filter_cy_, sf_r,
-      extra_self_filter_z_min_, extra_self_filter_z_max_);
-  }
 
   const auto ext = this->get_parameter("extra_pcd_extrinsic").as_double_array();
   if (ext.size() >= 6) {
@@ -165,22 +141,10 @@ void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::
     if (row_id < 0 || row_id >= n_scan_) {
       return;
     }
-    const float px = r00 * ox + r01 * oy + r02 * oz + tx;
-    const float py = r10 * ox + r11 * oy + r12 * oz + ty;
-    const float pz = r20 * ox + r21 * oy + r22 * oz + tz;
-    if (extra_self_filter_enabled_ &&
-        pz >= extra_self_filter_z_min_ && pz <= extra_self_filter_z_max_)
-    {
-      const float dx = px - extra_self_filter_cx_;
-      const float dy = py - extra_self_filter_cy_;
-      if (dx * dx + dy * dy <= extra_self_filter_radius_sq_) {
-        return;
-      }
-    }
     PointXYZIRT new_point;
-    new_point.x = px;
-    new_point.y = py;
-    new_point.z = pz;
+    new_point.x = r00 * ox + r01 * oy + r02 * oz + tx;
+    new_point.y = r10 * ox + r11 * oy + r12 * oz + ty;
+    new_point.z = r20 * ox + r21 * oy + r22 * oz + tz;
     new_point.intensity = 0.0f;
     new_point.ring = static_cast<uint16_t>(row_id);
     new_point.time = static_cast<float>(col_id + 1) * dt_step;

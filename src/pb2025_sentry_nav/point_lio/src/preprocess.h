@@ -112,6 +112,29 @@ class Preprocess
   void process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void process(const sensor_msgs::msg::PointCloud2::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void set(bool feat_en, int lid_type, double bld, int pfilt_num);
+  void setSelfFilterCylinder(double radius, double cx, double cy, double z_min, double z_max)
+  {
+    if (radius > 0.0 && z_max > z_min) {
+      self_filter_cyl_enabled = true;
+      self_filter_cyl_radius_sq = radius * radius;
+      self_filter_cyl_cx = cx;
+      self_filter_cyl_cy = cy;
+      self_filter_cyl_z_min = z_min;
+      self_filter_cyl_z_max = z_max;
+    } else {
+      self_filter_cyl_enabled = false;
+      self_filter_cyl_radius_sq = 0.0;
+    }
+  }
+  inline bool isInsideSelfFilterCyl(double x, double y, double z) const noexcept
+  {
+    if (!self_filter_cyl_enabled || z < self_filter_cyl_z_min || z > self_filter_cyl_z_max) {
+      return false;
+    }
+    const double dx = x - self_filter_cyl_cx;
+    const double dy = y - self_filter_cyl_cy;
+    return (dx * dx + dy * dy) <= self_filter_cyl_radius_sq;
+  }
 
   // sensor_msgs::msg::PointCloud2::SharedPtr pointcloud;
   PointCloudXYZI pl_full, pl_corn, pl_surf;
@@ -120,6 +143,12 @@ class Preprocess
   float time_unit_scale;
   int lidar_type, point_filter_num, N_SCANS, SCAN_RATE, time_unit;
   double blind, det_range;
+  bool self_filter_cyl_enabled = false;
+  double self_filter_cyl_radius_sq = 0.0;
+  double self_filter_cyl_cx = 0.0;
+  double self_filter_cyl_cy = 0.0;
+  double self_filter_cyl_z_min = 0.0;
+  double self_filter_cyl_z_max = 0.0;
   bool given_offset_time;
 
   private:

@@ -136,7 +136,7 @@ void h_model_input(
         (static_cast<double>(dyn_ekf_skipped_in_frame) <
          dyn_filter_params.max_dynamic_ratio * static_cast<double>(dyn_ekf_processed_in_frame));
       if (ratio_safe &&
-          dyn_voxel_filter.isPointActiveFree(
+          dyn_voxel_filter.isPointActiveFreeForEkf(
             point_world_j.x, point_world_j.y, point_world_j.z, s.pos(2), lidar_end_time))
       {
         point_selected_surf[idx + j + 1] = false;
@@ -157,31 +157,30 @@ void h_model_input(
         point_selected_surf[idx + j + 1] = false;
       } else {
         point_selected_surf[idx + j + 1] = false;
-        if (esti_plane(pabcd, points_near, plane_thr))  //(planeValid)
+        bool near_span_ok = true;
+        if (max_plane_search_dist > 0.0) {
+          const double max_sq = max_plane_search_dist * max_plane_search_dist;
+          for (const auto & np : points_near) {
+            const double dx = np.x - point_world_j.x;
+            const double dy = np.y - point_world_j.y;
+            const double dz = np.z - point_world_j.z;
+            if (dx * dx + dy * dy + dz * dz > max_sq) {
+              near_span_ok = false;
+              break;
+            }
+          }
+        }
+        if (near_span_ok && esti_plane(pabcd, points_near, plane_thr))  //(planeValid)
         {
           float pd2 = fabs(
             pabcd(0) * point_world_j.x + pabcd(1) * point_world_j.y + pabcd(2) * point_world_j.z +
             pabcd(3));
-          // V3D norm_vec;
-          // M3D Rpf, pf;
-          // pf = crossmat_list[idx+j+1];
-          // // pf << SKEW_SYM_MATRX(p_body);
-          // Rpf = s.rot * pf;
-          // norm_vec << pabcd(0), pabcd(1), pabcd(2);
-          // double noise_state = norm_vec.transpose() * (cov_p+Rpf*cov_R*Rpf.transpose())  * norm_vec + sqrt(p_norm) * 0.001;
-          // // if (p_norm > match_s * pd2 * pd2)
-          // double epsilon = pd2 / sqrt(noise_state);
-          // // std::cout << "check epsilon:" << epsilon << '\n';
-          // double weight = 1.0; // epsilon / sqrt(epsilon * epsilon+1);
-          // if (epsilon > 1.0)
-          // {
-          // 	weight = sqrt(2 * epsilon - 1) / epsilon;
-          // 	pabcd(0) = weight * pabcd(0);
-          // 	pabcd(1) = weight * pabcd(1);
-          // 	pabcd(2) = weight * pabcd(2);
-          // 	pabcd(3) = weight * pabcd(3);
-          // }
           if (p_norm > match_s * pd2 * pd2) {
+            if (plane_huber_thresh > 0.0 && pd2 > plane_huber_thresh) {
+              // Exact IRLS Huber sqrt-weight capping outlier plane residual influence at thresh
+              const float w = std::sqrt(static_cast<float>(plane_huber_thresh) / pd2);
+              pabcd *= w;
+            }
             point_selected_surf[idx + j + 1] = true;
             normvec->points[j].x = pabcd(0);
             normvec->points[j].y = pabcd(1);
@@ -258,7 +257,7 @@ void h_model_output(
         (static_cast<double>(dyn_ekf_skipped_in_frame) <
          dyn_filter_params.max_dynamic_ratio * static_cast<double>(dyn_ekf_processed_in_frame));
       if (ratio_safe &&
-          dyn_voxel_filter.isPointActiveFree(
+          dyn_voxel_filter.isPointActiveFreeForEkf(
             point_world_j.x, point_world_j.y, point_world_j.z, s.pos(2), lidar_end_time))
       {
         point_selected_surf[idx + j + 1] = false;
@@ -281,31 +280,30 @@ void h_model_output(
         point_selected_surf[idx + j + 1] = false;
       } else {
         point_selected_surf[idx + j + 1] = false;
-        if (esti_plane(pabcd, points_near, plane_thr))  //(planeValid)
+        bool near_span_ok = true;
+        if (max_plane_search_dist > 0.0) {
+          const double max_sq = max_plane_search_dist * max_plane_search_dist;
+          for (const auto & np : points_near) {
+            const double dx = np.x - point_world_j.x;
+            const double dy = np.y - point_world_j.y;
+            const double dz = np.z - point_world_j.z;
+            if (dx * dx + dy * dy + dz * dz > max_sq) {
+              near_span_ok = false;
+              break;
+            }
+          }
+        }
+        if (near_span_ok && esti_plane(pabcd, points_near, plane_thr))  //(planeValid)
         {
           float pd2 = fabs(
             pabcd(0) * point_world_j.x + pabcd(1) * point_world_j.y + pabcd(2) * point_world_j.z +
             pabcd(3));
-          // V3D norm_vec;
-          // M3D Rpf, pf;
-          // pf = crossmat_list[idx+j+1];
-          // // pf << SKEW_SYM_MATRX(p_body);
-          // Rpf = s.rot * pf;
-          // norm_vec << pabcd(0), pabcd(1), pabcd(2);
-          // double noise_state = norm_vec.transpose() * (cov_p+Rpf*cov_R*Rpf.transpose())  * norm_vec + sqrt(p_norm) * 0.001;
-          // // if (p_norm > match_s * pd2 * pd2)
-          // double epsilon = pd2 / sqrt(noise_state);
-          // double weight = 1.0; // epsilon / sqrt(epsilon * epsilon+1);
-          // if (epsilon > 1.0)
-          // {
-          // 	weight = sqrt(2 * epsilon - 1) / epsilon;
-          // 	pabcd(0) = weight * pabcd(0);
-          // 	pabcd(1) = weight * pabcd(1);
-          // 	pabcd(2) = weight * pabcd(2);
-          // 	pabcd(3) = weight * pabcd(3);
-          // }
           if (p_norm > match_s * pd2 * pd2) {
-            // point_selected_surf[i] = true;
+            if (plane_huber_thresh > 0.0 && pd2 > plane_huber_thresh) {
+              // Exact IRLS Huber sqrt-weight capping outlier plane residual influence at thresh
+              const float w = std::sqrt(static_cast<float>(plane_huber_thresh) / pd2);
+              pabcd *= w;
+            }
             point_selected_surf[idx + j + 1] = true;
             normvec->points[j].x = pabcd(0);
             normvec->points[j].y = pabcd(1);

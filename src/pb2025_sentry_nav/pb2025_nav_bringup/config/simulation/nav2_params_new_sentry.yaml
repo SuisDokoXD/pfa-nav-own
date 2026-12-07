@@ -6,13 +6,6 @@ ign_sim_pointcloud_tool:
     # both 360-deg horizontal walls AND dense -37 deg floor planes for zero Z/pitch drift!)
     extra_pcd_topic: livox_tilted/lidar
     extra_pcd_extrinsic: [-0.1312, 0.3968, 0.0027, -0.523599, 0.0, -0.306208]
-    # Sim-only gimbal_yaw-axis wheel/leg self-filter for the secondary 30-deg tilted Mid-360:
-    # at BOTTOM (q=0.040), extended omni-wheel self-hits reach r=0.45..0.565 m from livox_horizontal_link
-    # (> point_lio blind=0.45 m). Raw livox/lidar & livox_tilted/lidar topics stay completely untouched.
-    extra_self_filter_radius: 0.365
-    extra_self_filter_center_xy: [-0.0768, 0.1900]
-    extra_self_filter_z_min: -0.190
-    extra_self_filter_z_max: -0.030
     extra_horizon_scan: 240
     extra_max_age_sec: 0.02
     extra_wait_timeout_sec: 0.14
@@ -23,11 +16,11 @@ ign_sim_pointcloud_tool:
 
 point_lio:
   ros__parameters:
-    use_imu_as_input: False                             # Change to True to use IMU as input of Point-LIO
+    use_imu_as_input: False                             # 30-DOF kf_output rejects lift-stop/impact IMU spikes cleanly
     prop_at_freq_of_imu: True
     check_satu: True
     init_map_size: 10
-    point_filter_num: 4                                 # Options: 4, 3
+    point_filter_num: 3                                 # Balanced ray density (+33% vs 4) while keeping full ~0.95 RTF
     space_down_sample: True
     filter_size_surf: 0.2                               # Options: 0.5, 0.3, 0.2, 0.15, 0.1
     filter_size_map: 0.2                                # Options: 0.5, 0.3, 0.15, 0.1
@@ -54,6 +47,12 @@ point_lio:
       scan_line: 32
       timestamp_unit: 2                                 # the unit of time/t field in the PointCloud2 rostopic: 0-second, 1-milisecond, 2-microsecond, 3-nanosecond.
       blind: 0.45
+      # Shared gimbal_yaw-axis wheel/leg cylinder self-filter (handles BOTTOM extended omni-wheels
+      # seen by the rear-left 30-deg tilted Mid-360 at r=0.45..0.565 m from livox_horizontal_link).
+      self_filter_cyl_radius: 0.365
+      self_filter_cyl_center_xy: [-0.0768, 0.1900]
+      self_filter_cyl_z_min: -0.190
+      self_filter_cyl_z_max: -0.030
 
     mapping:
       imu_en: True
@@ -63,16 +62,21 @@ point_lio:
       satu_acc: 30.0                                    # the saturation value of IMU's acceleration. not related to the units
       satu_gyro: 35.0                                   # the saturation value of IMU's angular velocity. not related to the units
       acc_norm: 9.81                                    # 1.0 for g as unit, 9.81 for m/s^2 as unit of the IMU's acceleration
-      lidar_meas_cov: 0.001                             # 0.001
-      acc_cov_output: 500.0
-      gyr_cov_output: 1000.0
+      lidar_meas_cov: 0.001                             # Full plane-constraint stiffness so floor locks Z during lifts/ramps
+      acc_cov_output: 120.0                             # Moderated vs 500 to smooth lift-stop Z spikes without losing agility
+      gyr_cov_output: 250.0
       b_acc_cov: 0.0001
       b_gyr_cov: 0.0001
       imu_meas_acc_cov: 0.1
       imu_meas_omg_cov: 0.1
       gyr_cov_input: 0.01                               # for IMU as input model
       acc_cov_input: 0.1                                # for IMU as input model
-      plane_thr: 0.1                                    # 0.05, the threshold for plane criteria, the smaller, the flatter a plane
+      plane_thr: 0.08                                   # Tighter planarity rejects ramp-crest / doorway crease planes
+      max_plane_search_dist: 1.0                        # Reject sparse neighbor planes spanning > 1.0 m across gaps
+      plane_huber_thresh: 0.0                           # Disabled: capping residual >8cm weakens floor arrest during rapid lift strokes
+      nhc_vz_sigma: 0.08                                # Body-frame NHC-Z: (R^T * v_world).z ~= 0 (exact on flat & 30-deg ramps!)
+      nhc_vz_lift_sigma: 0.25                           # Relaxed during physical 4-bar lifter stroke (~0.125 m/s real vz)
+      nhc_max_body_vz: 0.35                             # Physical wheeled-chassis ceiling (0.45 during lift) stops Z free-fall
       match_s: 81.0
       ivox_grid_resolution: 0.5
       gravity: [ 0.0, 0.0, -9.81 ]                      # horizontal livox_horizontal_link (0 deg tilt)
@@ -102,6 +106,7 @@ point_lio:
       voxel_size_m: 0.20
       min_rel_z_m: -0.18
       max_rel_z_m: 0.85
+      ekf_skip_min_rel_z_m: -0.08                       # Protect low floor/ramp Z-constraining planes from EKF skip
       ray_min_start_range_m: 0.85
       ray_end_margin_m: 0.40
       max_ray_range_m: 8.5
@@ -116,6 +121,10 @@ point_lio:
       min_static_points: 80
       lifter_state_topic: "lifter_state"
       lift_settle_sec: 0.15
+      z_jump_reset_thresh_m: 0.12                       # Reset ever_free on abrupt non-lift vertical drift
+      z_jump_settle_frames: 5
+      max_tilt_deg: 6.0                                 # Pause free promotion & EKF skip on steep ramps
+      max_non_lift_vz_m_s: 0.60
 
 loam_interface:
   ros__parameters:
@@ -208,6 +217,7 @@ small_gicp_relocalization:
     lift_settle_sec: 0.15
     use_isam2_smoother: True
     smoother_lag_sec: 5.0
+    smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
     scan_topic: "registered_scan_static"
     # Layer 1: prior-map residual + cluster dynamic robot rejection (catches moving AND parked robots)
@@ -470,9 +480,9 @@ local_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: 0.0
+        origin_z: -0.60
         unknown_threshold: 5
-        z_resolution: 0.05
+        z_resolution: 0.10
         z_voxels: 16
         min_obstacle_height: 0.0
         max_obstacle_height: 2.0
@@ -520,9 +530,9 @@ global_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: 0.0
+        origin_z: -0.60
         unknown_threshold: 5
-        z_resolution: 0.05
+        z_resolution: 0.10
         z_voxels: 16
         min_obstacle_height: 0.0
         max_obstacle_height: 2.0

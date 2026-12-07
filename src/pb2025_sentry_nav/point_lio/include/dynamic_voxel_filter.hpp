@@ -30,8 +30,11 @@ struct DynamicVoxelFilterParams
   int grid_nx = 128;                   // Rounded up to power-of-2 (>= 16): 25.6 m X window
   int grid_ny = 128;                   // Rounded up to power-of-2 (>= 16): 25.6 m Y window
   int grid_nz = 16;                    // Rounded up to power-of-2 (>= 8): 3.2 m Z window
-  double min_rel_z_m = -0.18;          // Above flat floor (sensor @ 0.305 m TOP / 0.223 m BOTTOM)
+  double min_rel_z_m = -0.18;          // Above flat floor (sensor @ 0.300 m TOP / 0.218 m BOTTOM)
   double max_rel_z_m = 0.85;           // Covers all RM robots while ignoring high trusses/ceilings
+  double ekf_skip_min_rel_z_m = -1e6;  // Optional higher floor cutoff for EKF skip only (protects Z planes)
+  double z_jump_reset_thresh_m = 0.0;  // Non-lift |dZ| per frame to clear ever_free (<=0 disables)
+  int z_jump_settle_frames = 5;        // Pause EKF dynamic skip for N frames after Z-jump reset
   double ray_min_start_range_m = 0.85; // Protects near-field dual-LiDAR baseline parallax
   double ray_end_margin_m = 0.40;      // Stop rays 40 cm short of hit point
   double max_ray_range_m = 8.5;        // Max ray-march distance for free-space evidence
@@ -50,6 +53,7 @@ struct DynamicFrameStats
 {
   bool applied = false;
   bool fallback_triggered = false;
+  bool z_jump_reset = false;
   std::size_t input_points = 0;
   std::size_t dynamic_points = 0;
   std::size_t static_points = 0;
@@ -66,18 +70,24 @@ public:
   const DynamicVoxelFilterParams & params() const { return params_; }
   void reset();
 
-  // Fast O(1) per-point query for Point-LIO's point-by-point EKF update (h_model).
+  // Fast O(1) per-point queries for Point-LIO's point-by-point EKF update (h_model).
   bool isPointActiveFree(
     double wx, double wy, double wz, double sensor_z, double now_sec) const;
+  bool isPointActiveFreeForEkf(
+    double wx, double wy, double wz, double sensor_z, double now_sec) const;
+  bool ekfSkipAllowed() const noexcept { return ekf_settle_remaining_ == 0; }
 
   // Zero-allocation post-EKF full-frame classification (seed + 26-connected BFS cluster expansion
   // + safety fallback) followed by static-occupancy 26-neighbor stamping and 3D DDA ray-marching.
+  // When suppress_z_jump_reset is true (e.g. physical lifter stroke), sensor Z motion does not
+  // trigger an abrupt Z-jump reset.
   DynamicFrameStats classifyAndUpdate(
     const Eigen::Vector3d & sensor_origin_world,
     const std::vector<Eigen::Vector3d> & points_world,
     double now_sec,
     bool pause_free_promotion,
-    std::vector<std::uint8_t> & out_dynamic_mask);
+    std::vector<std::uint8_t> & out_dynamic_mask,
+    bool suppress_z_jump_reset = false);
 
 private:
   struct GridCoord
@@ -166,6 +176,9 @@ private:
   int half_nz_ = 6;
 
   bool has_center_ = false;
+  bool has_prev_sensor_z_ = false;
+  double prev_sensor_z_ = 0.0;
+  int ekf_settle_remaining_ = 0;
   std::int32_t center_gx_ = 0;
   std::int32_t center_gy_ = 0;
   std::int32_t center_gz_ = 0;

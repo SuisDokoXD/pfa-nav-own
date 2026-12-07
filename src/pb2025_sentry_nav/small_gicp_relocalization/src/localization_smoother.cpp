@@ -177,6 +177,7 @@ SmootherStepResult LocalizationSmoother::update(
 
   // Validate optional GICP prior measurement
   bool attach_prior = false;
+  bool pure_z_override = false;
   Eigen::Matrix<double, 6, 6> H_shaped = Eigen::Matrix<double, 6, 6>::Zero();
   const bool warmup = inWarmup();
 
@@ -194,6 +195,8 @@ SmootherStepResult LocalizationSmoother::update(
     out.prior_status = PriorStatus::REJECTED_HIGH_MEAN_ERROR;
   } else {
     const Eigen::Isometry3d T_err = T_pred.inverse() * measurement.T_map_body;
+    out.innovation_xy_m = std::hypot(T_err.translation().x(), T_err.translation().y());
+    out.innovation_z_m = std::abs(T_err.translation().z());
     out.innovation_trans_m = T_err.translation().norm();
     out.innovation_yaw_deg =
       std::abs(yawDifferenceRad(T_pred.rotation(), measurement.T_map_body.rotation())) * kRadToDeg;
@@ -203,17 +206,30 @@ SmootherStepResult LocalizationSmoother::update(
     const double max_dyaw =
       warmup ? params_.init_max_yaw_innovation_deg : params_.max_yaw_innovation_deg;
 
-    if (out.innovation_trans_m > max_dt) {
+    const bool pure_z_high_conf =
+      !warmup && (params_.max_z_innovation_m > max_dt) &&
+      (out.innovation_xy_m <= params_.z_innov_max_xy_m) &&
+      (out.innovation_z_m <= params_.max_z_innovation_m) &&
+      (out.innovation_yaw_deg <= std::min(max_dyaw, params_.z_innov_max_yaw_deg)) &&
+      (measurement.inlier_ratio >= params_.z_innov_min_inlier_ratio) &&
+      (measurement.mean_error <= params_.z_innov_max_mean_error);
+
+    if (out.innovation_trans_m > max_dt && !pure_z_high_conf) {
       out.prior_status = PriorStatus::REJECTED_INNOVATION_TRANS;
-      // Recover cleanly if >= 3 consecutive high-quality, non-degenerate GICP priors agree on
-      // a consistent new map->odom shift (e.g. abrupt Point-LIO Z jump after a ramp impact),
-      // while continuing to reject single-frame outliers and symmetric 180-deg yaw flips.
+      // Recover cleanly if >= 3 consecutive high-quality GICP priors agree on a consistent new
+      // map->odom shift (e.g. abrupt Point-LIO Z jump after a ramp impact), while continuing to
+      // reject single-frame outliers and symmetric 180-deg yaw flips. For pure-Z shifts (tight XY
+      // and yaw agreement), allow single-axis tunnel degeneracy (degenerate_trans_axes <= 1).
       if (
         !warmup && out.innovation_yaw_deg <= max_dyaw && measurement.inlier_ratio >= 0.70 &&
         measurement.mean_error <= 0.15) {
         shapeInformationMatrix(
           measurement.H, params_, &out.lambda_min_t, &out.lambda_max_t, &out.degenerate_trans_axes);
-        if (out.degenerate_trans_axes == 0) {
+        const bool pure_z_relock =
+          (out.innovation_xy_m <= params_.z_innov_max_xy_m) &&
+          (out.innovation_yaw_deg <= params_.z_innov_max_yaw_deg);
+        const int max_relock_degen = pure_z_relock ? 1 : 0;
+        if (out.degenerate_trans_axes <= max_relock_degen) {
           const Eigen::Isometry3d cand_m2o = measurement.T_map_body * T_odom_body.inverse();
           if (relock_confirm_count_ == 0) {
             relock_ref_map_to_odom_ = cand_m2o;
@@ -258,6 +274,7 @@ SmootherStepResult LocalizationSmoother::update(
         out.prior_status = PriorStatus::REJECTED_FULLY_DEGENERATE;
       } else {
         attach_prior = true;
+        pure_z_override = (out.innovation_trans_m > max_dt) && pure_z_high_conf;
         out.prior_status = PriorStatus::ACCEPTED;
       }
     }
@@ -285,6 +302,10 @@ SmootherStepResult LocalizationSmoother::update(
                      : std::hypot(params_.odom_z_sigma, params_.odom_dist_noise_ratio * step_dist);
   if (crossed_lift) {
     sigma_z = std::hypot(sigma_z, params_.lift_z_sigma);
+  }
+  if (pure_z_override) {
+    // Allow iSAM2 to absorb an accepted pure-Z odometry jump cleanly without distorting XY/yaw
+    sigma_z = std::max(sigma_z, std::max(0.25, 0.5 * out.innovation_z_m));
   }
   const double sigma_rp = is_tilted ? params_.tilted_rp_sigma : params_.odom_rot_sigma;
 

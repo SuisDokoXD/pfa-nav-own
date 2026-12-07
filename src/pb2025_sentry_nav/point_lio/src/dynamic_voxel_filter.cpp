@@ -75,6 +75,9 @@ void DynamicVoxelFilter::reset()
     static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_) * static_cast<std::size_t>(nz_),
     VoxelCell{});
   has_center_ = false;
+  has_prev_sensor_z_ = false;
+  prev_sensor_z_ = 0.0;
+  ekf_settle_remaining_ = 0;
   center_gx_ = 0;
   center_gy_ = 0;
   center_gz_ = 0;
@@ -115,6 +118,19 @@ bool DynamicVoxelFilter::isPointActiveFree(
   const std::int32_t gz = static_cast<std::int32_t>(std::floor(wz * inv_voxel_size_));
   const VoxelCell * cell = findCell(gx, gy, gz);
   return (cell != nullptr) && isCellActiveFree(*cell, now_sec);
+}
+
+bool DynamicVoxelFilter::isPointActiveFreeForEkf(
+  double wx, double wy, double wz, double sensor_z, double now_sec) const
+{
+  if (ekf_settle_remaining_ > 0) {
+    return false;
+  }
+  const double rel_z = wz - sensor_z;
+  if (rel_z < params_.ekf_skip_min_rel_z_m) {
+    return false;
+  }
+  return isPointActiveFree(wx, wy, wz, sensor_z, now_sec);
 }
 
 void DynamicVoxelFilter::stampStaticOccNeighbors(
@@ -244,7 +260,8 @@ DynamicFrameStats DynamicVoxelFilter::classifyAndUpdate(
   const std::vector<Eigen::Vector3d> & points_world,
   double now_sec,
   bool pause_free_promotion,
-  std::vector<std::uint8_t> & out_dynamic_mask)
+  std::vector<std::uint8_t> & out_dynamic_mask,
+  bool suppress_z_jump_reset)
 {
   const std::size_t n = points_world.size();
   out_dynamic_mask.assign(n, 0);
@@ -258,6 +275,53 @@ DynamicFrameStats DynamicVoxelFilter::classifyAndUpdate(
   }
 
   stats.applied = true;
+
+  // Non-lift abrupt Z-jump detector: break positive feedback loop where a Point-LIO vertical jump
+  // shifts static floor/ramp/ceiling points into old ever_free voxels and gets them skipped!
+  const double cur_z = sensor_origin_world.z();
+  if (std::isfinite(cur_z)) {
+    if (!suppress_z_jump_reset && has_prev_sensor_z_ && params_.z_jump_reset_thresh_m > 0.0 &&
+        std::abs(cur_z - prev_sensor_z_) > params_.z_jump_reset_thresh_m)
+    {
+      reset();
+      has_prev_sensor_z_ = true;
+      prev_sensor_z_ = cur_z;
+      ekf_settle_remaining_ = std::max(0, params_.z_jump_settle_frames);
+      stats.z_jump_reset = true;
+      stats.fallback_triggered = true;
+      // Anchor new window and seed static occupancy at the post-jump height without ray-marching.
+      frame_seq_ = 1;
+      center_gx_ = static_cast<std::int32_t>(std::floor(sensor_origin_world.x() * inv_voxel_size_));
+      center_gy_ = static_cast<std::int32_t>(std::floor(sensor_origin_world.y() * inv_voxel_size_));
+      center_gz_ = static_cast<std::int32_t>(std::floor(cur_z * inv_voxel_size_));
+      has_center_ = true;
+      for (std::size_t i = 0; i < n; ++i) {
+        const Eigen::Vector3d & p = points_world[i];
+        if (!p.allFinite()) {
+          continue;
+        }
+        const std::int32_t gx = static_cast<std::int32_t>(std::floor(p.x() * inv_voxel_size_));
+        const std::int32_t gy = static_cast<std::int32_t>(std::floor(p.y() * inv_voxel_size_));
+        const std::int32_t gz = static_cast<std::int32_t>(std::floor(p.z() * inv_voxel_size_));
+        if (!inWindow(gx, gy, gz)) {
+          continue;
+        }
+        VoxelCell & cell = getOrResetCell(gx, gy, gz);
+        if (cell.last_occ_seq != frame_seq_) {
+          cell.last_occ_seq = frame_seq_;
+          cell.last_static_occ_time = now_sec;
+          cell.static_occ_hits = 1;
+          stampStaticOccNeighbors(gx, gy, gz, now_sec);
+        }
+      }
+      return stats;
+    }
+    has_prev_sensor_z_ = true;
+    prev_sensor_z_ = cur_z;
+  }
+  if (ekf_settle_remaining_ > 0) {
+    --ekf_settle_remaining_;
+  }
   ++frame_seq_;
   if (frame_seq_ == 0) {
     // Handle rare 32-bit wraparound cleanly by resetting sequence stamps

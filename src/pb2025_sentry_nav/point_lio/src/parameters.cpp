@@ -18,6 +18,8 @@ bool use_imu_as_input = false, space_down_sample = true,
 int init_map_size = 10, con_frame_num = 1;
 double match_s = 81, satu_acc, satu_gyro, cut_frame_time_interval = 0.1;
 float plane_thr = 0.1f;
+double max_plane_search_dist = 0.0, plane_huber_thresh = 0.0;
+double nhc_vz_sigma = 0.0, nhc_vz_lift_sigma = 0.0, nhc_max_body_vz = 0.0;
 double filter_size_surf_min = 0.5, filter_size_map_min = 0.5, fov_deg = 180;
 // double cube_len = 2000;
 float DET_RANGE = 450;
@@ -43,6 +45,8 @@ std::vector<double> init_pose;
 point_lio_dyn::DynamicVoxelFilterParams dyn_filter_params;
 std::string dyn_lifter_state_topic = "lifter_state";
 double dyn_lift_settle_sec = 0.15;
+double dyn_max_tilt_deg = 0.0;
+double dyn_max_non_lift_vz_m_s = 0.0;
 
 double lidar_time_inte = 0.1, first_imu_time = 0.0;
 int cut_frame_num = 1, orig_odom_freq = 10;
@@ -84,6 +88,21 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<float>("mapping.plane_thr", 0.05f);
     nh->get_parameter("mapping.plane_thr", plane_thr);
+
+    nh->declare_parameter<double>("mapping.max_plane_search_dist", 0.0);
+    nh->get_parameter("mapping.max_plane_search_dist", max_plane_search_dist);
+
+    nh->declare_parameter<double>("mapping.plane_huber_thresh", 0.0);
+    nh->get_parameter("mapping.plane_huber_thresh", plane_huber_thresh);
+
+    // Optional ground-vehicle body-frame non-holonomic vertical velocity constraint (NHC-Z):
+    // v_body_z = (R^T * v_world).z ~= 0 on both flat ground and sloped ramps (<=0 disables).
+    nh->declare_parameter<double>("mapping.nhc_vz_sigma", 0.0);
+    nh->get_parameter("mapping.nhc_vz_sigma", nhc_vz_sigma);
+    nh->declare_parameter<double>("mapping.nhc_vz_lift_sigma", 0.30);
+    nh->get_parameter("mapping.nhc_vz_lift_sigma", nhc_vz_lift_sigma);
+    nh->declare_parameter<double>("mapping.nhc_max_body_vz", 0.0);
+    nh->get_parameter("mapping.nhc_max_body_vz", nhc_max_body_vz);
 
     nh->declare_parameter<int>("point_filter_num", 2);
     nh->get_parameter("point_filter_num", p_pre->point_filter_num);
@@ -171,6 +190,27 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<double>("preprocess.blind", 1.0);
     nh->get_parameter("preprocess.blind", p_pre->blind);
+
+    double sf_cyl_r = 0.0, sf_cyl_zmin = 0.0, sf_cyl_zmax = 0.0;
+    std::vector<double> sf_cyl_cxy{0.0, 0.0};
+    nh->declare_parameter<double>("preprocess.self_filter_cyl_radius", 0.0);
+    nh->get_parameter("preprocess.self_filter_cyl_radius", sf_cyl_r);
+    nh->declare_parameter<std::vector<double>>(
+      "preprocess.self_filter_cyl_center_xy", std::vector<double>{0.0, 0.0});
+    nh->get_parameter("preprocess.self_filter_cyl_center_xy", sf_cyl_cxy);
+    nh->declare_parameter<double>("preprocess.self_filter_cyl_z_min", 0.0);
+    nh->get_parameter("preprocess.self_filter_cyl_z_min", sf_cyl_zmin);
+    nh->declare_parameter<double>("preprocess.self_filter_cyl_z_max", 0.0);
+    nh->get_parameter("preprocess.self_filter_cyl_z_max", sf_cyl_zmax);
+    const double sf_cx = (sf_cyl_cxy.size() >= 2) ? sf_cyl_cxy[0] : 0.0;
+    const double sf_cy = (sf_cyl_cxy.size() >= 2) ? sf_cyl_cxy[1] : 0.0;
+    p_pre->setSelfFilterCylinder(sf_cyl_r, sf_cx, sf_cy, sf_cyl_zmin, sf_cyl_zmax);
+    if (p_pre->self_filter_cyl_enabled) {
+      RCLCPP_INFO(
+        nh->get_logger(),
+        "point_lio preprocess self_filter_cyl enabled: center=(%.4f, %.4f), r=%.3fm, z=[%.3f, %.3f]m",
+        sf_cx, sf_cy, sf_cyl_r, sf_cyl_zmin, sf_cyl_zmax);
+    }
 
     nh->declare_parameter<int>("preprocess.lidar_type", 1);
     nh->get_parameter("preprocess.lidar_type", lidar_type);
@@ -303,6 +343,27 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<double>("dynamic_filter.lift_settle_sec", dyn_lift_settle_sec);
     nh->get_parameter("dynamic_filter.lift_settle_sec", dyn_lift_settle_sec);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.ekf_skip_min_rel_z_m", dyn_filter_params.ekf_skip_min_rel_z_m);
+    nh->get_parameter(
+      "dynamic_filter.ekf_skip_min_rel_z_m", dyn_filter_params.ekf_skip_min_rel_z_m);
+
+    nh->declare_parameter<double>(
+      "dynamic_filter.z_jump_reset_thresh_m", dyn_filter_params.z_jump_reset_thresh_m);
+    nh->get_parameter(
+      "dynamic_filter.z_jump_reset_thresh_m", dyn_filter_params.z_jump_reset_thresh_m);
+
+    nh->declare_parameter<int>(
+      "dynamic_filter.z_jump_settle_frames", dyn_filter_params.z_jump_settle_frames);
+    nh->get_parameter(
+      "dynamic_filter.z_jump_settle_frames", dyn_filter_params.z_jump_settle_frames);
+
+    nh->declare_parameter<double>("dynamic_filter.max_tilt_deg", dyn_max_tilt_deg);
+    nh->get_parameter("dynamic_filter.max_tilt_deg", dyn_max_tilt_deg);
+
+    nh->declare_parameter<double>("dynamic_filter.max_non_lift_vz_m_s", dyn_max_non_lift_vz_m_s);
+    nh->get_parameter("dynamic_filter.max_non_lift_vz_m_s", dyn_max_non_lift_vz_m_s);
   } catch (const rclcpp::ParameterTypeException & e) {
     RCLCPP_ERROR(nh->get_logger(), "Parameter type exception: %s", e.what());
   } catch (const std::exception & e) {

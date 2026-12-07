@@ -50,6 +50,8 @@ extern bool extrinsic_est_en, publish_odometry_without_downsample;
 extern int init_map_size, con_frame_num;
 extern double match_s, satu_acc, satu_gyro, cut_frame_time_interval;
 extern float plane_thr;
+extern double max_plane_search_dist, plane_huber_thresh;
+extern double nhc_vz_sigma, nhc_vz_lift_sigma, nhc_max_body_vz;
 extern double filter_size_surf_min, filter_size_map_min, fov_deg;
 // extern double cube_len;
 extern float DET_RANGE;
@@ -83,6 +85,8 @@ extern std::vector<double> init_pose;
 extern point_lio_dyn::DynamicVoxelFilterParams dyn_filter_params;
 extern std::string dyn_lifter_state_topic;
 extern double dyn_lift_settle_sec;
+extern double dyn_max_tilt_deg;
+extern double dyn_max_non_lift_vz_m_s;
 
 extern MeasureGroup Measures;
 

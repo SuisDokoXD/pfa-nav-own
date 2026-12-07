@@ -126,6 +126,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("smoother_max_mean_error", smoother_params_.max_mean_error);
   this->declare_parameter(
     "smoother_max_trans_innovation_m", smoother_params_.max_trans_innovation_m);
+  this->declare_parameter("smoother_max_z_innovation_m", smoother_params_.max_z_innovation_m);
+  this->declare_parameter("smoother_z_innov_max_xy_m", smoother_params_.z_innov_max_xy_m);
   this->declare_parameter(
     "smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->declare_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
@@ -188,6 +190,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("smoother_min_inlier_ratio", smoother_params_.min_inlier_ratio);
   this->get_parameter("smoother_max_mean_error", smoother_params_.max_mean_error);
   this->get_parameter("smoother_max_trans_innovation_m", smoother_params_.max_trans_innovation_m);
+  this->get_parameter("smoother_max_z_innovation_m", smoother_params_.max_z_innovation_m);
+  this->get_parameter("smoother_z_innov_max_xy_m", smoother_params_.z_innov_max_xy_m);
   this->get_parameter("smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->get_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
   this->get_parameter("smoother_info_scale", smoother_params_.info_scale);
@@ -652,14 +656,17 @@ void SmallGicpRelocalizationNode::performRegistration()
 
     if (step.prior_status == PriorStatus::ACCEPTED_WARMUP_SNAP) {
       RCLCPP_INFO(
-        this->get_logger(), "[SGR] Warmup snap: innov=%.3fm/%.1fdeg inl=%.2f err=%.3f",
-        step.innovation_trans_m, step.innovation_yaw_deg, meas.inlier_ratio, meas.mean_error);
+        this->get_logger(),
+        "[SGR] Warmup snap: innov=%.3fm(xy=%.2f,z=%.2f)/%.1fdeg inl=%.2f err=%.3f",
+        step.innovation_trans_m, step.innovation_xy_m, step.innovation_z_m,
+        step.innovation_yaw_deg, meas.inlier_ratio, meas.mean_error);
     } else if (!step.priorAccepted()) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 2000,
-        "[SGR] Prior %s (odom-only step): inl=%.2f err=%.3f innov=%.3fm/%.1fdeg",
+        "[SGR] Prior %s (odom-only step): inl=%.2f err=%.3f innov=%.3fm(xy=%.2f,z=%.2f)/%.1fdeg",
         priorStatusToString(step.prior_status), meas.inlier_ratio, meas.mean_error,
-        step.innovation_trans_m, step.innovation_yaw_deg);
+        step.innovation_trans_m, step.innovation_xy_m, step.innovation_z_m,
+        step.innovation_yaw_deg);
     }
     return;
   }

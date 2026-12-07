@@ -278,5 +278,81 @@ TEST(DynamicVoxelFilterTest, EnemyBrushingStaticWallDoesNotSwallowWall)
   EXPECT_EQ(wall_fp, 0U);
 }
 
+TEST(DynamicVoxelFilterTest, EkfSkipMinRelZProtectsLowFloorPlanes)
+{
+  DynamicVoxelFilterParams params;
+  params.enable = true;
+  params.min_free_hits = 3;
+  params.min_rel_z_m = -0.18;
+  params.ekf_skip_min_rel_z_m = -0.08;
+  DynamicVoxelFilter filter(params);
+
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const auto static_room = makeRoomStaticScan();
+  std::vector<std::uint8_t> mask;
+  for (int f = 0; f < 4; ++f) {
+    filter.classifyAndUpdate(origin, static_room, 0.1 * f, false, mask);
+  }
+
+  // A voxel at z = -0.12 m (between min_rel_z=-0.18 and ekf_skip_min_rel_z=-0.08) may be free,
+  // yet EKF skip MUST protect it while still skipping upper robot body points at z = +0.15 m.
+  EXPECT_FALSE(filter.isPointActiveFreeForEkf(2.0, 0.0, -0.12, 0.0, 0.4));
+  ASSERT_TRUE(filter.isPointActiveFree(2.0, 0.0, 0.15, 0.0, 0.4));
+  EXPECT_TRUE(filter.isPointActiveFreeForEkf(2.0, 0.0, 0.15, 0.0, 0.4));
+}
+
+TEST(DynamicVoxelFilterTest, NonLiftZJumpResetsFreeGridAndSettlesEkf)
+{
+  DynamicVoxelFilterParams params;
+  params.enable = true;
+  params.min_free_hits = 3;
+  params.z_jump_reset_thresh_m = 0.12;
+  params.z_jump_settle_frames = 3;
+  DynamicVoxelFilter filter(params);
+
+  const auto static_room = makeRoomStaticScan();
+  std::vector<std::uint8_t> mask;
+  for (int f = 0; f < 4; ++f) {
+    filter.classifyAndUpdate(Eigen::Vector3d(0.0, 0.0, 0.0), static_room, 0.1 * f, false, mask);
+  }
+  ASSERT_TRUE(filter.isPointActiveFree(2.0, 0.0, 0.15, 0.0, 0.4));
+
+  // Physical lift stroke (suppress_z_jump_reset=true) does NOT wipe the grid
+  const auto lift_st = filter.classifyAndUpdate(
+    Eigen::Vector3d(0.0, 0.0, -0.15), static_room, 0.4, true, mask, true);
+  EXPECT_FALSE(lift_st.z_jump_reset);
+  EXPECT_TRUE(filter.ekfSkipAllowed());
+
+  // Abrupt non-lift Z jump (+0.35 m) resets ever_free and pauses EKF skip for 3 settle frames
+  const auto jump_st = filter.classifyAndUpdate(
+    Eigen::Vector3d(0.0, 0.0, 0.20), static_room, 0.5, false, mask, false);
+  EXPECT_TRUE(jump_st.z_jump_reset);
+  EXPECT_TRUE(jump_st.fallback_triggered);
+  EXPECT_EQ(jump_st.dynamic_points, 0U);
+  EXPECT_FALSE(filter.ekfSkipAllowed());
+  EXPECT_FALSE(filter.isPointActiveFree(2.0, 0.0, 0.15, 0.20, 0.5));
+
+  for (int s = 0; s < 3; ++s) {
+    filter.classifyAndUpdate(Eigen::Vector3d(0.0, 0.0, 0.20), static_room, 0.6 + 0.1 * s, false, mask);
+  }
+  EXPECT_TRUE(filter.ekfSkipAllowed());
+}
+
+TEST(DynamicVoxelFilterTest, PauseFreePromotionPreventsRampEverFree)
+{
+  DynamicVoxelFilterParams params;
+  params.enable = true;
+  params.min_free_hits = 3;
+  DynamicVoxelFilter filter(params);
+
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const auto static_room = makeRoomStaticScan();
+  std::vector<std::uint8_t> mask;
+  for (int f = 0; f < 6; ++f) {
+    filter.classifyAndUpdate(origin, static_room, 0.1 * f, /*pause_free_promotion=*/true, mask);
+  }
+  EXPECT_FALSE(filter.isPointActiveFree(2.0, 0.0, 0.15, 0.0, 0.6));
+}
+
 }  // namespace
 }  // namespace point_lio_dyn

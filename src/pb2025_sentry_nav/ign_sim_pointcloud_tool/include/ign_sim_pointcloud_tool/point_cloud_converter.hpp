@@ -69,12 +69,6 @@ private:
   float ang_res_y_;
   double extra_max_age_sec_;
   double extra_wait_timeout_sec_;
-  float extra_self_filter_radius_sq_{0.0f};
-  float extra_self_filter_cx_{0.0f};
-  float extra_self_filter_cy_{0.0f};
-  float extra_self_filter_z_min_{0.0f};
-  float extra_self_filter_z_max_{0.0f};
-  bool extra_self_filter_enabled_{false};
   std::string pcd_topic_;
   std::string extra_pcd_topic_;
 

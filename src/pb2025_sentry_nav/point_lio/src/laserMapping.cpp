@@ -438,6 +438,12 @@ int main(int argc, char ** argv)
     dyn_filter_params.min_free_hits, dyn_filter_params.ray_min_start_range_m,
     dyn_filter_params.max_ray_range_m, dyn_filter_params.free_ttl_sec,
     dyn_filter_params.dynamic_hold_sec);
+  if (nhc_vz_sigma > 0.0 || nhc_max_body_vz > 0.0) {
+    RCLCPP_INFO(
+      LOGGER,
+      "point_lio NHC-Z enabled: sigma=%.3fm/s lift_sigma=%.3fm/s max_body_vz=%.2fm/s",
+      nhc_vz_sigma, nhc_vz_lift_sigma, nhc_max_body_vz);
+  }
 
   path.header.stamp = get_ros_time(lidar_end_time);
   path.header.frame_id = "camera_init";
@@ -512,7 +518,9 @@ int main(int argc, char ** argv)
   bool lifter_transformable = true;
   double lift_settled_since_sec = -1.0;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr sub_lifter_state;
-  if (dyn_filter_params.enable && !dyn_lifter_state_topic.empty()) {
+  if ((dyn_filter_params.enable || nhc_vz_sigma > 0.0 || nhc_max_body_vz > 0.0) &&
+      !dyn_lifter_state_topic.empty())
+  {
     sub_lifter_state = nh->create_subscription<std_msgs::msg::Int32MultiArray>(
       dyn_lifter_state_topic, 10,
       [&](const std_msgs::msg::Int32MultiArray::SharedPtr msg) {
@@ -844,7 +852,27 @@ int main(int argc, char ** argv)
       }
       dyn_ekf_processed_in_frame = 0;
       dyn_ekf_skipped_in_frame = 0;
-      dyn_ekf_filter_active = dyn_filter_params.enable && init_map;
+      {
+        bool pre_pause_lift = false;
+        if (dyn_filter_params.enable && init_map) {
+          const double now_s = nh->now().seconds();
+          std::lock_guard<std::mutex> lk(lifter_mtx);
+          pre_pause_lift = !lifter_transformable ||
+                           (lift_settled_since_sec >= 0.0 &&
+                            (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
+        }
+        const double pre_r22 = use_imu_as_input ? kf_input.x_.rot(2, 2) : kf_output.x_.rot(2, 2);
+        const double pre_tilt_deg =
+          std::acos(std::clamp(pre_r22, -1.0, 1.0)) * (180.0 / M_PI);
+        const double pre_vz =
+          std::abs(use_imu_as_input ? kf_input.x_.vel(2) : kf_output.x_.vel(2));
+        const bool pre_tilted = (dyn_max_tilt_deg > 0.0) && (pre_tilt_deg > dyn_max_tilt_deg);
+        const bool pre_fast_vz =
+          (dyn_max_non_lift_vz_m_s > 0.0) && (pre_vz > dyn_max_non_lift_vz_m_s);
+        dyn_ekf_filter_active = dyn_filter_params.enable && init_map &&
+                                dyn_voxel_filter.ekfSkipAllowed() && !pre_pause_lift &&
+                                !pre_tilted && !pre_fast_vz;
+      }
       if (!use_imu_as_input) {
         bool imu_upda_cov = false;
         effct_feat_num = 0;
@@ -1236,6 +1264,62 @@ int main(int argc, char ** argv)
       // euler_cur = RotMtoEuler(rot_cur_lidar);
       // geoQuat = tf::createQuaternionMsgFromRollPitchYaw
       //                     (euler_cur(0), euler_cur(1), euler_cur(2));
+      /*** Optional ground-vehicle body-frame NHC-Z constraint: (R^T * v_world).z ~= 0 ***/
+      if (init_map && (nhc_vz_sigma > 0.0 || nhc_max_body_vz > 0.0)) {
+        bool nhc_lifting = false;
+        {
+          const double now_s = nh->now().seconds();
+          std::lock_guard<std::mutex> lk(lifter_mtx);
+          nhc_lifting = !lifter_transformable ||
+                        (lift_settled_since_sec >= 0.0 &&
+                         (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
+        }
+        auto applyNhcZ = [&](auto & kf) {
+          using CovMat = typename std::decay<decltype(kf.get_P())>::type;
+          constexpr int kDim = CovMat::RowsAtCompileTime;
+          const Eigen::Vector3d u =
+            Eigen::Vector3d(kf.x_.rot(0, 2), kf.x_.rot(1, 2), kf.x_.rot(2, 2)).normalized();
+          const double sigma =
+            (nhc_lifting && nhc_vz_lift_sigma > 0.0) ? nhc_vz_lift_sigma : nhc_vz_sigma;
+          if (sigma > 0.0) {
+            const double R_meas = sigma * sigma;
+            CovMat P = kf.get_P();
+            const Eigen::Matrix3d P_vv = P.template block<3, 3>(12, 12);
+            const double S = u.dot(P_vv * u) + R_meas;
+            if (std::isfinite(S) && S > 1e-12) {
+              const Eigen::Vector3d K_v = (P_vv * u) / S;
+              const Eigen::Vector3d v_cur(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2));
+              const Eigen::Vector3d v_upd = v_cur - K_v * u.dot(v_cur);
+              kf.x_.vel << v_upd(0), v_upd(1), v_upd(2);
+              // Suboptimal Joseph-form covariance update (strictly symmetric PSD, zero tilt distortion)
+              Eigen::Matrix<double, kDim, 1> K_sub = Eigen::Matrix<double, kDim, 1>::Zero();
+              K_sub.template segment<3>(12) = K_v;
+              Eigen::Matrix<double, 1, kDim> H = Eigen::Matrix<double, 1, kDim>::Zero();
+              H.template segment<3>(12) = u.transpose();
+              const CovMat I_KH = CovMat::Identity() - K_sub * H;
+              P = I_KH * P * I_KH.transpose() + R_meas * (K_sub * K_sub.transpose());
+              P = 0.5 * (P + P.transpose());
+              kf.change_P(P);
+            }
+          }
+          if (nhc_max_body_vz > 0.0) {
+            const double max_vz = nhc_lifting ? (nhc_max_body_vz + 0.15) : nhc_max_body_vz;
+            const Eigen::Vector3d v_cur(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2));
+            const double v_bz = u.dot(v_cur);
+            if (std::isfinite(v_bz) && std::abs(v_bz) > max_vz) {
+              const Eigen::Vector3d v_clamped =
+                v_cur - (v_bz - std::copysign(max_vz, v_bz)) * u;
+              kf.x_.vel << v_clamped(0), v_clamped(1), v_clamped(2);
+            }
+          }
+        };
+        if (use_imu_as_input) {
+          applyNhcZ(kf_input);
+        } else {
+          applyNhcZ(kf_output);
+        }
+      }
+
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
         publish_odometry(pub_odom_aft_mapped, tf_broadcaster);
@@ -1251,16 +1335,32 @@ int main(int argc, char ** argv)
           const auto & p = feats_down_world->points[i];
           dyn_pts_world_buf[i] = Eigen::Vector3d(p.x, p.y, p.z);
         }
-        bool pause_free = false;
+        bool pause_lift = false;
         {
           const double now_s = nh->now().seconds();
           std::lock_guard<std::mutex> lk(lifter_mtx);
-          pause_free = !lifter_transformable ||
+          pause_lift = !lifter_transformable ||
                        (lift_settled_since_sec >= 0.0 &&
                         (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
         }
+        const double cur_r22 = use_imu_as_input ? kf_input.x_.rot(2, 2) : kf_output.x_.rot(2, 2);
+        const double cur_tilt_deg =
+          std::acos(std::clamp(cur_r22, -1.0, 1.0)) * (180.0 / M_PI);
+        const double cur_vz =
+          std::abs(use_imu_as_input ? kf_input.x_.vel(2) : kf_output.x_.vel(2));
+        const bool is_tilted = (dyn_max_tilt_deg > 0.0) && (cur_tilt_deg > dyn_max_tilt_deg);
+        const bool is_fast_vz =
+          (dyn_max_non_lift_vz_m_s > 0.0) && (cur_vz > dyn_max_non_lift_vz_m_s);
+        const bool pause_free = pause_lift || is_tilted || is_fast_vz;
         const auto dyn_st = dyn_voxel_filter.classifyAndUpdate(
-          sensor_origin, dyn_pts_world_buf, lidar_end_time, pause_free, point_is_dynamic_frame);
+          sensor_origin, dyn_pts_world_buf, lidar_end_time, pause_free, point_is_dynamic_frame,
+          pause_lift);
+        if (dyn_st.z_jump_reset) {
+          RCLCPP_WARN_THROTTLE(
+            LOGGER, *nh->get_clock(), 2000,
+            "[PLIO_DYN] Non-lift Z-jump reset triggered (z=%.3fm, tilt=%.1fdeg, |vz|=%.2fm/s)",
+            sensor_origin.z(), cur_tilt_deg, cur_vz);
+        }
         const double dyn_ms = (omp_get_wtime() - t_dyn0) * 1000.0;
         ++dyn_diag_frames;
         dyn_diag_pts_sum += dyn_st.dynamic_points;
@@ -1324,10 +1424,7 @@ int main(int argc, char ** argv)
           t1 - t0, aver_time_match, aver_time_solve, t3 - t1, t5 - t3, aver_time_consu,
           aver_time_icp, aver_time_propag);
         if (!publish_odometry_without_downsample) {
-          dyn_ekf_processed_in_frame = 0;
-      dyn_ekf_skipped_in_frame = 0;
-      dyn_ekf_filter_active = dyn_filter_params.enable && init_map;
-      if (!use_imu_as_input) {
+          if (!use_imu_as_input) {
             euler_cur = SO3ToEuler(kf_output.x_.rot);
             fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " "
                      << euler_cur.transpose() << " " << kf_output.x_.pos.transpose() << " "

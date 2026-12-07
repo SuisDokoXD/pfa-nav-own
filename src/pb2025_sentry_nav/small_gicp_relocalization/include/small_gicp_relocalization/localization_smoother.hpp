@@ -57,6 +57,14 @@ struct SmootherParams
   double max_mean_error = 0.80;
   double max_trans_innovation_m = 0.80;
   double max_yaw_innovation_deg = 15.0;
+  // Optional decoupled pure-Z innovation allowance (<= 0 preserves legacy 3D norm gate).
+  // Accepts high-confidence vertical corrections (e.g. abrupt Point-LIO Z jump) while keeping
+  // strict horizontal XY and yaw outlier rejection.
+  double max_z_innovation_m = 0.0;
+  double z_innov_max_xy_m = 0.40;
+  double z_innov_max_yaw_deg = 5.0;
+  double z_innov_min_inlier_ratio = 0.75;
+  double z_innov_max_mean_error = 0.15;
 
   // Startup / post-/initialpose warmup gate
   int warmup_frames = 3;
@@ -111,6 +119,8 @@ struct SmootherStepResult
   Eigen::Isometry3d T_map_body_opt = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d T_map_odom_opt = Eigen::Isometry3d::Identity();
   double innovation_trans_m = 0.0;
+  double innovation_xy_m = 0.0;
+  double innovation_z_m = 0.0;
   double innovation_yaw_deg = 0.0;
   double lambda_min_t = 0.0;
   double lambda_max_t = 0.0;
