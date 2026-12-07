@@ -358,29 +358,6 @@
           <emissive>0.04 0.38 0.42 1.0</emissive>
         </material>
       </visual>
-      <!-- Dual Mid-360 top cap markers (cyan=horizontal, magenta=30-deg tilted; GUI-only) -->
-      <visual name="livox_horizontal_cap_visual">
-        <pose>0.0768 -0.1900 0.1090 0 0 0</pose>
-        <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
-        <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
-        <material>
-          <ambient>0.05 0.85 0.95 1.0</ambient>
-          <diffuse>0.08 0.95 1.00 1.0</diffuse>
-          <emissive>0.04 0.36 0.42 1.0</emissive>
-        </material>
-      </visual>
-      <visual name="livox_tilted_cap_visual">
-        <pose>-0.0505 0.2189 0.1083 -0.523599 0 -0.306208</pose>
-        <cast_shadows>false</cast_shadows>
-        <visibility_flags>1</visibility_flags>
-        <geometry><cylinder><radius>0.026</radius><length>0.006</length></cylinder></geometry>
-        <material>
-          <ambient>0.88 0.16 0.78 1.0</ambient>
-          <diffuse>0.96 0.22 0.86 1.0</diffuse>
-          <emissive>0.36 0.06 0.32 1.0</emissive>
-        </material>
-      </visual>
       <collision name="gimbal_yaw_collision">
         <geometry><mesh><uri>model://new_sentry/meshes/dongbu/collision/yaw_link.stl</uri></mesh></geometry>
         <surface><friction><ode><mu>0.02</mu><mu2>0.02</mu2></ode></friction></surface>
