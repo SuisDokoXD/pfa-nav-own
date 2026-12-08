@@ -1,0 +1,78 @@
+# 比赛现场按阶段操作总表（`new_sentry_robot`）
+
+> 赛场不用再在 `auto_nav/`、`autostart_*`、`tools/` 里翻脚本——**只按本目录下 `01 → 02 → 03 → 04` 顺序照敲即可**。
+> 所有脚本均支持 `--dry-run`（只打印命令和自检，不启动）与 `--help`。
+
+---
+
+## 目录结构
+
+```text
+match_ops/
+├── 01_match1_slam_nav/
+│   ├── 1_start_slam_and_map.sh          # 第 1 场：无图边打边建图（自动定时存 2D 图 + 3D PCD + 终端日志）
+│   └── 2_record_backup_bag.sh           # 第 1 场兜底：掉电安全 5s 分片 mcap 录包
+├── 02_between_match_edit_map/
+│   ├── 1_install_map.sh                 # 赛间 2.1：自动选最新 auto_map_* 和 scans*.pcd 归位为 reality/game.*
+│   └── 2_paint_map_and_tunnels.sh       # 赛间 2.2：一站式 P 图（擦敌车黑点/补虚拟墙）+ 涂 4 个隧道口
+├── 03_between_match_annotate/
+│   ├── 1_launch_map_preview.sh          # 赛间 3.1：离线加载最终地图 + RViz + 叠加显示隧道掩码（不接车）
+│   └── 2_open_goal_gui.sh               # 赛间 3.2：打开 map 帧标点 GUI（保存战术点位与路线）
+└── 04_match2_prior_nav/
+    └── start_prior_nav.sh               # 第 2 场起：有图全功能比赛导航（自动资产自检 + 终端日志）
+```
+
+---
+
+## 按阶段照敲（4 步完成全赛程切换）
+
+### 阶段 1：第 1 场（无图边打边建图）
+发车前务必在启动区**紧贴固定直角边摆正车体**（误差 `< 5 cm / 2°`），保证建出的图横平竖直、后续 `init_pose=[0,0,0]` 秒锁。
+
+```bash
+# 终端 1：启动无图边打边建图（自动每 30~60 s 存图，覆盖完整 7 分钟，日志落盘 log/match_logs/）
+./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
+
+# 终端 2（强烈建议开）：掉电安全 mcap 兜底录包（断电不丢数据，赛后可离线重炼地图）
+./match_ops/01_match1_slam_nav/2_record_backup_bag.sh
+```
+
+---
+
+### 阶段 2：赛间 P 图 + 涂洞（1~2 分钟，免 GIMP）
+
+```bash
+# 2.1 自动把最新的 auto_map_*.{yaml,pgm} 和 scans*.pcd 归位到 map/pcd/reality/game.*
+./match_ops/02_between_match_edit_map/1_install_map.sh
+
+# 2.2 一站式擦掉敌车残影（涂白 254）、补画虚拟墙（涂黑 0）、涂抹 4 个隧道口（保存 game_tunnel_mask）
+#     注意：绝对不要旋转 .pgm 地图，否则会和 3D .pcd 坐标系错位！
+./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh
+```
+
+---
+
+### 阶段 3：赛间离线标点（1~2 分钟，无需接车）
+> 必须在阶段 2 底图**定稿后再标点**（修改底图会改变 `map_id`）。
+
+```bash
+# 终端 1：加载最终地图 + RViz（自动叠加显示隧道掩码）
+./match_ops/03_between_match_annotate/1_launch_map_preview.sh
+
+# 终端 2：打开 map 帧标点 GUI（在 RViz 中确认 Fixed Frame=map，用 Publish Point 点选保存）
+./match_ops/03_between_match_annotate/2_open_goal_gui.sh
+```
+
+---
+
+### 阶段 4：第 2 场起（有图全功能导航）
+
+```bash
+# 启动前自动检查 game.yaml / game.pgm / game.pcd / game_tunnel_mask.yaml，日志自动落盘 log/match_logs/
+./match_ops/04_match2_prior_nav/start_prior_nav.sh
+```
+
+---
+
+## 上实车前的最后待办提醒
+- [rm_navigation_reality_launch.py](../src/pb2025_sentry_nav/pb2025_nav_bringup/launch/rm_navigation_reality_launch.py) 与 `config/reality/*` 尚未同步本轮仿真验证过的抗噪参数及 `tunnel_mask_publisher_node` 接线（当前按保护红线保持原样），首次上实车前记得统一同步一次。

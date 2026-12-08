@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# 阶段 2.2（赛间 P 图 + 涂 4 个隧道口，1~2 分钟，免 GIMP）：
+#   - 擦除第 1 场留下的敌车黑点/飞点噪点（涂白 254）
+#   - 补全未扫到的场边/禁区虚拟墙（涂黑 0）
+#   - 涂抹 4 个矮梁隧道区域（自动保存为 <world>_tunnel_mask.{pgm,yaml}，切记不要旋转地图！）
+#
+# 用法：
+#   ./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh
+#   WORLD=game ./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+PAINTER="$REPO_ROOT/tools/map/paint_tunnel_mask.py"
+WORLD="${WORLD:-game}"
+MAP_YAML=""
+DRY_RUN=0
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+用法: 2_paint_map_and_tunnels.sh [选项]
+
+阶段 2.2（赛间）：打开免 GIMP 一站式修底图 + 涂隧道掩码工具。
+  - 修底图：擦除动态车残影（白 254）、补画虚拟墙（黑 0）
+  - 涂隧道：涂抹 4 个隧道区域，保存为 <world>_tunnel_mask.{yaml,pgm}
+  - 切记：修改底图完毕保存后，再进入阶段 3 离线标点（改底图会刷新 map_id）
+
+选项:
+  --world NAME   目标地图名（默认 game）
+  --map FILE     显式指定任意 .yaml 地图路径
+  --dry-run      仅打印命令，不打开窗口
+  -h, --help     显示帮助
+EOF
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --world)   WORLD="${2:?}"; shift 2 ;;
+    --map)     MAP_YAML="${2:?}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)         EXTRA_ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ -z "$MAP_YAML" ]]; then
+  MAP_YAML="$REPO_ROOT/src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/${WORLD}.yaml"
+fi
+
+cmd=(python3 "$PAINTER" --map "$MAP_YAML" "${EXTRA_ARGS[@]}")
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  printf '[dry-run] Command:'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+  exit 0
+fi
+
+if [[ ! -s "$MAP_YAML" ]]; then
+  echo "错误：找不到地图文件 $MAP_YAML" >&2
+  echo "请先运行阶段 2.1：./match_ops/02_between_match_edit_map/1_install_map.sh" >&2
+  exit 1
+fi
+
+echo "[阶段 2.2] 打开 P 图 + 涂洞工具: $MAP_YAML"
+exec "${cmd[@]}"

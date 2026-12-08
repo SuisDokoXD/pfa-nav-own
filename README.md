@@ -141,7 +141,7 @@ ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py slam:=True use_ro
 
 在线建图目标按环境分开保存：仿真目标位于 `online_slam_goals/simulation/`，实车目标位于 `online_slam_goals/reality/`。这些路径均相对于项目根目录，不依赖电脑用户名或仓库的安装位置。
 
-开机后旁路录制 MID360 建图输入的脚本、systemd 安装脚本和用法说明都集中在 `autostart_mid360_record/`，详见 `autostart_mid360_record/README.md`。
+开机后旁路录制 MID360 建图输入的脚本、systemd 安装脚本和用法说明都集中在 `tools/dev/autostart/mid360_record/`，详见 `tools/dev/autostart/mid360_record/README.md`。
 -------------------------------------------------------------------------------
 (7)通过离线重跑录制包来建图
 [注意不要再启动真实 Livox driver]
@@ -318,15 +318,15 @@ python3 tools/map/paint_tunnel_mask.py <MAP_YAML>
 
 ```bash
 # 预览 / 执行清理未跟踪/gitignored 运行垃圾（默认 --dry-run，不删除任何文件）
-bash tools/maintenance/clean_workspace.sh
-bash tools/maintenance/clean_workspace.sh --apply
+bash tools/dev/maintenance/clean_workspace.sh
+bash tools/dev/maintenance/clean_workspace.sh --apply
 
 # 启动合成/裁剪测试场景（--list 查看全部 5 个场景）
 bash tools/match_start/simulation/sim_test_world.sh --list
 
-# 仿真自动回归（详见 tools/regression/README.md）
-bash tools/regression/run_slam_regression.sh
+# 仿真自动回归（详见 tools/dev/regression/README.md）
+bash tools/dev/regression/run_slam_regression.sh
 
 # 工作区静态审计
-python3 tools/audit/workspace_audit.py --root .
+python3 tools/dev/audit/workspace_audit.py --root .
 ```
