@@ -1243,4 +1243,129 @@ TEST(TunnelGeometryTest, ProactiveRampLiftSeparatesOutpostCrestFromDirectApproac
   EXPECT_FALSE(shouldProactivelyLiftBottomToMiddle(direct_down));
 }
 
+TEST(TunnelGeometryTest, PostBeamCompactExitRoiIgnoresDistantUnrelatedWalls)
+{
+  TunnelEstimatorParams p;
+  p.roi_min_x = -0.7;
+  p.roi_max_x = 3.5;
+  p.min_half_width = 0.05;
+  p.max_half_width = 0.95;
+  p.min_corridor_width = 0.68;
+  p.max_corridor_width = 1.12;
+  p.min_wall_length = 0.42;
+  p.min_bilateral_overlap = 0.35;
+
+  // Tunnel ended behind x = -0.75 m, but two unrelated highland/curb edges sit 1.7..3.1 m ahead.
+  std::vector<Point2D> distant_only;
+  for (double x = 1.70; x <= 3.10; x += 0.08) {
+    distant_only.push_back({x, +0.42});
+    distant_only.push_back({x, -0.42});
+  }
+  const auto long_est = evaluateTunnelAtLockedHeading(distant_only, {0.0, 0.0}, 0.0, p);
+  EXPECT_TRUE(long_est.valid);  // long 3.5 m ROI falsely keeps corridor alive!
+
+  TunnelEstimatorParams p_exit = p;
+  p_exit.roi_min_x = -0.55;
+  p_exit.roi_max_x = 1.05;
+  const auto exit_est = evaluateTunnelAtLockedHeading(distant_only, {0.0, 0.0}, 0.0, p_exit);
+  EXPECT_FALSE(exit_est.valid);  // compact post-beam ROI exits cleanly!
+
+  // Genuine bilateral exit walls flanking the robot body ([-0.45, +0.90] m) MUST still hold!
+  std::vector<Point2D> flanking_walls = distant_only;
+  for (double x = -0.45; x <= 0.90; x += 0.08) {
+    flanking_walls.push_back({x, +0.41});
+    flanking_walls.push_back({x, -0.41});
+  }
+  const auto hold_est = evaluateTunnelAtLockedHeading(flanking_walls, {0.0, 0.0}, 0.0, p_exit);
+  EXPECT_TRUE(hold_est.valid);
+}
+
+TEST(TunnelGeometryTest, UnstickBottomToMiddleRequiresRampTiltAndSafeRoof)
+{
+  // Reproduces v11 Leg 4 doorway snag: flat ground (tilt=0.2 deg) with roof_u=6 > roof_m=5
+  // MUST NEVER lift to MIDDLE inside the tunnel!
+  UnstickMiddleInputs flat_snag;
+  flat_snag.has_lidar_odom = true;
+  flat_snag.has_live_lc = true;
+  flat_snag.robot_tilt_rad = 0.2 * kPi / 180.0;
+  flat_snag.roof_ultra = 6;
+  flat_snag.roof_med = 5;
+  flat_snag.ahead_med = 14;
+  flat_snag.ahead_ultra = 13;
+  EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(flat_snag));
+
+  // Even with roof_ultra == 0 on flat ground, a flat stall is a side-wall snag, not belly-hang.
+  UnstickMiddleInputs flat_clear = flat_snag;
+  flat_clear.roof_ultra = 0;
+  EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(flat_clear));
+
+  // Legitimate ramp belly stalls (tilt >= 4.0 deg, roof_med >= roof_ultra, ahead_med >= ahead_ultra)
+  // MUST allow lifting to MIDDLE.
+  UnstickMiddleInputs ramp_down = flat_snag;
+  ramp_down.robot_tilt_rad = 6.5 * kPi / 180.0;
+  ramp_down.roof_ultra = 8;
+  ramp_down.roof_med = 12;
+  ramp_down.ahead_med = 21;
+  ramp_down.ahead_ultra = 16;
+  EXPECT_TRUE(shouldUnstickLiftBottomToMiddle(ramp_down));
+
+  UnstickMiddleInputs ramp_up = flat_snag;
+  ramp_up.robot_tilt_rad = 10.9 * kPi / 180.0;
+  ramp_up.roof_ultra = 5;
+  ramp_up.roof_med = 5;
+  ramp_up.ahead_med = 9;
+  ramp_up.ahead_ultra = 7;
+  EXPECT_TRUE(shouldUnstickLiftBottomToMiddle(ramp_up));
+
+  // Steep ramp under a genuinely ultra-low beam (roof_ultra > roof_med) MUST stay BOTTOM!
+  UnstickMiddleInputs ramp_ultra_low = ramp_down;
+  ramp_ultra_low.roof_ultra = 8;
+  ramp_ultra_low.roof_med = 3;
+  EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(ramp_ultra_low));
+}
+
+TEST(TunnelGeometryTest, OffCenterFlankBrushRoutesToApproachWhileTrappedOrUnderBeamRejects)
+{
+  // Reproduces v12 Leg 1 RED_DIRECT west doorway: brushing south outer flank wall (lat=-0.26 m,
+  // right=0.14 m, left=0.66 m wide open, spin_zone_blocked=true, clear overhead & LOS) -> route
+  // directly to APPROACH_DOORWAY instead of aborting via BACK_OUT + Nav2 re-trigger!
+  OffCenterApproachInputs flank_brush;
+  flank_brush.est_valid = true;
+  flank_brush.lateral_offset_m = -0.26;
+  flank_brush.right_wall_dist_m = 0.14;
+  flank_brush.left_wall_dist_m = 0.66;
+  flank_brush.spin_zone_blocked = true;
+  flank_brush.overhead_low_at_robot = false;
+  flank_brush.stage_los_clear = true;
+  EXPECT_TRUE(shouldRouteOffCenterToApproach(flank_brush));
+
+  // Under a low beam -> MUST NOT route to APPROACH_DOORWAY (must BACK_OUT / stay lowered).
+  OffCenterApproachInputs under_beam = flank_brush;
+  under_beam.overhead_low_at_robot = true;
+  EXPECT_FALSE(shouldRouteOffCenterToApproach(under_beam));
+
+  // Blocked LOS to centerline -> MUST NOT route to APPROACH_DOORWAY.
+  OffCenterApproachInputs blocked_los = flank_brush;
+  blocked_los.stage_los_clear = false;
+  EXPECT_FALSE(shouldRouteOffCenterToApproach(blocked_los));
+
+  // Symmetrically tight on both sides inside a narrow corridor (left=0.41, right=0.39) -> reject.
+  OffCenterApproachInputs trapped = flank_brush;
+  trapped.lateral_offset_m = -0.15;
+  trapped.left_wall_dist_m = 0.41;
+  trapped.right_wall_dist_m = 0.25;
+  EXPECT_FALSE(shouldRouteOffCenterToApproach(trapped));
+
+  // Leg 7a open-space 0.13 m off-center (> 0.12 m) -> route cleanly through APPROACH_DOORWAY.
+  OffCenterApproachInputs open_off;
+  open_off.est_valid = true;
+  open_off.lateral_offset_m = -0.13;
+  open_off.spin_zone_blocked = false;
+  EXPECT_TRUE(shouldRouteOffCenterToApproach(open_off));
+
+  // Nearly centered (0.06 m) -> go straight to ALIGN_TUNNEL/TRAVERSE.
+  open_off.lateral_offset_m = -0.06;
+  EXPECT_FALSE(shouldRouteOffCenterToApproach(open_off));
+}
+
 }  // namespace tunnel_align

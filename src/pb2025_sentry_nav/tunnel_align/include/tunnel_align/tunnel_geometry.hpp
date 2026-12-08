@@ -318,6 +318,43 @@ struct ProactiveMiddleInputs
 /// on a steep ramp to prevent convex-crest belly stalling without risking low-beam collision.
 bool shouldProactivelyLiftBottomToMiddle(const ProactiveMiddleInputs & in);
 
+struct UnstickMiddleInputs
+{
+  bool has_lidar_odom = false;
+  bool has_live_lc = false;
+  bool tried_middle_this_traverse = false;
+  bool middle_stalled_this_traverse = false;
+  double robot_tilt_rad = 0.0;
+  int roof_med = 0;
+  int roof_ultra = 0;
+  int ahead_med = 0;
+  int ahead_ultra = 0;
+};
+
+/// Decide whether a robot stalled at BOTTOM during TRAVERSE may safely lift to MIDDLE for
+/// extra belly clearance. Strictly requires genuine ramp tilt (>= 4.0 deg) AND non-ultra-low
+/// roof clearance so flat-ground side-wall snags NEVER lift the turret into an overhead beam!
+bool shouldUnstickLiftBottomToMiddle(const UnstickMiddleInputs & in);
+
+struct OffCenterApproachInputs
+{
+  bool est_valid = false;
+  double lateral_offset_m = 0.0;
+  double left_wall_dist_m = 0.0;
+  double right_wall_dist_m = 0.0;
+  bool spin_zone_blocked = false;
+  bool overhead_low_at_robot = false;
+  bool stage_los_clear = true;
+  double offcenter_thresh_m = 0.12;
+};
+
+/// Decide whether an off-center bilateral corridor lock should route through APPROACH_DOORWAY
+/// onto the centerline staging point instead of either bypassing directly into ALIGN_TUNNEL
+/// or aborting via BACK_OUT. Allows routing even when brushing ONE outer flank wall
+/// (`spin_zone_blocked`) provided the centerline side is wide open (>= 0.45 m), overhead is
+/// clear, and line-of-sight to the centerline stage is unobstructed.
+bool shouldRouteOffCenterToApproach(const OffCenterApproachInputs & in);
+
 /// Circular exponential moving average filter for angular offsets (handles ±pi smoothly).
 class CircularOffsetFilter
 {

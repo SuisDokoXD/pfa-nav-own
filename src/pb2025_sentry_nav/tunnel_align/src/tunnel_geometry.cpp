@@ -1626,6 +1626,43 @@ bool shouldProactivelyLiftBottomToMiddle(const ProactiveMiddleInputs & in)
   return false;
 }
 
+bool shouldUnstickLiftBottomToMiddle(const UnstickMiddleInputs & in)
+{
+  if (in.tried_middle_this_traverse || in.middle_stalled_this_traverse) {
+    return false;
+  }
+  // Never lift BOTTOM -> MIDDLE on flat/near-flat ground (< 4.0 deg): flat stalls are side-wall
+  // snags or floor blockers, NEVER ramp-crest belly hangs, and lifting risks hitting the beam!
+  const bool on_ramp_tilt = in.has_lidar_odom && (in.robot_tilt_rad >= 4.0 * kPi / 180.0);
+  if (!on_ramp_tilt) {
+    return false;
+  }
+  if (!in.has_live_lc || in.roof_ultra <= 1) {
+    return true;
+  }
+  return (in.roof_med >= in.roof_ultra) && (in.ahead_med >= 2) && (in.ahead_med >= in.ahead_ultra);
+}
+
+bool shouldRouteOffCenterToApproach(const OffCenterApproachInputs & in)
+{
+  const double abs_lat = std::abs(in.lateral_offset_m);
+  if (!in.est_valid || abs_lat <= in.offcenter_thresh_m) {
+    return false;
+  }
+  if (!in.spin_zone_blocked) {
+    return true;
+  }
+  if (in.overhead_low_at_robot || !in.stage_los_clear || abs_lat > 0.55) {
+    return false;
+  }
+  // lateral_offset_m = 0.5 * (right_dist - left_dist):
+  //   < 0 -> shifted RIGHT (pinched on right wall), centerline is to the LEFT (check left_wall_dist_m).
+  //   > 0 -> shifted LEFT (pinched on left wall), centerline is to the RIGHT (check right_wall_dist_m).
+  const double open_toward_center =
+    (in.lateral_offset_m < 0.0) ? in.left_wall_dist_m : in.right_wall_dist_m;
+  return open_toward_center >= 0.45;
+}
+
 double CircularOffsetFilter::value() const
 {
   return std::atan2(ema_sin_, ema_cos_);

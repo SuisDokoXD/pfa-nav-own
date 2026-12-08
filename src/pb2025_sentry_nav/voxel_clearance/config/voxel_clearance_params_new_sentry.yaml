@@ -35,6 +35,8 @@ voxel_clearance:
     z_resolution: 0.02
     grid_radius: 10.0
     decay_time: 1.5
+    # Expire vertically isolated 1-hit flying-pixel/blooming outliers before 4-frame (0.40s) confirm
+    single_hit_decay_time: 0.22
     low_clearance_latch_time: 18.0
 
     # Slope-aware vertical crop relative to chassis base_z
@@ -47,19 +49,23 @@ voxel_clearance:
     self_filter_half_y: 0.34
     self_filter_min_z: -0.15
     self_filter_max_z_margin: 0.20
+    # Per-sensor 3D optical dome blind-zone sphere (0.16 m rejects Mid-360 glass-dome / dust
+    # blooming on off-center mounts while staying > 3 cm clear of 0.795 m tunnel walls!)
+    sensor_blind_radius: 0.16
+    sensor_blind_frames: ["livox_horizontal_link", "livox_tilted_link"]
 
     # Step A: vertical clustering & single-column wall thickness test
     # On 0.10 m cells a 30 deg ramp rises only 0.058 m/cell; 0.12 m cleanly passes 30 deg ramps
     # while immediately catching 0.16..0.19 m competition gantry beams as cluster0_thick!
     cluster_z_gap: 0.08
-    max_ground_thickness: 0.12
+    max_ground_thickness: 0.135
     min_ground_points: 1
     min_overhead_points: 2
 
     # Step B: 8-neighbor slope continuity & vertical curb/step threshold
     # 0.09 m catches 0.12 m competition lane curbs while passing <=30 deg ramps smoothly
     max_traversable_slope_deg: 30.0
-    max_step_height: 0.09
+    max_step_height: 0.10
     despeckle_isolated_obstacles: true
     min_plane_fit_neighbors: 5
     min_obstacle_confirm_frames: 4

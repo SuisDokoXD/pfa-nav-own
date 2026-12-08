@@ -126,6 +126,9 @@ tunnel_align_supervisor:
     # Parallel-wall corridor estimator sized for 0.795 m competition tunnels & 0.886 m dumbbell tunnels
     roi_min_x: -0.7
     roi_max_x: 3.5
+    # After clearing the low beam (PAST_BEAM), restrict bilateral wall check to flanking walls
+    # within [-0.55, +1.05] m so distant highland curbs/ramps 1.5-3.5 m ahead never prevent exit.
+    post_beam_exit_roi_max_x: 1.05
     min_half_width: 0.05
     max_half_width: 0.95
     min_corridor_width: 0.68

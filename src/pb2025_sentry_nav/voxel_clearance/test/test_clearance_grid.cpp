@@ -1893,3 +1893,99 @@ TEST(ClearanceGridTest, PointLioLargeZJumpShiftsGridFrameWithoutRedSea)
   EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::LOW_CLEARANCE);
   EXPECT_EQ(grid.lastStats().total_hard, 0U);
 }
+
+TEST(ClearanceGridTest, SingleHitDecayRejectsIsolatedFlyingPixelWhileKeepingRealObstacles)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 5.0;
+  p.decay_time = 1.5;
+  p.single_hit_decay_time = 0.22;
+  p.cluster_z_gap = 0.08;
+  p.min_ground_points = 1;
+  p.min_obstacle_confirm_frames = 4;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  // Build flat ground patch around (1.5, 0.0) with >=2 pts/cell
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.0, 2.2, -0.5, 0.5, 0.0, 0.05);
+  grid.insertPoints(floor_pts, 1.0);
+  grid.insertPoints(floor_pts, 1.05);
+
+  // Inject:
+  // 1) Isolated 1-point flying pixel at (1.55, 0.05, +0.14) — should expire after 0.22 s (< 4 frames)
+  // 2) Isolated 1-point below-floor ghost at (1.75, 0.05, -0.25) — should expire after 0.22 s
+  // 3) Same-scan double-counted flying pixel (velodyne_points + registered_scan, dt=0.01 s) at
+  //    (1.35, 0.05, +0.15) — must ALSO expire after 0.22 s!
+  // 4) Cross-scan re-observed 2-hit obstacle bin (dt=0.08 s) at (1.55, 0.35, +0.16) — MUST confirm
+  // 5) Vertically spanned 1-pt/bin thin vehicle/wall at (1.95, 0.05, +0.12/+0.16/+0.20) — MUST confirm
+  grid.insertPoints({{1.55, 0.35, 0.16}}, 0.97);
+  grid.insertPoints({{1.35, 0.05, 0.15}}, 1.04);
+  std::vector<Point3D> init_pts = {
+    {1.55, 0.05, 0.14},
+    {1.75, 0.05, -0.25},
+    {1.35, 0.05, 0.15},
+    {1.55, 0.35, 0.16},
+    {1.95, 0.05, 0.12},
+    {1.95, 0.05, 0.16},
+    {1.95, 0.05, 0.20},
+  };
+  grid.insertPoints(init_pts, 1.05);
+
+  for (double t : {1.05, 1.15, 1.25, 1.35, 1.45}) {
+    grid.insertPoints(floor_pts, t);
+    grid.classify(t);
+    // Isolated 1-hit & same-scan double-counted flying pixels must NEVER confirm HARD_OBSTACLE!
+    EXPECT_NE(grid.queryCell(1.55, 0.05), CellClass::HARD_OBSTACLE) << "at t=" << t;
+    EXPECT_NE(grid.queryCell(1.75, 0.05), CellClass::HARD_OBSTACLE) << "at t=" << t;
+    EXPECT_NE(grid.queryCell(1.35, 0.05), CellClass::HARD_OBSTACLE) << "at t=" << t;
+  }
+  // Both real obstacles (cross-scan 2-hit bin & vertically clustered body) MUST confirm HARD_OBSTACLE!
+  EXPECT_EQ(grid.queryCell(1.55, 0.35), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.95, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, SensorBlindRadiusRejectsOffCenterDomeGhostsWhileKeepingTunnelWalls)
+{
+  // Off-center dual Mid-360 mounts sit ~0.207 m from base_footprint (outside 0.34 m self-filter
+  // when glass-dome reflections reach 0.15 m around the optical center -> 0.357 m from center!).
+  // sensor_blind_radius=0.16 m MUST strip dome ghosts around both optical centers while leaving
+  // the real 0.795 m tunnel wall (y = +/-0.40 m, 0.193 m from tilted dome) completely intact!
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 5.0;
+  p.self_filter_half_x = 0.34;
+  p.self_filter_half_y = 0.34;
+  p.sensor_blind_radius = 0.16;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+  const std::vector<Point3D> sensors = {
+    {0.0768, -0.1900, 0.3003},
+    {-0.0544, +0.2068, 0.3030},
+  };
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, -0.6, 0.6, -0.6, 0.6, 0.0, 0.05);
+  // Dense dome-ghost returns at 0.145 m outward from tilted optical center -> y = +0.352 m
+  // (outside self_filter_half_y=0.34 m, inside spin_clear_half_width=0.40 m!).
+  for (int i = 0; i < 8; ++i) {
+    pts.push_back({-0.05, +0.352, 0.28 + 0.01 * i});
+  }
+  // Real 0.795 m tunnel wall at y = +0.42 m (0.213 m from tilted optical center -> MUST keep!).
+  for (double z = 0.05; z <= 0.40; z += 0.03) {
+    pts.push_back({-0.05, +0.42, z});
+  }
+
+  grid.insertPoints(pts, 1.0, &sensors);
+  grid.classify(1.0);
+  EXPECT_NE(grid.queryCell(-0.05, +0.35), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(-0.05, +0.42), CellClass::HARD_OBSTACLE);
+}

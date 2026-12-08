@@ -226,6 +226,8 @@ private:
     params_.z_resolution = declare_parameter<double>("z_resolution", params_.z_resolution);
     params_.grid_radius = declare_parameter<double>("grid_radius", ext_radius_);
     params_.decay_time = declare_parameter<double>("decay_time", params_.decay_time);
+    params_.single_hit_decay_time =
+      declare_parameter<double>("single_hit_decay_time", params_.single_hit_decay_time);
     params_.low_clearance_latch_time =
       declare_parameter<double>("low_clearance_latch_time", params_.low_clearance_latch_time);
     params_.min_rel_z = declare_parameter<double>("min_rel_z", params_.min_rel_z);
@@ -239,6 +241,12 @@ private:
       declare_parameter<double>("self_filter_min_z", params_.self_filter_min_z);
     params_.self_filter_max_z_margin =
       declare_parameter<double>("self_filter_max_z_margin", params_.self_filter_max_z_margin);
+    params_.sensor_blind_radius =
+      declare_parameter<double>("sensor_blind_radius", params_.sensor_blind_radius);
+    sensor_blind_frames_ = declare_parameter<std::vector<std::string>>(
+      "sensor_blind_frames", std::vector<std::string>{});
+    sensor_blind_offsets_valid_.assign(sensor_blind_frames_.size(), false);
+    sensor_blind_offsets_.assign(sensor_blind_frames_.size(), tf2::Vector3(0.0, 0.0, 0.0));
     params_.cluster_z_gap = declare_parameter<double>("cluster_z_gap", params_.cluster_z_gap);
     params_.max_ground_thickness =
       declare_parameter<double>("max_ground_thickness", params_.max_ground_thickness);
@@ -293,6 +301,10 @@ private:
         params_.cluster_z_gap = p.as_double();
       } else if (name == "decay_time") {
         params_.decay_time = p.as_double();
+      } else if (name == "single_hit_decay_time") {
+        params_.single_hit_decay_time = p.as_double();
+      } else if (name == "sensor_blind_radius") {
+        params_.sensor_blind_radius = p.as_double();
       } else if (name == "robot_height_high") {
         params_.robot_height_high = p.as_double();
       } else if (name == "robot_height_low") {
@@ -549,13 +561,59 @@ private:
     }
   }
 
+  void resolveSensorOriginsLocked(
+    const tf2::Transform & pose_lidar_odom, std::vector<Point3D> & out)
+  {
+    out.clear();
+    if (params_.sensor_blind_radius <= 0.0 || sensor_blind_frames_.empty()) {
+      return;
+    }
+    out.reserve(sensor_blind_frames_.size());
+    for (size_t i = 0; i < sensor_blind_frames_.size(); ++i) {
+      const auto & frame = sensor_blind_frames_[i];
+      if (frame.empty()) {
+        continue;
+      }
+      if (!sensor_blind_offsets_valid_[i]) {
+        if (!lidar_frame_.empty() && frame == lidar_frame_) {
+          sensor_blind_offsets_[i] = tf2::Vector3(0.0, 0.0, 0.0);
+          sensor_blind_offsets_valid_[i] = true;
+        } else if (!lidar_frame_.empty()) {
+          try {
+            const auto tf = tf_buffer_->lookupTransform(
+              lidar_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.01));
+            sensor_blind_offsets_[i] = tf2::Vector3(
+              tf.transform.translation.x,
+              tf.transform.translation.y,
+              tf.transform.translation.z);
+            sensor_blind_offsets_valid_[i] = true;
+          } catch (const tf2::TransformException &) {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      }
+      const tf2::Vector3 p = pose_lidar_odom * sensor_blind_offsets_[i];
+      out.push_back({p.x(), p.y(), p.z()});
+    }
+  }
+
   void insertPointCloudMsg(
     const sensor_msgs::msg::PointCloud2 & cloud_msg, bool update_output_stamp = true,
     double min_world_z = -1e9, const tf2::Transform * opt_tf = nullptr)
   {
     extractPointsLocked(cloud_msg, opt_tf, min_world_z, 1e18, 0.0, 0.0, false);
     const double stamp_sec = rclcpp::Time(cloud_msg.header.stamp).seconds();
-    grid_.insertPoints(pts_buf_, stamp_sec);
+    if (params_.sensor_blind_radius > 0.0 && !sensor_blind_frames_.empty()) {
+      tf2::Transform pose_tf = latest_lidar_odom_tf_;
+      double base_z_tmp = latest_base_z_;
+      lookupInterpolatedLidarOdomLocked(stamp_sec, pose_tf, base_z_tmp);
+      resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
+      grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
+    } else {
+      grid_.insertPoints(pts_buf_, stamp_sec);
+    }
     if (update_output_stamp || !has_cloud_) {
       last_cloud_stamp_ = cloud_msg.header.stamp;
       last_cloud_time_sec_ = stamp_sec;
@@ -675,7 +733,8 @@ private:
       extractPointsLocked(
         *msg, nullptr, min_world_z, max_r2,
         pose_tf.getOrigin().x(), pose_tf.getOrigin().y(), false);
-      grid_.insertPoints(pts_buf_, stamp_sec);
+      resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
+      grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
       if (!has_cloud_) {
         last_cloud_stamp_ = msg->header.stamp;
         last_cloud_time_sec_ = stamp_sec;
@@ -687,7 +746,8 @@ private:
       // Transform directly with timestamp-interpolated 3D Point-LIO lidar_odometry (matches
       // registered_scan to 0.000 m, avoiding 2D-flattened TF offset and async motion lag!).
       extractPointsLocked(*msg, &pose_tf, min_world_z, max_r2, 0.0, 0.0, true);
-      grid_.insertPoints(pts_buf_, stamp_sec);
+      resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
+      grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
       if (!has_cloud_) {
         last_cloud_stamp_ = msg->header.stamp;
         last_cloud_time_sec_ = stamp_sec;
@@ -1048,6 +1108,10 @@ private:
   std::string odom_frame_;
   std::string base_frame_;
   std::string lidar_frame_;
+  std::vector<std::string> sensor_blind_frames_;
+  std::vector<tf2::Vector3> sensor_blind_offsets_;
+  std::vector<bool> sensor_blind_offsets_valid_;
+  std::vector<Point3D> sensor_origins_buf_;
   bool use_dynamic_lidar_tf_ = true;
   std::vector<std::string> extra_cloud_topics_;
   double extra_cloud_min_rel_z_ = 0.08;

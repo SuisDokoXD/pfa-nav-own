@@ -228,6 +228,7 @@ public:
     // Estimator parameters
     est_params_.roi_min_x = declare_parameter<double>("roi_min_x", -0.6);
     est_params_.roi_max_x = declare_parameter<double>("roi_max_x", 3.2);
+    post_beam_exit_roi_max_x_ = declare_parameter<double>("post_beam_exit_roi_max_x", 0.0);
     est_params_.min_half_width = declare_parameter<double>("min_half_width", 0.28);
     est_params_.max_half_width = declare_parameter<double>("max_half_width", 1.00);
     est_params_.min_corridor_width = declare_parameter<double>("min_corridor_width", 0.40);
@@ -277,6 +278,11 @@ public:
 
     est_params_discovery_ = est_params_;
     est_params_discovery_.roi_max_x = std::max(est_params_.roi_max_x, discovery_roi_max_x_);
+    est_params_post_beam_ = est_params_;
+    if (post_beam_exit_roi_max_x_ > 0.0) {
+      est_params_post_beam_.roi_min_x = std::max(est_params_.roi_min_x, -0.55);
+      est_params_post_beam_.roi_max_x = std::min(est_params_.roi_max_x, post_beam_exit_roi_max_x_);
+    }
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -1154,7 +1160,7 @@ private:
                 best_h = cand;
               }
             }
-            if (best_diff <= 14.0 * kPi / 180.0) {
+            if (best_diff <= 28.0 * kPi / 180.0) {
               dw.axis_heading_rad = best_h;
             }
           }
@@ -1681,7 +1687,7 @@ private:
         chk_dw.axis_heading_rad = chk_heading;
         chk_dw.opening_width_m = (trig.corridor_width_m > 0.1) ? trig.corridor_width_m : 0.85;
         refinePlanDoorwayWithWallsOrMaskLocked(chk_dw, pts);
-        if (std::abs(normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <= 18.0 * kPi / 180.0) {
+        if (std::abs(normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <= 28.0 * kPi / 180.0) {
           chk_heading = chk_dw.axis_heading_rad;
           chk_center = chk_dw.center_odom;
         }
@@ -1805,12 +1811,17 @@ private:
   }
 
   TunnelEstimate evaluateLockedCorridorOdom(
-    const Point2D & robot_odom, double locked_heading_rad, bool use_discovery_roi = false) const
+    const Point2D & robot_odom, double locked_heading_rad, bool use_discovery_roi = false,
+    bool use_post_beam_roi = false) const
   {
     const auto & pts =
       ((wall_cloud_use_z_band_ || wall_cloud_pre_filtered_) && received_wall_cloud_3d_)
       ? wall_points_3d_odom_ : wall_points_odom_;
-    const auto & params = use_discovery_roi ? est_params_discovery_ : est_params_;
+    const auto & params = use_discovery_roi
+      ? est_params_discovery_
+      : ((use_post_beam_roi && post_beam_exit_roi_max_x_ > 0.0)
+        ? est_params_post_beam_
+        : est_params_);
     return evaluateTunnelAtLockedHeading(pts, robot_odom, locked_heading_rad, params);
   }
 
@@ -2111,9 +2122,18 @@ private:
       if (spin_suppressed_in_tight_space_ && has_pose) {
         const TunnelEstimate est_idle =
           evaluateLockedCorridorOdom(robot_odom, locked_tunnel_heading_odom_);
-        const bool still_tight =
-          est_idle.spin_zone_blocked ||
+        const bool low_overhead_idle =
           hasLowClearanceAroundRobotLocked(robot_odom, raise_clearance_radius_m_);
+        if (enable_lifter_control_ && lifter_pos_ != 0 && lifter_stationary_ &&
+            !low_overhead_idle)
+        {
+          publishLifterCmd(0U);
+          RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Overhead clear in IDLE after tight-space abort (pos=%d) -> raising chassis to TOP.",
+            lifter_pos_);
+        }
+        const bool still_tight = est_idle.spin_zone_blocked || low_overhead_idle;
         if (!still_tight) {
           spin_suppressed_in_tight_space_ = false;
           publishSpin(resume_spin_speed_);
@@ -2180,7 +2200,7 @@ private:
                 refinePlanDoorwayWithWallsOrMaskLocked(seed_dw, seed_wall_pts);
                 const double diff = std::abs(
                   normalizeAngleRad(seed_dw.axis_heading_rad - action_seed_heading_odom_));
-                if (diff > 0.5 * kPi / 180.0 && diff <= 15.0 * kPi / 180.0) {
+                if (diff > 0.5 * kPi / 180.0 && diff <= 28.0 * kPi / 180.0) {
                   RCLCPP_INFO(
                     get_logger(),
                     "STOP_AND_ALIGN_GIMBAL refined plan seed heading %.1fdeg -> %.1fdeg via tunnel mask PCA.",
@@ -2201,7 +2221,7 @@ private:
           if (pre_est.valid && pre_est.bilateral_overlap_m >= 0.45) {
             const double diff = std::abs(
               normalizeAngleRad(pre_est.axis_heading_rad - action_seed_heading_odom_));
-            if (diff > 0.5 * kPi / 180.0 && diff <= 12.0 * kPi / 180.0) {
+            if (diff > 0.5 * kPi / 180.0 && diff <= 24.0 * kPi / 180.0) {
               RCLCPP_INFO(
                 get_logger(),
                 "STOP_AND_ALIGN_GIMBAL refined plan seed heading %.1fdeg -> %.1fdeg via bilateral walls.",
@@ -2392,11 +2412,32 @@ private:
         }
 
         // Layer 2 approach: route through APPROACH_DOORWAY whenever bilateral walls are occluded
-        // OR when the robot is still outside the tight tunnel (`!est.spin_zone_blocked`) and
-        // significantly off-center (`|lat| > 0.14 m`) so we glide smoothly onto the centerline
-        // staging point BEFORE aligning/lowering/traversing (never dash off-center into the jamb!).
-        const bool need_offcenter_approach =
-          est.valid && !est.spin_zone_blocked && std::abs(est.lateral_offset_m) > 0.14;
+        // OR when the robot is off-center (`|lat| > 0.12 m`) — including when brushing ONE outer
+        // flank wall (`spin_zone_blocked`) while the centerline side is wide open (>= 0.45 m) and
+        // not under a low beam — so we glide smoothly onto the centerline instead of aborting to
+        // BACK_OUT + Nav2 re-trigger!
+        bool offcenter_stage_los_clear = true;
+        if (est.valid && est.spin_zone_blocked && std::abs(est.lateral_offset_m) > 0.12) {
+          const auto & los_pts =
+            ((wall_cloud_use_z_band_ || wall_cloud_pre_filtered_) && received_wall_cloud_3d_)
+            ? wall_points_3d_odom_ : wall_points_odom_;
+          const double ax_chk = est.axis_heading_rad;
+          const Point2D stage_chk{
+            robot_odom.x - est.lateral_offset_m * (-std::sin(ax_chk)),
+            robot_odom.y - est.lateral_offset_m * std::cos(ax_chk)};
+          offcenter_stage_los_clear = hasClearSegmentOdom(robot_odom, stage_chk, los_pts);
+        }
+        OffCenterApproachInputs oca;
+        oca.est_valid = est.valid;
+        oca.lateral_offset_m = est.lateral_offset_m;
+        oca.left_wall_dist_m = est.left_wall_dist_m;
+        oca.right_wall_dist_m = est.right_wall_dist_m;
+        oca.spin_zone_blocked = est.spin_zone_blocked;
+        oca.overhead_low_at_robot =
+          hasLowClearanceAroundRobotLocked(robot_odom, raise_clearance_radius_m_);
+        oca.stage_los_clear = offcenter_stage_los_clear;
+        oca.offcenter_thresh_m = 0.12;
+        const bool need_offcenter_approach = shouldRouteOffCenterToApproach(oca);
         if ((!est.valid || need_offcenter_approach) && enable_doorway_approach_ && !align_only_mode_) {
           DoorwayEstimate dw = detectDoorwayOdom(robot_odom);
           // When CrossTunnel was seeded by Nav2 BT IsTunnelAhead along /plan, discard any random
@@ -2737,6 +2778,14 @@ private:
           // Gently pull back along -axis so wedged diagonal corners clear doorway posts to rotate!
           publishOverride(true, -0.25 * c_ax, -0.25 * s_ax);
           publishStatus("APPROACH_UNWEDGE_ALIGN cmd_deg=" + std::to_string(static_cast<int>(std::round(cmd_deg))));
+        } else if (std::abs(dv) > 0.14 &&
+                   evaluateLockedCorridorOdom(robot_odom, ax, false).spin_zone_blocked)
+        {
+          // Brushing a single outer flank wall while off-center: glide laterally toward the open
+          // centerline staging point while snapping square so corners rotate in open air!
+          const double v_unpinch = std::clamp(2.0 * dv, -0.35, 0.35);
+          publishOverride(true, -v_unpinch * s_ax, v_unpinch * c_ax);
+          publishStatus("APPROACH_UNPINCH_ALIGN cmd_deg=" + std::to_string(static_cast<int>(std::round(cmd_deg))));
         } else {
           publishOverride(true, 0.0, 0.0);
           publishStatus("APPROACH_PRE_ALIGN cmd_deg=" + std::to_string(static_cast<int>(std::round(cmd_deg))));
@@ -3386,9 +3435,14 @@ private:
       // Strictly evaluate along locked travel heading (no ±40 deg oblique sweep that could
       // latch onto perpendicular exit-doorway room walls and trigger oblique front_blocked).
       // Before physically entering the tunnel, use discovery ROI (5.0 m) so bilateral wall
-      // tracking never drops out across the 3.5 m vs 5.0 m transition!
-      const TunnelEstimate est =
-        evaluateLockedCorridorOdom(robot_odom, locked_tunnel_heading_odom_, !entered_physical_tunnel_);
+      // tracking never drops out across the 3.5 m vs 5.0 m transition; once PAST_BEAM, use
+      // compact body-flanking ROI (if configured) so distant unrelated walls/highland curbs
+      // 1.5-3.5 m ahead never keep resetting corridor_open_dist_ after exiting the tunnel!
+      const bool use_post_beam_exit_roi =
+        entered_physical_tunnel_ && (beam_phase_ == BeamPhase::PAST_BEAM) &&
+        (post_beam_exit_roi_max_x_ > 0.0);
+      const TunnelEstimate est = evaluateLockedCorridorOdom(
+        robot_odom, locked_tunnel_heading_odom_, !entered_physical_tunnel_, use_post_beam_exit_roi);
       const double width_tol_m = entered_physical_tunnel_ ? 0.12 : 0.22;
       const bool width_consistent =
         (initial_corridor_width_m_ <= 0.0) ||
@@ -3526,9 +3580,9 @@ private:
       const double lat_err = (std::abs(filtered_lat_err_) > lateral_deadband_m_) ? filtered_lat_err_ : 0.0;
       const double abs_lat = std::abs(filtered_lat_err_);
 
-      // Adaptive precision mode for ultra-tight competition lanes (< 0.85 m wide, e.g. 0.795 m lane
-      // vs 0.786 m chassis = 4.5 mm/side): tighten centering tol, enforce yaw alignment, and glide
-      // smoothly with higher lateral stiffness; wider corridors (>= 0.85 m) keep full cruise speed.
+      // Adaptive precision mode for tight competition lanes (< 0.84 m wide, e.g. 0.795 m lane vs
+      // 0.581-0.625 m dongbu chassis = 85-107 mm/side): keep centering tight (18 mm entry / 30 mm
+      // cruise-slow) without stalling inside real Mid-360 ±15-20 mm range noise!
       const double active_width =
         (corridor_walls_present && est.corridor_width_m > 0.1)
         ? est.corridor_width_m : initial_corridor_width_m_;
@@ -3536,7 +3590,7 @@ private:
         has_lidar_odom_ && (robot_tilt_rad_ >= 4.5 * kPi / 180.0);
       const bool tight_precision_mode = (active_width > 0.1 && active_width < 0.84);
       const double eff_entry_tol = tight_precision_mode
-        ? std::min(lateral_entry_tol_m_, 0.008) : lateral_entry_tol_m_;
+        ? std::min(lateral_entry_tol_m_, 0.018) : lateral_entry_tol_m_;
       // Preserve full climb torque on steep slopes (>= 4.5 deg) and MIDDLE-posture ramp tunnels!
       const double eff_traverse_speed =
         (tight_precision_mode && !on_steep_ramp_climb && lifter_pos_ != 2)
@@ -3544,7 +3598,7 @@ private:
       const double eff_lat_kp = tight_precision_mode
         ? std::max(lateral_kp_, 4.8) : lateral_kp_;
       const double eff_cruise_slow = tight_precision_mode
-        ? std::min(lateral_cruise_slow_m_, 0.015) : lateral_cruise_slow_m_;
+        ? std::min(lateral_cruise_slow_m_, 0.030) : lateral_cruise_slow_m_;
       const bool yaw_aligned_ok = !tight_precision_mode || !has_lifter_state_ || tunnel_yaw_aligned_;
 
       // Two-stage centering gate:
@@ -3726,6 +3780,15 @@ private:
           const double slow_scale = std::clamp(1.0 - excess / 0.12, min_scale, 1.0);
           fwd_speed *= slow_scale;
         }
+        // After clearing the low beam and bilateral walls, if a single flanking retaining wall
+        // remains inside spin clearance, throttle forward creep so lateral push clears it quickly
+        // near the tunnel mouth instead of sliding meters parallel to the retaining wall.
+        if (single_wall_exit_close && entered_physical_tunnel_ &&
+            beam_phase_ == BeamPhase::PAST_BEAM && !corridor_walls_present &&
+            !on_steep_ramp_climb && ramp_surge_state_ == 0)
+        {
+          fwd_speed = std::min(fwd_speed, 0.30);
+        }
         // Gravity-compensated uphill feedforward: counters drive P-loop droop on steep slopes
         // and carries enough kinetic energy to clear sharp beveled ramp-top lips (e.g. 45 deg / 4 cm).
         if (climbing_uphill) {
@@ -3742,16 +3805,32 @@ private:
           const bool rear_clear = !isLiveFrontBlockedOdom(
             robot_odom, normalizeAngleRad(locked_tunnel_heading_odom_ + kPi));
           if (surge_dt >= pull_dur || !rear_clear) {
-            ramp_surge_state_ = 2;
-            ramp_surge_start_time_ = now();
-            traverse_progress_odom_ = robot_odom;
-            traverse_last_progress_time_ = now();
-            fwd_speed = charge_spd;
-            RCLCPP_INFO(
-              get_logger(),
-              "TRAVERSE %s run-up #%d pull-back complete (%.2fs) -> charging forward at %.2f m/s!",
-              bottom_unstick_surge_ ? "BOTTOM-unstick" : "uphill",
-              ramp_surge_attempts_, surge_dt, charge_spd);
+            if (bottom_unstick_surge_ && !on_steep_ramp_climb && has_lat_signal && abs_lat > 0.035) {
+              // Flat-ground doorway snag with large lateral offset: re-center cleanly instead of
+              // blind-charging forward at 1.45 m/s back into the doorway jamb!
+              ramp_surge_state_ = 0;
+              bottom_unstick_surge_ = false;
+              entry_centered_ = false;
+              entry_centered_ticks_ = 0;
+              traverse_progress_odom_ = robot_odom;
+              traverse_last_progress_time_ = now();
+              fwd_speed = 0.0;
+              RCLCPP_INFO(
+                get_logger(),
+                "TRAVERSE BOTTOM-unstick pull-back complete (%.2fs, lat=%.3fm) -> re-centering before advancing!",
+                surge_dt, filtered_lat_err_);
+            } else {
+              ramp_surge_state_ = 2;
+              ramp_surge_start_time_ = now();
+              traverse_progress_odom_ = robot_odom;
+              traverse_last_progress_time_ = now();
+              fwd_speed = charge_spd;
+              RCLCPP_INFO(
+                get_logger(),
+                "TRAVERSE %s run-up #%d pull-back complete (%.2fs) -> charging forward at %.2f m/s!",
+                bottom_unstick_surge_ ? "BOTTOM-unstick" : "uphill",
+                ramp_surge_attempts_, surge_dt, charge_spd);
+            }
           } else {
             fwd_speed = pull_spd;
           }
@@ -3803,6 +3882,34 @@ private:
           publishLifterCmd(target_lower_pos_);
           enterStateLocked(State::LOWER_CHASSIS);
           publishStatus("TRAVERSE_LOW_FRONT -> LOWER_CHASSIS");
+          return;
+        }
+        // Post-beam T-junction / open-space exit guard: if the robot has already crossed the low
+        // beam, left bilateral tunnel walls, and has clear overhead + spin envelope, a live front
+        // obstacle (e.g. a T-junction headwall after exiting a short ramp tunnel) means traversal
+        // is done — hand control cleanly back to Nav2 instead of stalling or ramming the wall!
+        if (beam_phase_ == BeamPhase::PAST_BEAM && entered_physical_tunnel_ &&
+            !corridor_walls_present && !est.spin_zone_blocked && !overhead_still_low &&
+            traveled >= 1.2)
+        {
+          const bool need_raise = enable_lifter_control_ && lifter_pos_ != 0;
+          RCLCPP_INFO(
+            get_logger(),
+            "Post-beam front obstacle / T-junction headwall outside bilateral walls "
+            "(traveled=%.2fm open=%.2fm odom=(%.2f,%.2f) spin_pts=%d) -> completing TRAVERSE (%s).",
+            traveled, corridor_open_dist_, robot_odom.x, robot_odom.y, est.spin_zone_points,
+            need_raise ? "RAISE_CHASSIS" : "RESTORE");
+          publishOverride(true, 0.0, 0.0);
+          pending_action_success_ = true;
+          pending_action_msg_ = "Tunnel traversal completed before open-space headwall";
+          if (need_raise) {
+            publishLifterCmd(0U);
+            enterStateLocked(State::RAISE_CHASSIS);
+            publishStatus("TRAVERSE_DONE -> RAISE_CHASSIS");
+          } else {
+            enterStateLocked(State::RESTORE);
+            publishStatus("TRAVERSE_DONE -> RESTORE");
+          }
           return;
         }
         // Hold aligned at zero velocity (do NOT resume spinning inside a tight tunnel!).
@@ -4024,12 +4131,17 @@ private:
           robot_odom, locked_tunnel_heading_odom_, -0.25, 0.85, 0.24, ahead_ultra, ahead_med);
         const bool has_live_lc =
           has_low_clearance_map_ && ((now() - latest_lc_stamp_).seconds() <= 3.0);
-        const bool on_ramp_tilt = has_lidar_odom_ && (robot_tilt_rad_ >= 4.0 * kPi / 180.0);
-        const bool safe_lift_middle =
-          (has_live_lc && roof_ultra == 0) ||
-          (ahead_med >= 2 && ahead_med >= ahead_ultra) ||
-          (on_ramp_tilt && (!has_live_lc || roof_ultra <= 1));
-        if (safe_lift_middle) {
+        UnstickMiddleInputs uin;
+        uin.has_lidar_odom = has_lidar_odom_;
+        uin.has_live_lc = has_live_lc;
+        uin.tried_middle_this_traverse = tried_middle_this_traverse_;
+        uin.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+        uin.robot_tilt_rad = robot_tilt_rad_;
+        uin.roof_med = roof_med;
+        uin.roof_ultra = roof_ultra;
+        uin.ahead_med = ahead_med;
+        uin.ahead_ultra = ahead_ultra;
+        if (shouldUnstickLiftBottomToMiddle(uin)) {
           tried_middle_this_traverse_ = true;
           target_lower_pos_ = 2U;
           traverse_last_progress_time_ = now();
@@ -4570,8 +4682,10 @@ private:
   double blocked_clear_resume_sec_{0.40};
   double back_out_speed_{0.45};
   bool enable_blocked_back_out_{true};
+  double post_beam_exit_roi_max_x_{0.0};
   TunnelEstimatorParams est_params_;
   TunnelEstimatorParams est_params_discovery_;
+  TunnelEstimatorParams est_params_post_beam_;
 
   std::mutex data_mtx_;
   State state_{State::IDLE};

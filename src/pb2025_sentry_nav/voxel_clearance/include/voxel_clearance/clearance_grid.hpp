@@ -44,6 +44,11 @@ struct ClearanceParams
   double z_resolution = 0.02;
   double grid_radius = 10.0;
   double decay_time = 2.0;
+  // Fast decay (sec) for vertically isolated single-hit ZBins (count == 1 with no neighboring
+  // bin within cluster_z_gap). <= 0 disables (legacy). Setting < min_obstacle_confirm_frames * dt
+  // suppresses 1-shot flying-pixel / blooming outliers before they confirm as HARD_OBSTACLE while
+  // keeping multi-hit cells and vertically spanned walls/robots/curbs for the full decay_time.
+  double single_hit_decay_time = 0.0;
   double ground_memory_time = 60.0;
   double low_clearance_latch_time = 6.0;
 
@@ -57,6 +62,10 @@ struct ClearanceParams
   double self_filter_half_y = 0.30;
   double self_filter_min_z = -0.10;
   double self_filter_max_z_margin = 0.15;
+  // Optional 3D spherical blind-zone filter around each LiDAR optical dome (m; <= 0 disabled).
+  // Rejects close-range glass-dome / dust blooming returns on off-center dual Mid-360 mounts
+  // without widening the chassis self-filter box into narrow 0.795 m tunnel walls.
+  double sensor_blind_radius = 0.0;
 
   // Step A: vertical clustering & single-column wall thickness test
   double cluster_z_gap = 0.08;
@@ -143,7 +152,11 @@ public:
     double robot_x, double robot_y, double base_z, double lidar_z_offset = -1.0);
 
   /// Insert a 3D point cloud in odom frame at timestamp `stamp_sec`.
-  void insertPoints(const std::vector<Point3D> & points, double stamp_sec);
+  /// Optional `sensor_origins` lists 3D LiDAR optical centers in the same odom frame for
+  /// `sensor_blind_radius` dome-reflection rejection.
+  void insertPoints(
+    const std::vector<Point3D> & points, double stamp_sec,
+    const std::vector<Point3D> * sensor_origins = nullptr);
 
   /// Decay stale voxels and classify all active cells in the rolling window.
   /// Optional `is_tunnel_mask_cell(x, y)` (in odom frame) marks user-annotated tunnel cells in
@@ -176,6 +189,7 @@ private:
     double sum_y = 0.0;
     double min_z = 0.0;
     double max_z = 0.0;
+    double first_stamp = 0.0;
     double last_stamp = 0.0;
   };
 

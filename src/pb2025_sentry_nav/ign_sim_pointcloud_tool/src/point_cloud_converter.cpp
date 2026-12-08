@@ -61,9 +61,23 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   this->declare_parameter<float>("ang_res_y", 1.0);
   this->declare_parameter<double>("extra_max_age_sec", 0.02);
   this->declare_parameter<double>("extra_wait_timeout_sec", 0.06);
+  this->declare_parameter<std::string>("sim_imu_topic", "livox/imu");
+  this->declare_parameter<double>("sim_extra_range_noise_std", 0.0);
+  this->declare_parameter<double>("sim_point_dropout_prob", 0.0);
+  this->declare_parameter<double>("sim_dome_ghost_prob", 0.0);
+  this->declare_parameter<double>("sim_dome_ghost_min_r", 0.08);
+  this->declare_parameter<double>("sim_dome_ghost_max_r", 0.28);
+  this->declare_parameter<double>("sim_stray_outlier_prob", 0.0);
+  this->declare_parameter<double>("sim_stray_outlier_min_r", 0.40);
+  this->declare_parameter<double>("sim_stray_outlier_max_r", 6.0);
+  this->declare_parameter<std::vector<double>>("sim_extra_extrinsic_err", std::vector<double>{});
+  this->declare_parameter<double>("sim_extra_time_skew_sec", 0.0);
+  this->declare_parameter<double>("sim_extra_drop_prob", 0.0);
+  this->declare_parameter<int>("sim_noise_seed", 42);
 
   pcd_topic_ = this->get_parameter("pcd_topic").as_string();
   extra_pcd_topic_ = this->get_parameter("extra_pcd_topic").as_string();
+  imu_topic_ = this->get_parameter("sim_imu_topic").as_string();
   n_scan_ = this->get_parameter("n_scan").as_int();
   horizon_scan_ = this->get_parameter("horizon_scan").as_int();
   extra_horizon_scan_ = this->get_parameter("extra_horizon_scan").as_int();
@@ -71,6 +85,25 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   ang_res_y_ = this->get_parameter("ang_res_y").as_double();
   extra_max_age_sec_ = this->get_parameter("extra_max_age_sec").as_double();
   extra_wait_timeout_sec_ = this->get_parameter("extra_wait_timeout_sec").as_double();
+  sim_extra_range_noise_std_ =
+    std::max(0.0, this->get_parameter("sim_extra_range_noise_std").as_double());
+  sim_point_dropout_prob_ =
+    std::min(0.9, std::max(0.0, this->get_parameter("sim_point_dropout_prob").as_double()));
+  sim_dome_ghost_prob_ =
+    std::min(0.2, std::max(0.0, this->get_parameter("sim_dome_ghost_prob").as_double()));
+  sim_dome_ghost_min_r_ = std::max(0.02, this->get_parameter("sim_dome_ghost_min_r").as_double());
+  sim_dome_ghost_max_r_ =
+    std::max(sim_dome_ghost_min_r_, this->get_parameter("sim_dome_ghost_max_r").as_double());
+  sim_stray_outlier_prob_ =
+    std::min(0.1, std::max(0.0, this->get_parameter("sim_stray_outlier_prob").as_double()));
+  sim_stray_outlier_min_r_ =
+    std::max(0.05, this->get_parameter("sim_stray_outlier_min_r").as_double());
+  sim_stray_outlier_max_r_ =
+    std::max(sim_stray_outlier_min_r_, this->get_parameter("sim_stray_outlier_max_r").as_double());
+  sim_extra_time_skew_sec_ = this->get_parameter("sim_extra_time_skew_sec").as_double();
+  sim_extra_drop_prob_ =
+    std::min(0.9, std::max(0.0, this->get_parameter("sim_extra_drop_prob").as_double()));
+  rng_.seed(static_cast<uint32_t>(this->get_parameter("sim_noise_seed").as_int()));
 
   const auto ext = this->get_parameter("extra_pcd_extrinsic").as_double_array();
   if (ext.size() >= 6) {
@@ -81,6 +114,48 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
     const Eigen::AngleAxisf ry(static_cast<float>(ext[4]), Eigen::Vector3f::UnitY());
     const Eigen::AngleAxisf rz(static_cast<float>(ext[5]), Eigen::Vector3f::UnitZ());
     tf_primary_from_extra_.linear() = (rz * ry * rx).toRotationMatrix();
+  }
+
+  bool has_ext_err = false;
+  const auto ext_err = this->get_parameter("sim_extra_extrinsic_err").as_double_array();
+  if (ext_err.size() >= 6) {
+    for (size_t i = 0; i < 6; ++i) {
+      if (std::abs(ext_err[i]) > 1e-9) {
+        has_ext_err = true;
+      }
+    }
+    if (has_ext_err) {
+      tf_extra_err_ = Eigen::Affine3f::Identity();
+      tf_extra_err_.translation() << static_cast<float>(ext_err[0]),
+        static_cast<float>(ext_err[1]), static_cast<float>(ext_err[2]);
+      const Eigen::AngleAxisf erx(static_cast<float>(ext_err[3]), Eigen::Vector3f::UnitX());
+      const Eigen::AngleAxisf ery(static_cast<float>(ext_err[4]), Eigen::Vector3f::UnitY());
+      const Eigen::AngleAxisf erz(static_cast<float>(ext_err[5]), Eigen::Vector3f::UnitZ());
+      tf_extra_err_.linear() = (erz * ery * erx).toRotationMatrix();
+      tf_primary_from_extra_ = tf_extra_err_ * tf_primary_from_extra_;
+    }
+  }
+
+  sim_degradation_active_ =
+    (sim_extra_range_noise_std_ > 0.0) || (sim_point_dropout_prob_ > 0.0) ||
+    (sim_dome_ghost_prob_ > 0.0) || (sim_stray_outlier_prob_ > 0.0) ||
+    has_ext_err || (std::abs(sim_extra_time_skew_sec_) > 1e-6) || (sim_extra_drop_prob_ > 0.0);
+
+  if (std::abs(sim_extra_time_skew_sec_) > 1e-6 && !imu_topic_.empty()) {
+    imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
+      imu_topic_, rclcpp::SensorDataQoS(),
+      std::bind(&PointCloudConverter::imuHandle, this, std::placeholders::_1));
+  }
+
+  if (sim_degradation_active_) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "[SIM_DEGRADE] ACTIVE: extra_range_std=%.3fm dropout=%.1f%% dome_ghost=%.2f%% "
+      "stray=%.2f%% ext_err=%s time_skew=%.1fms extra_drop=%.1f%%",
+      sim_extra_range_noise_std_, sim_point_dropout_prob_ * 100.0,
+      sim_dome_ghost_prob_ * 100.0, sim_stray_outlier_prob_ * 100.0,
+      has_ext_err ? "ON" : "OFF", sim_extra_time_skew_sec_ * 1000.0,
+      sim_extra_drop_prob_ * 100.0);
   }
 
   pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -111,8 +186,104 @@ PointCloudConverter::PointCloudConverter(const rclcpp::NodeOptions & options)
   RCLCPP_INFO(this->get_logger(), "Listening to lidar topic: %s", pcd_topic_.c_str());
 }
 
+void PointCloudConverter::imuHandle(const sensor_msgs::msg::Imu::SharedPtr imu_msg)
+{
+  std::lock_guard<std::mutex> lk(sync_mtx_);
+  latest_imu_omega_ << static_cast<float>(imu_msg->angular_velocity.x),
+    static_cast<float>(imu_msg->angular_velocity.y),
+    static_cast<float>(imu_msg->angular_velocity.z);
+  has_imu_omega_ = true;
+}
+
+bool PointCloudConverter::applyRangeNoiseAndDropout(float & ox, float & oy, float & oz)
+{
+  if (sim_point_dropout_prob_ <= 0.0 && sim_extra_range_noise_std_ <= 0.0) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lk(rng_mtx_);
+  if (sim_point_dropout_prob_ > 0.0) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (u(rng_) < sim_point_dropout_prob_) {
+      return false;
+    }
+  }
+  if (sim_extra_range_noise_std_ > 0.0) {
+    const float r = std::sqrt(ox * ox + oy * oy + oz * oz);
+    if (r > 1e-4f) {
+      std::normal_distribution<float> n(0.0f, static_cast<float>(sim_extra_range_noise_std_));
+      const float r_new = std::max(0.05f, r + n(rng_));
+      const float scale = r_new / r;
+      ox *= scale;
+      oy *= scale;
+      oz *= scale;
+    }
+  }
+  return true;
+}
+
+void PointCloudConverter::injectSyntheticOutliers(
+  pcl::PointCloud<PointXYZIRT> & pc, size_t base_pts, const Eigen::Affine3f * sensor_tf,
+  float dt_span)
+{
+  if (base_pts == 0 || (sim_dome_ghost_prob_ <= 0.0 && sim_stray_outlier_prob_ <= 0.0)) {
+    return;
+  }
+  const size_t n_dome = static_cast<size_t>(std::round(base_pts * sim_dome_ghost_prob_));
+  const size_t n_stray = static_cast<size_t>(std::round(base_pts * sim_stray_outlier_prob_));
+  if (n_dome == 0 && n_stray == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(rng_mtx_);
+  std::uniform_real_distribution<float> az_dist(0.0f, 2.0f * static_cast<float>(M_PI));
+  const float el_min = -static_cast<float>(ang_bottom_) * static_cast<float>(M_PI) / 180.0f;
+  const float el_max =
+    (static_cast<float>(n_scan_ - 1) * static_cast<float>(ang_res_y_) -
+    static_cast<float>(ang_bottom_)) * static_cast<float>(M_PI) / 180.0f;
+  std::uniform_real_distribution<float> el_dist(el_min, std::max(el_min + 0.01f, el_max));
+  std::uniform_real_distribution<float> t_dist(0.0f, dt_span);
+  std::uniform_int_distribution<int> ring_dist(0, std::max(0, n_scan_ - 1));
+
+  auto emitBatch = [&](size_t count, float r_min, float r_max) {
+    if (count == 0) {
+      return;
+    }
+    std::uniform_real_distribution<float> r_dist(r_min, r_max);
+    pc.points.reserve(pc.points.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+      const float r = r_dist(rng_);
+      const float az = az_dist(rng_);
+      const float el = el_dist(rng_);
+      const float ce = std::cos(el);
+      Eigen::Vector3f p(r * ce * std::cos(az), r * ce * std::sin(az), r * std::sin(el));
+      if (sensor_tf != nullptr) {
+        p = (*sensor_tf) * p;
+      }
+      PointXYZIRT pt;
+      pt.x = p.x();
+      pt.y = p.y();
+      pt.z = p.z();
+      pt.intensity = 0.0f;
+      pt.ring = static_cast<uint16_t>(ring_dist(rng_));
+      pt.time = t_dist(rng_);
+      pc.points.push_back(pt);
+    }
+  };
+  emitBatch(
+    n_dome, static_cast<float>(sim_dome_ghost_min_r_), static_cast<float>(sim_dome_ghost_max_r_));
+  emitBatch(
+    n_stray, static_cast<float>(sim_stray_outlier_min_r_),
+    static_cast<float>(sim_stray_outlier_max_r_));
+}
+
 void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::SharedPtr pc_msg)
 {
+  if (sim_extra_drop_prob_ > 0.0) {
+    std::lock_guard<std::mutex> lk(rng_mtx_);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (u(rng_) < sim_extra_drop_prob_) {
+      return;
+    }
+  }
   pcl::PointCloud<PointXYZIRT>::Ptr converted_pc(new pcl::PointCloud<PointXYZIRT>());
   const size_t n_pts = static_cast<size_t>(pc_msg->width) * static_cast<size_t>(pc_msg->height);
   converted_pc->points.reserve(n_pts);
@@ -123,14 +294,37 @@ void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::
   const float ang_bottom_f = static_cast<float>(ang_bottom_);
   const float inv_ang_res_y = 1.0f / static_cast<float>(ang_res_y_);
 
-  const auto & rot = tf_primary_from_extra_.linear();
-  const auto & tr = tf_primary_from_extra_.translation();
+  Eigen::Affine3f effective_tf = tf_primary_from_extra_;
+  if (std::abs(sim_extra_time_skew_sec_) > 1e-6) {
+    Eigen::Vector3f omega = Eigen::Vector3f::Zero();
+    bool have_omega = false;
+    {
+      std::lock_guard<std::mutex> lk(sync_mtx_);
+      omega = latest_imu_omega_;
+      have_omega = has_imu_omega_;
+    }
+    if (have_omega) {
+      const Eigen::Vector3f dtheta = -omega * static_cast<float>(sim_extra_time_skew_sec_);
+      const float angle = dtheta.norm();
+      if (angle > 1e-6f) {
+        Eigen::Affine3f skew_tf = Eigen::Affine3f::Identity();
+        skew_tf.linear() = Eigen::AngleAxisf(angle, dtheta / angle).toRotationMatrix();
+        effective_tf = skew_tf * effective_tf;
+      }
+    }
+  }
+
+  const auto & rot = effective_tf.linear();
+  const auto & tr = effective_tf.translation();
   const float r00 = rot(0, 0), r01 = rot(0, 1), r02 = rot(0, 2), tx = tr.x();
   const float r10 = rot(1, 0), r11 = rot(1, 1), r12 = rot(1, 2), ty = tr.y();
   const float r20 = rot(2, 0), r21 = rot(2, 1), r22 = rot(2, 2), tz = tr.z();
 
   auto pushPoint = [&](float ox, float oy, float oz, int col_id) {
     if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) {
+      return;
+    }
+    if (!applyRangeNoiseAndDropout(ox, oy, oz)) {
       return;
     }
     // Compute ring in the secondary sensor's native frame BEFORE applying extrinsic tilt,
@@ -178,6 +372,9 @@ void PointCloudConverter::extraLidarHandle(const sensor_msgs::msg::PointCloud2::
       }
       pushPoint(old_point.x, old_point.y, old_point.z, cur_col);
     }
+  }
+  if (sim_degradation_active_) {
+    injectSyntheticOutliers(*converted_pc, converted_pc->points.size(), &effective_tf, 0.1f);
   }
 
   pcl::PointCloud<PointXYZIRT>::Ptr merged_pc;
@@ -253,6 +450,9 @@ void PointCloudConverter::lidarHandle(const sensor_msgs::msg::PointCloud2::Share
     if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) {
       return;
     }
+    if (!applyRangeNoiseAndDropout(ox, oy, oz)) {
+      return;
+    }
     const float vertical_angle = std::atan2(oz, std::sqrt(ox * ox + oy * oy)) * kRadToDeg;
     const int row_id = static_cast<int>((vertical_angle + ang_bottom_f) * inv_ang_res_y);
     if (row_id < 0 || row_id >= n_scan_) {
@@ -295,6 +495,9 @@ void PointCloudConverter::lidarHandle(const sensor_msgs::msg::PointCloud2::Share
       }
       pushPoint(old_point.x, old_point.y, old_point.z, cur_col);
     }
+  }
+  if (sim_degradation_active_) {
+    injectSyntheticOutliers(*converted_pc, converted_pc->points.size(), nullptr, 0.1f);
   }
 
   if (extra_pcd_topic_.empty()) {

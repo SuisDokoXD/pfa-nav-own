@@ -90,6 +90,73 @@
         <always_on>1</always_on>
         <update_rate>200</update_rate>
         <visualize>false</visualize>
+        <!-- Realistic Livox Mid-360 ICM-40609-D IMU noise + RoboMaster turret/chassis vibration -->
+        <imu>
+          <angular_velocity>
+            <x>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.004</stddev>
+                <bias_mean>0.008</bias_mean>
+                <bias_stddev>0.003</bias_stddev>
+                <dynamic_bias_stddev>0.0004</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </x>
+            <y>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.004</stddev>
+                <bias_mean>0.006</bias_mean>
+                <bias_stddev>0.003</bias_stddev>
+                <dynamic_bias_stddev>0.0004</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </y>
+            <z>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.004</stddev>
+                <bias_mean>0.010</bias_mean>
+                <bias_stddev>0.003</bias_stddev>
+                <dynamic_bias_stddev>0.0004</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.08</stddev>
+                <bias_mean>0.10</bias_mean>
+                <bias_stddev>0.04</bias_stddev>
+                <dynamic_bias_stddev>0.01</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </x>
+            <y>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.08</stddev>
+                <bias_mean>0.08</bias_mean>
+                <bias_stddev>0.04</bias_stddev>
+                <dynamic_bias_stddev>0.01</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </y>
+            <z>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.08</stddev>
+                <bias_mean>0.12</bias_mean>
+                <bias_stddev>0.04</bias_stddev>
+                <dynamic_bias_stddev>0.01</dynamic_bias_stddev>
+                <dynamic_bias_correlation_time>100.0</dynamic_bias_correlation_time>
+              </noise>
+            </z>
+          </linear_acceleration>
+        </imu>
       </sensor>
 
       <sensor name="${sensor_prefix}lidar" type="gpu_lidar">
@@ -119,7 +186,7 @@
           <noise>
             <type>gaussian</type>
             <mean>0.0</mean>
-            <stddev>0.01</stddev>
+            <stddev>0.015</stddev>
           </noise>
           <!-- Exclude GUI-only visuals (visibility_flags=1) so the robot's own opaque STL LiDAR
                housing and protective cage do not block gpu_lidar rays at r < range.min (0.10 m). -->

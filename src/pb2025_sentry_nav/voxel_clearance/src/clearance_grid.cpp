@@ -289,7 +289,9 @@ ClearanceGrid::Column * ClearanceGrid::findColumn(int world_ix, int world_iy)
     static_cast<const ClearanceGrid *>(this)->findColumn(world_ix, world_iy));
 }
 
-void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double stamp_sec)
+void ClearanceGrid::insertPoints(
+  const std::vector<Point3D> & points, double stamp_sec,
+  const std::vector<Point3D> * sensor_origins)
 {
   if (frozen_ || !pose_initialized_) {
     return;
@@ -300,6 +302,10 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
     params_.self_filter_max_z_margin;
   const double self_min_z = base_z_ + params_.self_filter_min_z;
   const double skirt_r2 = 0.38 * 0.38;
+  const double sensor_blind_r2 =
+    (params_.sensor_blind_radius > 0.0 && sensor_origins != nullptr && !sensor_origins->empty())
+    ? (params_.sensor_blind_radius * params_.sensor_blind_radius)
+    : -1.0;
   const bool neg_dis_ratio = (params_.dis_ratio_z < 0.0);
 
   for (const auto & p : points) {
@@ -327,6 +333,21 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
     }
     if (r2 <= skirt_r2 && rel_z >= 0.045 && rel_z <= 0.135) {
       continue;
+    }
+    if (sensor_blind_r2 > 0.0) {
+      bool in_sensor_blind = false;
+      for (const auto & s : *sensor_origins) {
+        const double sdx = p.x - s.x;
+        const double sdy = p.y - s.y;
+        const double sdz = p.z - s.z;
+        if (sdx * sdx + sdy * sdy + sdz * sdz <= sensor_blind_r2) {
+          in_sensor_blind = true;
+          break;
+        }
+      }
+      if (in_sensor_blind) {
+        continue;
+      }
     }
 
     // Slope-aware vertical crop relative to chassis base_z (skip sqrt when inside [min_rel_z, max_rel_z])
@@ -369,6 +390,9 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
       if (p.z > it->max_z) {
         it->max_z = p.z;
       }
+      if (stamp_sec < it->first_stamp) {
+        it->first_stamp = stamp_sec;
+      }
       if (stamp_sec > it->last_stamp) {
         it->last_stamp = stamp_sec;
       }
@@ -380,6 +404,7 @@ void ClearanceGrid::insertPoints(const std::vector<Point3D> & points, double sta
       bin.sum_y = p.y;
       bin.min_z = p.z;
       bin.max_z = p.z;
+      bin.first_stamp = stamp_sec;
       bin.last_stamp = stamp_sec;
       bins.insert(it, bin);
     }
@@ -488,6 +513,34 @@ void ClearanceGrid::classify(
           ++tw;
         }
         bins.resize(tw);
+      }
+
+      // Fast-decay vertically isolated single-hit outlier bins (flying pixels / specular stray
+      // hits) so 1-shot noise expires before temporal confirmation, while multi-hit bins and
+      // vertically clustered walls/curbs/vehicles retain the full decay_time.
+      if (params_.single_hit_decay_time > 0.0 && !bins.empty()) {
+        size_t sw = 0;
+        double orig_prev_max_z = -std::numeric_limits<double>::infinity();
+        for (size_t sr = 0; sr < bins.size(); ++sr) {
+          const ZBin cur = bins[sr];
+          const bool has_prev =
+            (sr > 0) && ((cur.min_z - orig_prev_max_z) <= params_.cluster_z_gap);
+          const bool has_next =
+            (sr + 1 < bins.size()) && ((bins[sr + 1].min_z - cur.max_z) <= params_.cluster_z_gap);
+          orig_prev_max_z = cur.max_z;
+          const double age = now_sec - cur.last_stamp;
+          const bool single_scan_hit =
+            (cur.count == 1U) ||
+            (cur.count == 2U && (cur.last_stamp - cur.first_stamp) < 0.05);
+          if (single_scan_hit && !has_prev && !has_next && age > params_.single_hit_decay_time) {
+            continue;
+          }
+          if (sw != sr) {
+            bins[sw] = cur;
+          }
+          ++sw;
+        }
+        bins.resize(sw);
       }
     }
 
