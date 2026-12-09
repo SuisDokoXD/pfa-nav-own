@@ -103,6 +103,7 @@ def generate_launch_description():
     voxel_clearance_dir = get_package_share_directory("voxel_clearance")
     tunnel_align_dir = get_package_share_directory("tunnel_align")
     gimbal_bridge_dir = get_package_share_directory("gimbal_bridge")
+    loop_closure_dir = get_package_share_directory("loop_closure_3d")
     launch_dir = os.path.join(bringup_dir, "launch")
     src_bringup_dir = _src_bringup_dir(bringup_dir)
     src_map_reality_dir = os.path.join(src_bringup_dir, "map", "reality")
@@ -126,11 +127,13 @@ def generate_launch_description():
         "tunnel_align_nav2_override_file"
     )
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
+    tunnel_mask_yaml = LaunchConfiguration("tunnel_mask_yaml")
     use_gimbal_bridge = LaunchConfiguration("use_gimbal_bridge")
     gimbal_port = LaunchConfiguration("gimbal_port")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
     use_respawn = LaunchConfiguration("use_respawn")
+    log_level = LaunchConfiguration("log_level")
     rviz_config_file = LaunchConfiguration("rviz_config_file")
     rviz_fixed_frame = LaunchConfiguration("rviz_fixed_frame")
     use_robot_state_pub = LaunchConfiguration("use_robot_state_pub")
@@ -141,6 +144,12 @@ def generate_launch_description():
     auto_save_map_intervals = LaunchConfiguration("auto_save_map_intervals")
     auto_save_pcd = LaunchConfiguration("auto_save_pcd")
     auto_save_pcd_interval = LaunchConfiguration("auto_save_pcd_interval")
+    use_isam2_loop_closure = LaunchConfiguration("use_isam2_loop_closure")
+    isam2_publish_tf = LaunchConfiguration("isam2_publish_tf")
+    isam2_params_file = LaunchConfiguration("isam2_params_file")
+    isam2_output_pcd = LaunchConfiguration("isam2_output_pcd")
+    isam2_open_loop_pcd = LaunchConfiguration("isam2_open_loop_pcd")
+    isam2_trajectory_dump = LaunchConfiguration("isam2_trajectory_dump")
 
     # Declare the launch arguments
     declare_namespace_cmd = DeclareLaunchArgument(
@@ -221,6 +230,12 @@ def generate_launch_description():
         description="Whether to respawn if a node crashes. Applied when composition is disabled.",
     )
 
+    declare_log_level_cmd = DeclareLaunchArgument(
+        "log_level",
+        default_value="info",
+        description="log level",
+    )
+
     declare_use_robot_state_pub_cmd = DeclareLaunchArgument(
         "use_robot_state_pub",
         default_value="False",
@@ -282,6 +297,40 @@ def generate_launch_description():
         "auto_save_pcd_interval",
         default_value="300",
         description="Number of LiDAR frames between point_lio accumulated PCD snapshots.",
+    )
+
+    default_isam2_pcd = os.path.normpath(
+        os.path.join(src_bringup_dir, "..", "point_lio", "PCD", "scans_isam2.pcd")
+    )
+    declare_use_isam2_loop_closure_cmd = DeclareLaunchArgument(
+        "use_isam2_loop_closure",
+        default_value="False",
+        description="Run background GTSAM iSAM2 3D loop closure node during SLAM to export scans_isam2.pcd.",
+    )
+    declare_isam2_publish_tf_cmd = DeclareLaunchArgument(
+        "isam2_publish_tf",
+        default_value="False",
+        description="Stage 3: publish slew-limited 2D map->odom TF & async re-rasterized 2D /map from loop_closure_3d.",
+    )
+    declare_isam2_params_file_cmd = DeclareLaunchArgument(
+        "isam2_params_file",
+        default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
+        description="Full path to loop_closure_3d YAML parameter file.",
+    )
+    declare_isam2_output_pcd_cmd = DeclareLaunchArgument(
+        "isam2_output_pcd",
+        default_value=default_isam2_pcd,
+        description="Destination path for iSAM2 closed-loop 3D PCD export.",
+    )
+    declare_isam2_open_loop_pcd_cmd = DeclareLaunchArgument(
+        "isam2_open_loop_pcd",
+        default_value="",
+        description="Optional destination path for unoptimized open-loop keyframe PCD export.",
+    )
+    declare_isam2_trajectory_dump_cmd = DeclareLaunchArgument(
+        "isam2_trajectory_dump",
+        default_value="",
+        description="Optional CSV path dumping open-loop vs iSAM2-optimized keyframe poses.",
     )
 
     declare_use_voxel_clearance_cmd = DeclareLaunchArgument(
@@ -366,6 +415,12 @@ def generate_launch_description():
         description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
     )
 
+    declare_tunnel_mask_yaml_cmd = DeclareLaunchArgument(
+        "tunnel_mask_yaml",
+        default_value="",
+        description="Optional painted tunnel mask YAML for prior-map mode (auto-discovers <map_stem>_tunnel_mask.yaml if empty).",
+    )
+
     declare_use_gimbal_bridge_cmd = DeclareLaunchArgument(
         "use_gimbal_bridge",
         default_value="False",
@@ -445,14 +500,22 @@ def generate_launch_description():
             "use_sim_cboard_emulator": "False",
             "tunnel_align_params_file": tunnel_align_params_file,
             "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
+            "tunnel_mask_yaml": tunnel_mask_yaml,
             "autostart": autostart,
             "use_composition": use_composition,
             "use_respawn": use_respawn,
+            "log_level": log_level,
             "auto_save_map": auto_save_map,
             "auto_save_map_dir": auto_save_map_dir,
             "auto_save_map_intervals": auto_save_map_intervals,
             "auto_save_pcd": auto_save_pcd,
             "auto_save_pcd_interval": auto_save_pcd_interval,
+            "use_isam2_loop_closure": use_isam2_loop_closure,
+            "isam2_publish_tf": isam2_publish_tf,
+            "isam2_params_file": isam2_params_file,
+            "isam2_output_pcd": isam2_output_pcd,
+            "isam2_open_loop_pcd": isam2_open_loop_pcd,
+            "isam2_trajectory_dump": isam2_trajectory_dump,
         }.items(),
     )
 
@@ -497,11 +560,18 @@ def generate_launch_description():
     ld.add_action(declare_use_livox_driver_cmd)
     ld.add_action(declare_use_rviz_cmd)
     ld.add_action(declare_use_respawn_cmd)
+    ld.add_action(declare_log_level_cmd)
     ld.add_action(declare_auto_save_map_cmd)
     ld.add_action(declare_auto_save_map_dir_cmd)
     ld.add_action(declare_auto_save_map_intervals_cmd)
     ld.add_action(declare_auto_save_pcd_cmd)
     ld.add_action(declare_auto_save_pcd_interval_cmd)
+    ld.add_action(declare_use_isam2_loop_closure_cmd)
+    ld.add_action(declare_isam2_publish_tf_cmd)
+    ld.add_action(declare_isam2_params_file_cmd)
+    ld.add_action(declare_isam2_output_pcd_cmd)
+    ld.add_action(declare_isam2_open_loop_pcd_cmd)
+    ld.add_action(declare_isam2_trajectory_dump_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
     ld.add_action(declare_use_lifter_pose_tf_cmd)
@@ -509,6 +579,7 @@ def generate_launch_description():
     ld.add_action(declare_use_tunnel_align_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_tunnel_mask_yaml_cmd)
     ld.add_action(declare_use_gimbal_bridge_cmd)
     ld.add_action(declare_gimbal_port_cmd)
 

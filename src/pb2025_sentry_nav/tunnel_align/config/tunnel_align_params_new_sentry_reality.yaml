@@ -23,6 +23,7 @@ tunnel_align_supervisor:
     status_topic: "tunnel_align_status"
     marker_topic: "tunnel_align_markers"
     low_clearance_map_topic: "low_clearance_map"
+    tunnel_mask_topic: "tunnel_mask_map"
     tunnel_ahead_hint_topic: "tunnel_ahead_hint"
     cross_tunnel_action_name: "cross_tunnel"
 
@@ -44,6 +45,15 @@ tunnel_align_supervisor:
     # keeps TOP on tall narrow passages; raises back to TOP only after clearing overhead + spin box.
     enable_lifter_control: true
     lifter_lower_only_on_low_clearance: true
+    stop_for_mid_traverse_raise: true
+    # Under realistic dual Mid-360 mechanical self-occlusion, TOP-height scans can misclassify
+    # 0.253-0.259 m beams as medium-low (>= 0.274 m). Always lower to BOTTOM first and
+    # proactively lift to MIDDLE only on verified steep ramp crests.
+    conservative_lower_posture: true
+    enable_tunnel_memory: false
+    # In prior-map mode (when tunnel_mask_map is loaded), restrict triggers to painted tunnels;
+    # in Match 1 SLAM mode (no tunnel_mask_map published), automatically falls back to live 3D voxel detection.
+    trigger_only_on_tunnel_mask: true
     lifter_timeout_sec: 4.5
     raise_clearance_radius_m: 0.32
 
@@ -59,10 +69,12 @@ tunnel_align_supervisor:
     # High-efficiency centered straight traversal
     traverse_speed: 1.25
     traverse_accel_time_sec: 0.25
-    lateral_kp: 3.2
+    lateral_kp: 3.6
+    lateral_kd: 0.30
+    lateral_max_decel: 1.8
     max_lateral_speed: 0.60
-    min_entry_lateral_speed: 0.35
-    entry_centering_timeout_sec: 1.0
+    min_entry_lateral_speed: 0.22
+    entry_centering_timeout_sec: 0.85
     lateral_ema_alpha: 0.55
     lateral_deadband_m: 0.002
     lateral_entry_tol_m: 0.028
@@ -77,9 +89,9 @@ tunnel_align_supervisor:
     wall_cloud_use_z_band: true
     wall_z_min_rel: 0.08
     wall_z_max_rel: 0.23
-    lidar_z_offset: 0.3048
-    lidar_z_offset_high: 0.3048
-    lidar_z_offset_low: 0.2136
+    lidar_z_offset: 0.3003
+    lidar_z_offset_high: 0.3003
+    lidar_z_offset_low: 0.2181
     wall_cloud_decay_sec: 3.0
     front_obstacle_decay_sec: 0.5
     wall_voxel_size: 0.02
@@ -91,18 +103,21 @@ tunnel_align_supervisor:
     enable_doorway_approach: true
     doorway_stage_dist_m: 0.65
     approach_speed: 1.00
+    approach_kp: 2.8
+    approach_kd: 0.25
+    approach_max_decel: 1.6
     approach_timeout_sec: 8.0
-    approach_settle_wait_sec: 0.15
+    approach_settle_wait_sec: 0.08
     discovery_roi_max_x: 5.0
 
     # Nav2 BT auto-trigger along /plan: conservative thresholds so open ramps & wide corridors
     # NEVER stop chassis spin, while genuine 0.795 m / low-beam tunnels trigger reliably!
     auto_trigger_min_lookahead_m: 0.25
     auto_trigger_max_lookahead_m: 2.10
-    auto_trigger_sample_step_m: 0.12
+    auto_trigger_sample_step_m: 0.08
     auto_trigger_min_remaining_m: 0.55
     auto_trigger_max_width_m: 0.86
-    auto_trigger_min_lc_hits: 3
+    auto_trigger_min_lc_hits: 2
     auto_trigger_confirm_ticks: 4
     post_crossing_cooldown_sec: 1.2
     blocked_abort_sec: 2.5
@@ -113,39 +128,42 @@ tunnel_align_supervisor:
     # Parallel-wall corridor estimator sized for 0.795 m competition tunnels & 0.886 m dumbbell tunnels
     roi_min_x: -0.7
     roi_max_x: 3.5
+    # After clearing the low beam (PAST_BEAM), restrict bilateral wall check to flanking walls
+    # within [-0.55, +1.05] m so distant highland curbs/ramps 1.5-3.5 m ahead never prevent exit.
+    post_beam_exit_roi_max_x: 1.05
     min_half_width: 0.05
-    max_half_width: 1.25
+    max_half_width: 0.95
     min_corridor_width: 0.68
-    max_corridor_width: 1.55
+    max_corridor_width: 1.12
     slice_length: 0.18
-    wall_inlier_band: 0.24
+    wall_inlier_band: 0.25
     min_slices_per_side: 3
     max_heading_correction_deg: 40.0
-    min_elongation_ratio: 2.2
+    min_elongation_ratio: 2.8
     min_wall_length: 0.42
     min_bilateral_overlap: 0.35
-    max_side_rms: 0.09
+    max_side_rms: 0.08
     max_side_angle_diff_deg: 16.0
-    interior_margin_m: 0.11
+    interior_margin_m: 0.10
     max_interior_block_points: 5
 
     # Doorway-gap detector parameters
-    doorway_min_wall_dist: 0.30
-    doorway_max_wall_dist: 4.80
+    doorway_min_wall_dist: 0.45
+    doorway_max_wall_dist: 5.20
     doorway_wall_band_m: 0.14
-    doorway_min_flank_length: 0.25
+    doorway_min_flank_length: 0.35
     doorway_min_flank_points: 4
-    doorway_depth_min_behind: 0.22
-    doorway_depth_max_behind: 2.80
-    doorway_min_depth_span: 0.30
+    doorway_depth_min_behind: 0.25
+    doorway_depth_max_behind: 3.00
+    doorway_min_depth_span: 0.35
     doorway_min_depth_points: 4
 
     # Safety envelopes sized to dongbu 0.625x0.625m chassis (0.360 m spin radius)
     front_obstacle_min_x: 0.34
     front_obstacle_check_dist: 0.65
-    front_obstacle_half_width: 0.26
+    front_obstacle_half_width: 0.21
     front_obstacle_min_points: 3
     spin_clear_half_length: 0.42
     spin_clear_half_width: 0.40
-    spin_clear_min_points: 2
+    spin_clear_min_points: 3
     imu_offset_filter_alpha: 0.2

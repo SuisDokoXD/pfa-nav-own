@@ -47,6 +47,13 @@ point_lio:
       scan_line: 4
       timestamp_unit: 3                                 # 3-nanosecond for Livox CustomMsg
       blind: 0.45
+      # Shared gimbal_yaw-axis wheel/leg cylinder self-filter (handles BOTTOM extended omni-wheels
+      # seen by the rear-left 30-deg tilted Mid-360 at r=0.45..0.565 m from livox_horizontal_link).
+      # Matches new_sentry_robot.sdf.xmacro mount; re-measure center_xy if real bracket differs.
+      self_filter_cyl_radius: 0.365
+      self_filter_cyl_center_xy: [-0.0768, 0.1900]
+      self_filter_cyl_z_min: -0.190
+      self_filter_cyl_z_max: -0.030
 
     mapping:
       imu_en: True
@@ -56,16 +63,21 @@ point_lio:
       satu_acc: 4.0                                     # Mid-360 IMU acceleration saturation (in g)
       satu_gyro: 35.0                                   # Mid-360 IMU gyro saturation (rad/s)
       acc_norm: 1.0                                     # Real Mid-360 IMU outputs acceleration in g (scaled by G_m_s2 / acc_norm -> m/s^2)
-      lidar_meas_cov: 0.01
-      acc_cov_output: 500.0
-      gyr_cov_output: 1000.0
+      lidar_meas_cov: 0.001                             # Full plane-constraint stiffness so floor locks Z during lifts/ramps
+      acc_cov_output: 120.0                             # Moderated vs 500 to smooth lift-stop Z spikes without losing agility
+      gyr_cov_output: 250.0
       b_acc_cov: 0.0001
       b_gyr_cov: 0.0001
       imu_meas_acc_cov: 0.1
       imu_meas_omg_cov: 0.1
-      gyr_cov_input: 0.1
+      gyr_cov_input: 0.01
       acc_cov_input: 0.1
-      plane_thr: 0.1
+      plane_thr: 0.08                                   # Tighter planarity rejects ramp-crest / doorway crease planes
+      max_plane_search_dist: 1.0                        # Reject sparse neighbor planes spanning > 1.0 m across gaps
+      plane_huber_thresh: 0.0                           # Disabled: capping residual >8cm weakens floor arrest during rapid lift strokes
+      nhc_vz_sigma: 0.08                                # Body-frame NHC-Z: (R^T * v_world).z ~= 0 (exact on flat & 30-deg ramps)
+      nhc_vz_lift_sigma: 0.25                           # Relaxed during physical 4-bar lifter stroke (~0.125 m/s real vz)
+      nhc_max_body_vz: 0.35                             # Physical wheeled-chassis ceiling (0.45 during lift) stops Z free-fall
       match_s: 81.0
       ivox_grid_resolution: 0.5
       # Horizontal upright livox_horizontal_link (0 deg tilt, Z-up): gravity = [0, 0, -9.81] m/s^2
@@ -90,6 +102,31 @@ point_lio:
       pcd_save_en: False
       interval: -1
       max_saved_files: 20
+
+    dynamic_filter:
+      enable: True                                      # Layer 2: mapless 3D rolling free-space visibility dynamic robot filter
+      voxel_size_m: 0.20
+      min_rel_z_m: -0.18
+      max_rel_z_m: 0.85
+      ekf_skip_min_rel_z_m: -0.08                       # Protect low floor/ramp Z-constraining planes from EKF skip
+      ray_min_start_range_m: 0.85
+      ray_end_margin_m: 0.40
+      max_ray_range_m: 8.5
+      min_free_hits: 3
+      occ_guard_sec: 1.5
+      free_ttl_sec: 4.0
+      dynamic_hold_sec: 10.0
+      static_wall_lock_hits: 3
+      min_cluster_points: 2
+      max_cluster_xy_extent_m: 2.2
+      max_dynamic_ratio: 0.45
+      min_static_points: 80
+      lifter_state_topic: "lifter_state"
+      lift_settle_sec: 0.15
+      z_jump_reset_thresh_m: 0.12                       # Reset ever_free on abrupt non-lift vertical drift
+      z_jump_settle_frames: 5
+      max_tilt_deg: 6.0                                 # Pause free promotion & EKF skip on steep ramps
+      max_non_lift_vz_m_s: 0.60
 
 loam_interface:
   ros__parameters:
@@ -173,11 +210,34 @@ small_gicp_relocalization:
     use_sim_time: false
     num_threads: 4
     num_neighbors: 20
+    max_iterations: 20
     global_leaf_size: 0.1
-    registered_leaf_size: 0.05
-    max_dist_sq: 3.0
+    registered_leaf_size: 0.12
+    max_dist_sq: 1.0
+    warmup_max_dist_sq: 2.5
+    freeze_during_lift: True
+    lift_settle_sec: 0.15
+    use_isam2_smoother: True
+    smoother_lag_sec: 5.0
+    smoother_max_z_innovation_m: 1.50
+    smoother_degenerate_trans_eig_ratio: 0.04
+    scan_topic: "registered_scan_static"
+    # Layer 1: prior-map residual + cluster dynamic robot rejection (catches moving AND parked robots)
+    dynamic_filter_enable: True
+    dynamic_dist_thresh_m: 0.35
+    dynamic_min_rel_z_m: -0.35
+    dynamic_max_rel_z_m: 1.00
+    dynamic_cluster_cell_m: 0.20
+    dynamic_min_cluster_points: 3
+    dynamic_max_cluster_diameter_m: 2.5
+    dynamic_cluster_xy_margin_m: 0.15
+    dynamic_ground_protect_z_m: 0.12
+    dynamic_max_dynamic_ratio: 0.45
+    dynamic_min_static_points: 120
     map_frame: "map"
     odom_frame: "odom"
+    odom_topic: "lidar_odometry"
+    lifter_state_topic: "lifter_state"
     base_frame: "base_footprint"
     robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"
@@ -406,12 +466,12 @@ local_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: 0.0
+        origin_z: -1.20
         unknown_threshold: 5
-        z_resolution: 0.05
+        z_resolution: 0.20
         z_voxels: 16
-        min_obstacle_height: 0.0
-        max_obstacle_height: 2.0
+        min_obstacle_height: -1.5
+        max_obstacle_height: 2.5
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
         observation_sources: terrain_map
@@ -419,8 +479,8 @@ local_costmap:
           data_type: PointCloud2
           topic: <robot_namespace>/terrain_map
           sensor_frame: livox_horizontal_link
-          min_obstacle_height: 0.0
-          max_obstacle_height: 2.0
+          min_obstacle_height: -1.5
+          max_obstacle_height: 2.5
           obstacle_max_range: 5.0
           obstacle_min_range: 0.2
       static_layer:
@@ -440,7 +500,10 @@ global_costmap:
       publish_frequency: 2.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
-      robot_radius: 0.36
+      # 0.27 m topological planning radius keeps genuine 0.795 m doorways open in SmacPlanner2D
+      # even under realistic dual-Mid360 range noise + extrinsic/time-skew wall smear (~8-9 cm/side);
+      # local_costmap stays strictly at 0.36 m (0.31 m with tunnel override) for spinning-corner safety.
+      robot_radius: 0.27
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
@@ -452,21 +515,22 @@ global_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: 0.0
+        origin_z: -1.20
         unknown_threshold: 5
-        z_resolution: 0.05
+        z_resolution: 0.20
         z_voxels: 16
-        min_obstacle_height: 0.0
-        max_obstacle_height: 2.0
+        min_obstacle_height: -1.5
+        max_obstacle_height: 2.5
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
+        clear_negative_intensity: true
         observation_sources: terrain_map_ext
         terrain_map_ext:
           data_type: PointCloud2
           topic: <robot_namespace>/terrain_map_ext
           sensor_frame: livox_horizontal_link
-          min_obstacle_height: 0.0
-          max_obstacle_height: 2.0
+          min_obstacle_height: -1.5
+          max_obstacle_height: 2.5
           obstacle_max_range: 10.0
           obstacle_min_range: 0.2
       static_layer:
