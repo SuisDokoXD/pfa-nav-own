@@ -26,11 +26,12 @@ match_ops/
 
 ## 按阶段照敲（4 步完成全赛程切换）
 
-### 阶段 1：第 1 场（无图边打边建图）
+### 阶段 1：第 1 场（无图边打边建图，默认不过洞求稳）
 发车前务必在启动区**紧贴固定直角边摆正车体**（误差 `< 5 cm / 2°`），保证建出的图横平竖直、后续 `init_pose=[0,0,0]` 秒锁。
+本阶段默认 `USE_TUNNEL_ALIGN=False`（低矮洞口自动标为障碍绕行、0 误进过洞风险、建图更直；若确需第 1 场开实时过洞，可手动加 `USE_TUNNEL_ALIGN=True`）。
 
 ```bash
-# 终端 1：启动无图边打边建图（自动每 30~60 s 存图，覆盖完整 7 分钟，日志落盘 log/match_logs/）
+# 终端 1：启动无图边打边建图（默认不过洞，自动每 30~60 s 存图，覆盖完整 7 分钟，日志落盘 log/match_logs/）
 ./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
 
 # 终端 2（强烈建议开）：掉电安全 mcap 兜底录包（断电不丢数据，赛后可离线重炼地图）
@@ -74,5 +75,9 @@ match_ops/
 
 ---
 
-## 上实车前的最后待办提醒
-- [rm_navigation_reality_launch.py](../src/pb2025_sentry_nav/pb2025_nav_bringup/launch/rm_navigation_reality_launch.py) 与 `config/reality/*` 尚未同步本轮仿真验证过的抗噪参数及 `tunnel_mask_publisher_node` 接线（当前按保护红线保持原样），首次上实车前记得统一同步一次。
+## 上实车首次试跑核对项
+- 实车核心参数与 launch 透传（`tunnel_mask_yaml`、动态车过滤、NHC-Z、双雷达光学罩盲区、保守先降底、iSAM2 重定位滑窗）已完成同步；
+- 上车首测仅需结合实车硬件核对 3 项物理量：
+  1. 双雷达外参重合度（`mid360_new_sentry_dual.json`）与 `point_lio.preprocess.self_filter_cyl_center_xy`；
+  2. 抬升 TOP / BOTTOM 时主雷达光心离地高度（`lidar_z_offset_high/low`）；
+  3. 首次假洞试跑可先将 `velocity_smoother.max_velocity` 临时限至 `[1.0, 1.0, 1.5]` 测稳后再放开。

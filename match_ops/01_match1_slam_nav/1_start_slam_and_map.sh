@@ -3,12 +3,14 @@ set -Eeuo pipefail
 
 # 阶段 1（第 1 场无图边打边建图）：
 #   - 启动新四轮抬升双 Mid-360 哨兵（new_sentry_robot）无图 SLAM 导航
+#   - 默认关闭过洞接管（USE_TUNNEL_ALIGN=False）：低矮洞口自动标为障碍绕行，0 误触且建图更稳更直
 #   - 自动每 30~60 s 定时保存 2D 地图到 pb2025_nav_bringup/map/reality/auto_map_*.{yaml,pgm}
 #   - 自动周期性保存 Point-LIO 3D 静态点云到 point_lio/PCD/scans*.pcd
 #   - 默认同步将完整终端日志写入 log/match_logs/ 便于赛后排错
 #
 # 用法：
 #   ./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
+#   USE_TUNNEL_ALIGN=True ./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
 #   USE_RVIZ=True ./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
 #   ./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh --dry-run
 
@@ -25,6 +27,7 @@ usage() {
 
 阶段 1（第 1 场）：无图边打边建图（new_sentry_robot）。
 自动开启 SLAM_MODE=True、AUTO_SAVE_MAP=True、AUTO_SAVE_PCD=True，并覆盖完整 7 分钟比赛定时存图。
+默认关闭过洞状态机（USE_TUNNEL_ALIGN=False），低矮洞口自动绕行、专注开阔区稳健作战与高质建图。
 
 选项:
   --no-log    不额外保存终端 tee 日志到 log/match_logs/
@@ -32,6 +35,7 @@ usage() {
   -h, --help  显示帮助
 
 常用环境变量:
+  USE_TUNNEL_ALIGN=False|True    是否在第 1 场无图模式开启实时过洞（默认 False，求稳防误触）
   USE_RVIZ=True|False            是否打开 RViz（默认 False）
   USE_GIMBAL_BRIDGE=True|False   是否连下位机串口（默认 True）
   GIMBAL_PORT=/dev/ttyACM0       下位机串口路径
@@ -50,6 +54,7 @@ while (($# > 0)); do
 done
 
 export SLAM_MODE="True"
+export USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-False}"
 export AUTO_SAVE_MAP="${AUTO_SAVE_MAP:-True}"
 export AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-True}"
 MAP_INTERVALS="${AUTO_SAVE_MAP_INTERVALS:-30,60,90,120,150,180,210,240,270,300,360,420}"
@@ -62,7 +67,7 @@ cmd=(
 
 echo "================================================================"
 echo "[阶段 1] 第 1 场：无图边打边建图 (new_sentry_robot)"
-echo "  SLAM_MODE=$SLAM_MODE  AUTO_SAVE_MAP=$AUTO_SAVE_MAP  AUTO_SAVE_PCD=$AUTO_SAVE_PCD"
+echo "  SLAM_MODE=$SLAM_MODE  USE_TUNNEL_ALIGN=$USE_TUNNEL_ALIGN  AUTO_SAVE_MAP=$AUTO_SAVE_MAP  AUTO_SAVE_PCD=$AUTO_SAVE_PCD"
 echo "  定时存图节点: ${MAP_INTERVALS} s"
 echo "  建议同时在另一终端运行: ./match_ops/01_match1_slam_nav/2_record_backup_bag.sh"
 echo "================================================================"
