@@ -14,7 +14,7 @@
 
 #include "loam_interface/loam_interface.hpp"
 
-#include "pcl_ros/transforms.hpp"
+#include "loam_interface/fast_cloud_transform.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace loam_interface
@@ -73,40 +73,42 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
 
 void LoamInterfaceNode::pointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
 {
-  if (!base_frame_to_lidar_initialized_) {
+  if (!base_frame_to_lidar_initialized_ || !pcd_pub_ || pcd_pub_->get_subscription_count() == 0) {
     return;
   }
   // NOTE: Input point cloud message is based on the `lidar_odom`
-  // Here we transform it to the REAL `odom` frame
-  auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
-  pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
-  pcd_pub_->publish(*out);
+  // Here we transform it to the REAL `odom` frame and publish via unique_ptr for zero-copy IPC.
+  auto out = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  fastTransformPointCloud2(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
+  pcd_pub_->publish(std::move(out));
 }
 
 void LoamInterfaceNode::staticPointCloudCallback(
   const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
 {
-  if (!base_frame_to_lidar_initialized_ || !static_pcd_pub_ ||
-      static_pcd_pub_->get_subscription_count() == 0)
+  if (
+    !base_frame_to_lidar_initialized_ || !static_pcd_pub_ ||
+    static_pcd_pub_->get_subscription_count() == 0)
   {
     return;
   }
-  auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
-  pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
-  static_pcd_pub_->publish(*out);
+  auto out = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  fastTransformPointCloud2(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
+  static_pcd_pub_->publish(std::move(out));
 }
 
 void LoamInterfaceNode::dynamicPointCloudCallback(
   const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
 {
-  if (!base_frame_to_lidar_initialized_ || !dynamic_pcd_pub_ ||
-      dynamic_pcd_pub_->get_subscription_count() == 0)
+  if (
+    !base_frame_to_lidar_initialized_ || !dynamic_pcd_pub_ ||
+    dynamic_pcd_pub_->get_subscription_count() == 0)
   {
     return;
   }
-  auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
-  pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
-  dynamic_pcd_pub_->publish(*out);
+  auto out = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  fastTransformPointCloud2(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
+  dynamic_pcd_pub_->publish(std::move(out));
 }
 
 void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
@@ -141,18 +143,18 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
   tf2::fromMsg(msg->pose.pose, tf_lidar_odom_to_lidar);
   tf2::Transform tf_odom_to_lidar = tf_odom_to_lidar_odom_ * tf_lidar_odom_to_lidar;
 
-  nav_msgs::msg::Odometry out;
-  out.header.stamp = msg->header.stamp;
-  out.header.frame_id = odom_frame_;
-  out.child_frame_id = lidar_frame_;
+  auto out = std::make_unique<nav_msgs::msg::Odometry>();
+  out->header.stamp = msg->header.stamp;
+  out->header.frame_id = odom_frame_;
+  out->child_frame_id = lidar_frame_;
 
   const auto & origin = tf_odom_to_lidar.getOrigin();
-  out.pose.pose.position.x = origin.x();
-  out.pose.pose.position.y = origin.y();
-  out.pose.pose.position.z = origin.z();
-  out.pose.pose.orientation = tf2::toMsg(tf_odom_to_lidar.getRotation());
+  out->pose.pose.position.x = origin.x();
+  out->pose.pose.position.y = origin.y();
+  out->pose.pose.position.z = origin.z();
+  out->pose.pose.orientation = tf2::toMsg(tf_odom_to_lidar.getRotation());
 
-  odom_pub_->publish(out);
+  odom_pub_->publish(std::move(out));
 
   // // Publish TF: odom -> base_footprint
   // geometry_msgs::msg::TransformStamped tf_msg;

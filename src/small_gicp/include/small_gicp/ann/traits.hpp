@@ -56,6 +56,35 @@ size_t nearest_neighbor_search(const T& tree, const Eigen::Vector4d& point, size
   return Traits<T>::knn_search(tree, point, 1, k_index, k_sq_dist);
 }
 
+template <typename T>
+struct has_nearest_neighbor_search_bounded {
+  template <typename U, int = (&Traits<U>::nearest_neighbor_search_bounded, 0)>
+  static std::true_type test(U*);
+  static std::false_type test(...);
+
+  static constexpr bool value = decltype(test((T*)nullptr))::value;
+};
+
+template <typename T, std::enable_if_t<has_nearest_neighbor_search_bounded<T>::value, bool> = true>
+size_t nearest_neighbor_search_bounded(
+  const T& tree,
+  const Eigen::Vector4d& point,
+  double max_sq_dist,
+  size_t* k_index,
+  double* k_sq_dist) {
+  return Traits<T>::nearest_neighbor_search_bounded(tree, point, max_sq_dist, k_index, k_sq_dist);
+}
+
+template <typename T, std::enable_if_t<!has_nearest_neighbor_search_bounded<T>::value, bool> = true>
+size_t nearest_neighbor_search_bounded(
+  const T& tree,
+  const Eigen::Vector4d& point,
+  double /*max_sq_dist*/,
+  size_t* k_index,
+  double* k_sq_dist) {
+  return nearest_neighbor_search(tree, point, k_index, k_sq_dist);
+}
+
 }  // namespace traits
 
 }  // namespace small_gicp

@@ -27,6 +27,9 @@
 #include "gtsam/slam/BetweenFactor.h"
 #include "gtsam/slam/PriorFactor.h"
 #include "gtsam_unstable/nonlinear/IncrementalFixedLagSmoother.h"
+#ifdef PFA_HAVE_TBB_GLOBAL_CONTROL
+#include <oneapi/tbb/global_control.h>
+#endif
 
 namespace small_gicp_relocalization
 {
@@ -81,7 +84,17 @@ const char * priorStatusToString(PriorStatus status)
   return "UNKNOWN";
 }
 
-LocalizationSmoother::LocalizationSmoother(const SmootherParams & params) : params_(params) {}
+LocalizationSmoother::LocalizationSmoother(const SmootherParams & params) : params_(params)
+{
+#ifdef PFA_HAVE_TBB_GLOBAL_CONTROL
+  // GTSAM's 5 s fixed-lag iSAM2 graph has ~10 Pose3 nodes (< 0.3 ms/step).
+  // Cap TBB's global arena to 1 thread so it does not spawn nproc (~16-18) idle worker
+  // threads inside nav2_container that compete with OpenMP/Point-LIO/vision.
+  static const oneapi::tbb::global_control kTbbSingleThreadLimit(
+    oneapi::tbb::global_control::max_allowed_parallelism, 1);
+  (void)kTbbSingleThreadLimit;
+#endif
+}
 
 LocalizationSmoother::~LocalizationSmoother() = default;
 

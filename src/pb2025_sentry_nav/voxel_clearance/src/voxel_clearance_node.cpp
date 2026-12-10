@@ -28,6 +28,7 @@
 #include "pcl/point_types.h"
 #include "pcl_conversions/pcl_conversions.h"
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp_components/register_node_macro.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2/LinearMath/Transform.h"
@@ -107,14 +108,11 @@ inline void finalizeXYZIMsg(
 class VoxelClearanceNode : public rclcpp::Node
 {
 public:
-  VoxelClearanceNode()
-  : Node("voxel_clearance")
+  explicit VoxelClearanceNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : Node("voxel_clearance", options)
   {
     declareAndLoadParameters();
     grid_.setParams(params_);
-    initXYZIHeader(local_msg_);
-    initXYZIHeader(ext_msg_);
-    initXYZIHeader(wall_msg_);
     pts_buf_.reserve(24576);
     cells_buf_.reserve(8192);
 
@@ -142,6 +140,10 @@ public:
       lifter_state_topic_, 10,
       std::bind(&VoxelClearanceNode::lifterStateCallback, this, std::placeholders::_1));
     if (!tunnel_mask_topic_.empty()) {
+      // ROS 2 Humble forbids intra-process comms on TRANSIENT_LOCAL subscriptions; disable it
+      // specifically on this latched static mask while keeping VOLATILE pointclouds zero-copy.
+      rclcpp::SubscriptionOptions mask_sub_opts;
+      mask_sub_opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
       sub_tunnel_mask_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
         tunnel_mask_topic_, rclcpp::QoS(1).transient_local().reliable(),
         [this](const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg) {
@@ -155,7 +157,8 @@ public:
             "Received static tunnel_mask_map (%ux%u res=%.3fm frame=%s)",
             tunnel_mask_.info.width, tunnel_mask_.info.height,
             tunnel_mask_.info.resolution, tunnel_mask_.header.frame_id.c_str());
-        });
+        },
+        mask_sub_opts);
     }
 
     for (const auto & topic : extra_cloud_topics_) {
@@ -206,6 +209,9 @@ private:
     extra_cloud_max_wait_sec_ = declare_parameter<double>("extra_cloud_max_wait_sec", 0.35);
 
     publish_rate_hz_ = declare_parameter<double>("publish_rate_hz", 10.0);
+    low_clearance_map_rate_hz_ = declare_parameter<double>("low_clearance_map_rate_hz", 10.0);
+    publish_free_cells_local_ = declare_parameter<bool>("publish_free_cells_local", false);
+    publish_free_cells_ext_ = declare_parameter<bool>("publish_free_cells_ext", false);
     local_radius_ = declare_parameter<double>("local_radius", 5.0);
     ext_radius_ = declare_parameter<double>("ext_radius", 10.0);
     project_output_z_ = declare_parameter<bool>("project_output_z", true);
@@ -963,17 +969,25 @@ private:
     const bool want_lc_map = (pub_low_clearance_map_->get_subscription_count() > 0);
     const bool want_markers = publish_markers_ && (pub_markers_->get_subscription_count() > 0);
 
-    local_msg_.data.clear();
-    ext_msg_.data.clear();
-    wall_msg_.data.clear();
+    sensor_msgs::msg::PointCloud2::UniquePtr local_msg;
+    sensor_msgs::msg::PointCloud2::UniquePtr ext_msg;
+    sensor_msgs::msg::PointCloud2::UniquePtr wall_msg;
     if (want_local) {
-      local_msg_.data.reserve(cells.size() * 16U);
+      local_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+      initXYZIHeader(*local_msg);
+      local_msg->data.reserve(
+        publish_free_cells_local_ ? (cells.size() * 16U) : ((cells.size() / 4U + 32U) * 16U));
     }
     if (want_ext) {
-      ext_msg_.data.reserve(cells.size() * 24U);
+      ext_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+      initXYZIHeader(*ext_msg);
+      ext_msg->data.reserve(
+        publish_free_cells_ext_ ? (cells.size() * 24U) : ((cells.size() / 3U + 64U) * 16U));
     }
     if (want_wall) {
-      wall_msg_.data.reserve((cells.size() / 4U + 16U) * 16U);
+      wall_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+      initXYZIHeader(*wall_msg);
+      wall_msg->data.reserve((cells.size() / 4U + 16U) * 16U);
     }
 
     const double local_r_sq = local_radius_ * local_radius_;
@@ -985,9 +999,13 @@ private:
     const bool expand_2x2 = (xy_res >= 0.08);
     static constexpr double kOff[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
     size_t ext_obstacle_count = 0;
+    size_t lc_cell_count = 0;
 
-    if (!published_first_obstacles_ || want_local || want_ext || want_wall) {
+    if (!published_first_obstacles_ || want_local || want_ext || want_wall || want_lc_map) {
       for (const auto & c : cells) {
+        if (c.classification == CellClass::LOW_CLEARANCE) {
+          ++lc_cell_count;
+        }
         const double dx = c.x - robot_x;
         const double dy = c.y - robot_y;
         const double r_sq = dx * dx + dy * dy;
@@ -1017,20 +1035,32 @@ private:
               const float px = static_cast<float>(c.x + o[0] * sub);
               const float py = static_cast<float>(c.y + o[1] * sub);
               if (want_ext) {
-                appendXYZI(ext_msg_.data, px, py, pz, pint);
+                appendXYZI(ext_msg->data, px, py, pz, pint);
               }
               if (in_local) {
-                appendXYZI(local_msg_.data, px, py, pz, pint);
+                appendXYZI(local_msg->data, px, py, pz, pint);
               }
             }
-          } else {
+          } else if (is_obstacle || is_passable_low_clearance) {
             const float px = static_cast<float>(c.x);
             const float py = static_cast<float>(c.y);
             if (want_ext) {
-              appendXYZI(ext_msg_.data, px, py, pz, pint);
+              appendXYZI(ext_msg->data, px, py, pz, pint);
             }
             if (in_local) {
-              appendXYZI(local_msg_.data, px, py, pz, pint);
+              appendXYZI(local_msg->data, px, py, pz, pint);
+            }
+          } else {
+            // Plain FREE ground cells (intensity == 0.0) are immediately rejected by
+            // IntensityVoxelLayer & pointcloud_to_laserscan; omit them unless explicitly enabled
+            // (e.g. loop_closure_3d) to slash terrain_map payload and costmap iteration by ~80%.
+            const float px = static_cast<float>(c.x);
+            const float py = static_cast<float>(c.y);
+            if (want_ext && publish_free_cells_ext_) {
+              appendXYZI(ext_msg->data, px, py, pz, pint);
+            }
+            if (in_local && publish_free_cells_local_) {
+              appendXYZI(local_msg->data, px, py, pz, pint);
             }
           }
         }
@@ -1039,7 +1069,7 @@ private:
         // (intensity 2.0 = fresh live hit <= 0.40s for front_blocked; 1.0 = decaying wall support).
         if (want_wall && c.classification == CellClass::HARD_OBSTACLE && r_sq <= 36.0) {
           appendXYZI(
-            wall_msg_.data, static_cast<float>(c.x), static_cast<float>(c.y), proj_z_f,
+            wall_msg->data, static_cast<float>(c.x), static_cast<float>(c.y), proj_z_f,
             c.is_live ? 2.0F : 1.0F);
         }
       }
@@ -1055,57 +1085,65 @@ private:
       published_first_obstacles_ = true;
     }
 
-    if (want_local) {
-      finalizeXYZIMsg(local_msg_, stamp, odom_frame_);
-      pub_terrain_local_->publish(local_msg_);
+    if (want_local && local_msg) {
+      finalizeXYZIMsg(*local_msg, stamp, odom_frame_);
+      pub_terrain_local_->publish(std::move(local_msg));
     }
 
-    if (want_ext) {
-      finalizeXYZIMsg(ext_msg_, stamp, odom_frame_);
-      pub_terrain_ext_->publish(ext_msg_);
+    if (want_ext && ext_msg) {
+      finalizeXYZIMsg(*ext_msg, stamp, odom_frame_);
+      pub_terrain_ext_->publish(std::move(ext_msg));
     }
 
-    if (want_wall) {
-      finalizeXYZIMsg(wall_msg_, stamp, odom_frame_);
-      pub_wall_cloud_->publish(wall_msg_);
+    if (want_wall && wall_msg) {
+      finalizeXYZIMsg(*wall_msg, stamp, odom_frame_);
+      pub_wall_cloud_->publish(std::move(wall_msg));
     }
 
-    // Publish 2D low_clearance_map OccupancyGrid for downstream lifter supervisor
+    // Publish 2D low_clearance_map OccupancyGrid (throttled to low_clearance_map_rate_hz_,
+    // but flushed immediately whenever LOW_CLEARANCE cell count changes so tunnel detection has 0 lag).
     if (want_lc_map) {
-      lc_map_.header.stamp = stamp;
-      lc_map_.header.frame_id = odom_frame_;
-      lc_map_.info.resolution = static_cast<float>(xy_res);
-      lc_map_.info.width = static_cast<uint32_t>(grid_width);
-      lc_map_.info.height = static_cast<uint32_t>(grid_width);
-      const int min_ix = center_ix - half_width;
-      const int min_iy = center_iy - half_width;
-      lc_map_.info.origin.position.x = static_cast<double>(min_ix) * xy_res;
-      lc_map_.info.origin.position.y = static_cast<double>(min_iy) * xy_res;
-      lc_map_.info.origin.position.z = 0.0;
-      lc_map_.info.origin.orientation.w = 1.0;
-      const size_t map_cells = static_cast<size_t>(grid_width * grid_width);
-      if (lc_map_.data.size() != map_cells) {
-        lc_map_.data.resize(map_cells);
-      }
-      std::fill(lc_map_.data.begin(), lc_map_.data.end(), static_cast<int8_t>(-1));
+      const double lc_min_period =
+        (low_clearance_map_rate_hz_ > 0.0) ? (1.0 / low_clearance_map_rate_hz_) : 0.0;
+      const bool lc_changed = (!has_published_lc_map_) || (lc_cell_count != last_lc_cell_count_);
+      const bool lc_due = (lc_min_period <= 0.0) || ((now_sec - last_lc_pub_sec_) >= lc_min_period);
+      if (lc_changed || lc_due) {
+        auto lc_map = std::make_unique<nav_msgs::msg::OccupancyGrid>();
+        lc_map->header.stamp = stamp;
+        lc_map->header.frame_id = odom_frame_;
+        lc_map->info.resolution = static_cast<float>(xy_res);
+        lc_map->info.width = static_cast<uint32_t>(grid_width);
+        lc_map->info.height = static_cast<uint32_t>(grid_width);
+        const int min_ix = center_ix - half_width;
+        const int min_iy = center_iy - half_width;
+        lc_map->info.origin.position.x = static_cast<double>(min_ix) * xy_res;
+        lc_map->info.origin.position.y = static_cast<double>(min_iy) * xy_res;
+        lc_map->info.origin.position.z = 0.0;
+        lc_map->info.origin.orientation.w = 1.0;
+        const size_t map_cells = static_cast<size_t>(grid_width * grid_width);
+        lc_map->data.assign(map_cells, static_cast<int8_t>(-1));
 
-      for (const auto & c : cells) {
-        const int gx = c.world_ix - min_ix;
-        const int gy = c.world_iy - min_iy;
-        if (gx < 0 || gx >= grid_width || gy < 0 || gy >= grid_width) {
-          continue;
+        for (const auto & c : cells) {
+          const int gx = c.world_ix - min_ix;
+          const int gy = c.world_iy - min_iy;
+          if (gx < 0 || gx >= grid_width || gy < 0 || gy >= grid_width) {
+            continue;
+          }
+          const size_t idx = static_cast<size_t>(gy * grid_width + gx);
+          if (c.classification == CellClass::LOW_CLEARANCE) {
+            // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
+            //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin)
+            //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
+            lc_map->data[idx] = (c.clearance_m >= h_req_mid) ? 60 : 100;
+          } else {
+            lc_map->data[idx] = 0;
+          }
         }
-        const size_t idx = static_cast<size_t>(gy * grid_width + gx);
-        if (c.classification == CellClass::LOW_CLEARANCE) {
-          // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
-          //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin)
-          //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
-          lc_map_.data[idx] = (c.clearance_m >= h_req_mid) ? 60 : 100;
-        } else {
-          lc_map_.data[idx] = 0;
-        }
+        pub_low_clearance_map_->publish(std::move(lc_map));
+        has_published_lc_map_ = true;
+        last_lc_cell_count_ = lc_cell_count;
+        last_lc_pub_sec_ = now_sec;
       }
-      pub_low_clearance_map_->publish(lc_map_);
     }
 
     // Publish true-3D color-coded RViz markers when subscribed
@@ -1168,10 +1206,6 @@ private:
   ClearanceGrid grid_;
   std::vector<Point3D> pts_buf_;
   std::vector<ClassifiedCell> cells_buf_;
-  sensor_msgs::msg::PointCloud2 local_msg_;
-  sensor_msgs::msg::PointCloud2 ext_msg_;
-  sensor_msgs::msg::PointCloud2 wall_msg_;
-  nav_msgs::msg::OccupancyGrid lc_map_;
 
   std::string odom_topic_;
   std::string scan_topic_;
@@ -1200,6 +1234,12 @@ private:
   std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> pending_extra_clouds_;
 
   double publish_rate_hz_ = 10.0;
+  double low_clearance_map_rate_hz_ = 10.0;
+  bool publish_free_cells_local_ = false;
+  bool publish_free_cells_ext_ = false;
+  bool has_published_lc_map_ = false;
+  size_t last_lc_cell_count_ = 0;
+  double last_lc_pub_sec_ = -1e9;
   double local_radius_ = 5.0;
   double ext_radius_ = 10.0;
   bool project_output_z_ = true;
@@ -1257,10 +1297,4 @@ private:
 
 }  // namespace voxel_clearance
 
-int main(int argc, char ** argv)
-{
-  rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<voxel_clearance::VoxelClearanceNode>());
-  rclcpp::shutdown();
-  return 0;
-}
+RCLCPP_COMPONENTS_REGISTER_NODE(voxel_clearance::VoxelClearanceNode)

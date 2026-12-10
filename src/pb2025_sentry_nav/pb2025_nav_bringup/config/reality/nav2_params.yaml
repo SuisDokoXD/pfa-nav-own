@@ -73,7 +73,7 @@ point_lio:
                      0.0, 0.0, 1.0 ]
 
     odometry:
-      publish_odometry_without_downsample: True
+      publish_odometry_without_downsample: False
 
     publish:
       path_en: False                                    # False: close the path output
@@ -171,6 +171,8 @@ small_gicp_relocalization:
     num_neighbors: 20
     global_leaf_size: 0.1
     registered_leaf_size: 0.05
+    max_accumulated_points: 12000
+    stationary_register_period_sec: 1.0
     max_dist_sq: 3.0
     map_frame: "map"
     odom_frame: "odom"
@@ -280,7 +282,7 @@ bt_navigator:
     global_frame: map
     robot_base_frame: gimbal_yaw_fake
     odom_topic: odometry
-    bt_loop_duration: 10
+    bt_loop_duration: 20
     default_server_timeout: 100
     wait_for_service_timeout: 1000
     default_nav_to_pose_bt_xml: $(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml
@@ -392,7 +394,7 @@ local_costmap:
     ros__parameters:
       use_sim_time: true
       update_frequency: 10.0
-      publish_frequency: 5.0
+      publish_frequency: 2.0
       global_frame: odom
       robot_base_frame: gimbal_yaw_fake
       rolling_window: true
@@ -410,9 +412,9 @@ local_costmap:
         combination_method: 1
         mark_threshold: 0
         origin_z: 0.0
-        unknown_threshold: 5
-        z_resolution: 0.05
-        z_voxels: 16
+        unknown_threshold: 1
+        z_resolution: 1.0
+        z_voxels: 2
         min_obstacle_height: 0.0
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1
@@ -442,7 +444,7 @@ global_costmap:
     ros__parameters:
       use_sim_time: true
       update_frequency: 5.0
-      publish_frequency: 2.0
+      publish_frequency: 1.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
       robot_radius: 0.3
@@ -458,9 +460,9 @@ global_costmap:
         combination_method: 1
         mark_threshold: 0
         origin_z: 0.0
-        unknown_threshold: 5
-        z_resolution: 0.05
-        z_voxels: 16
+        unknown_threshold: 1
+        z_resolution: 1.0
+        z_voxels: 2
         min_obstacle_height: 0.0
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1
@@ -511,9 +513,9 @@ planner_server:
       allow_unknown: true                 # 允许在未知空间中行驶
       downsample_costmap: false           # 是否对地图进行下采样
       downsampling_factor: 1              # 代价地图层分辨率的倍数 (e.g. 2 on a 5cm costmap would be 10cm)
-      max_iterations: 1000000             # 搜索的最大总迭代次数（如果无法到达），设置为-1以禁用
+      max_iterations: 1000000             # 搜索的最大总迭代次数（由 max_planning_time 封顶耗时）
       max_on_approach_iterations: 1000    # 一旦在容差范围内，尝试到达目标的最大迭代次数
-      max_planning_time: 3.5              # 规划、平滑和上采样的最大时间（秒）。将根据规划后的剩余时间缩放最大平滑和上采样时间。
+      max_planning_time: 1.0              # 规划、平滑和上采样的最大时间（秒）。将根据规划后的剩余时间缩放最大平滑和上采样时间。
       cost_travel_multiplier: 2.0         # For 2D: 应用于搜索的代价乘数，以避开高代价区域。较大的值将更精确地放置在通道的中心（如果存在非"FREE"代价势场），但计算时间稍长。为了优化速度，1.0是合理的值。合理的折衷值是2.0。0.0的值有效地禁用避开障碍物的功能，像一个简单的二进制搜索A*。
       motion_model_for_search: "DUBIN"    # For Hybrid Dubin, Redds-Shepp
       angle_quantization_bins: 64         # For Hybrid nodes: 搜索的角度桶数，对于2D节点必须为1（无角度搜索）
@@ -531,10 +533,10 @@ planner_server:
       allow_reverse_expansion: False      # For Lattice node: 是否在前向原语或反向扩展状态格子图中扩展，将使每一步的分支因子加倍。
       smooth_path: True                   # For Lattice/Hybrid nodes: 是否平滑路径，对于2D节点始终为 true。
       smoother:
-        max_iterations: 1000
+        max_iterations: 200
         w_smooth: 0.3
         w_data: 0.2
-        tolerance: 1.0e-10
+        tolerance: 1.0e-4
         do_refinement: true
 
 smoother_server:

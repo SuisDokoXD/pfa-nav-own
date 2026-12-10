@@ -34,6 +34,7 @@
 #include "small_gicp/registration/registration.hpp"
 #include "small_gicp_relocalization/localization_smoother.hpp"
 #include "small_gicp_relocalization/prior_map_dynamic_filter.hpp"
+#include "small_gicp_relocalization/registration_throttle.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -76,6 +77,7 @@ private:
   bool publish_2d_tf_;
   bool use_isam2_smoother_;
   int max_accumulated_points_;
+  RegistrationThrottleParams throttle_params_;
   std::vector<double> init_pose_;
   std::vector<double> old_lidar_pose_;
 
@@ -109,6 +111,12 @@ private:
   bool smoother_reset_pending_;
   Eigen::Isometry3d result_t_;
   Eigen::Isometry3d previous_result_t_;
+
+  bool has_last_reg_state_ = false;
+  bool last_reg_converged_ = false;
+  double last_reg_wall_sec_ = 0.0;
+  Eigen::Isometry3d last_reg_odom_body_ = Eigen::Isometry3d::Identity();
+  std::size_t reg_skipped_throttle_ = 0;
 
   SmootherParams smoother_params_;
   std::unique_ptr<LocalizationSmoother> smoother_;

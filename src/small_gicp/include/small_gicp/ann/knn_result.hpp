@@ -19,7 +19,8 @@ public:
   }
 
 public:
-  double epsilon = 0.0;  ///< Early termination threshold
+  double epsilon = 0.0;                                       ///< Early termination threshold
+  double max_sq_dist = std::numeric_limits<double>::max();    ///< Optional upper bound for branch pruning
 };
 
 /// @brief Identity transform (alternative to std::identity in C++20).
@@ -38,7 +39,12 @@ public:
   /// @param indices        Buffer to store indices (must be larger than k=max(N, num_neighbors))
   /// @param distances      Buffer to store distances (must be larger than k=max(N, num_neighbors))
   /// @param num_neighbors  Number of neighbors to search (must be -1 for static case N > 0)
-  explicit KnnResult(size_t* indices, double* distances, int num_neighbors = -1, const IndexTransform& index_transform = identity_transform())
+  explicit KnnResult(
+    size_t* indices,
+    double* distances,
+    int num_neighbors = -1,
+    const IndexTransform& index_transform = identity_transform(),
+    double max_sq_dist = std::numeric_limits<double>::max())
   : index_transform(index_transform),
     capacity(num_neighbors),
     num_found_neighbors(0),
@@ -57,7 +63,7 @@ public:
     }
 
     std::fill(this->indices, this->indices + buffer_size(), INVALID);
-    std::fill(this->distances, this->distances + buffer_size(), std::numeric_limits<double>::max());
+    std::fill(this->distances, this->distances + buffer_size(), max_sq_dist);
   }
 
   /// @brief  Buffer size (i.e., Maximum number of neighbors)

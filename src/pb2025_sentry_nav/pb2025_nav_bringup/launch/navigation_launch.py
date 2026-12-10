@@ -17,11 +17,17 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import LoadComposableNodes, Node
 from launch_ros.descriptions import ComposableNode, ParameterFile
+from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
 
@@ -37,6 +43,9 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
+    voxel_publish_free_cells_ext = LaunchConfiguration("voxel_publish_free_cells_ext")
+    enable_smoother = LaunchConfiguration("enable_smoother")
+    enable_waypoint_follower = LaunchConfiguration("enable_waypoint_follower")
     use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
     lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
@@ -51,16 +60,6 @@ def generate_launch_description():
     container_name_full = (namespace, "/", container_name)
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
-
-    lifecycle_nodes = [
-        "controller_server",
-        "smoother_server",
-        "planner_server",
-        "behavior_server",
-        "bt_navigator",
-        "waypoint_follower",
-        "velocity_smoother",
-    ]
 
     # Create our own temporary YAML files that include substitutions
     param_substitutions = {"use_sim_time": use_sim_time, "autostart": autostart}
@@ -183,6 +182,24 @@ def generate_launch_description():
         description="Full path to the voxel_clearance parameters YAML file.",
     )
 
+    declare_voxel_publish_free_cells_ext_cmd = DeclareLaunchArgument(
+        "voxel_publish_free_cells_ext",
+        default_value="False",
+        description="Include FREE ground cells on terrain_map_ext (needed only for loop_closure_3d).",
+    )
+
+    declare_enable_smoother_cmd = DeclareLaunchArgument(
+        "enable_smoother",
+        default_value="False",
+        description="Launch optional nav2 smoother_server (disabled by default to save CPU/RAM).",
+    )
+
+    declare_enable_waypoint_follower_cmd = DeclareLaunchArgument(
+        "enable_waypoint_follower",
+        default_value="False",
+        description="Launch optional nav2 waypoint_follower (disabled by default to save CPU/RAM).",
+    )
+
     declare_use_lifter_pose_tf_cmd = DeclareLaunchArgument(
         "use_lifter_pose_tf",
         default_value="False",
@@ -253,6 +270,9 @@ def generate_launch_description():
         parameters=[configured_params],
     )
 
+    # Keep voxel_clearance in its own process so its high-bandwidth raw LiDAR subscription
+    # (velodyne_points ~550 KB @ 10 Hz) gets an isolated FastDDS DomainParticipant instead of
+    # contending with nav2_container's shared socket/SHM receiver thread.
     start_voxel_clearance_cmd = Node(
         condition=IfCondition(use_voxel_clearance),
         package="voxel_clearance",
@@ -265,7 +285,12 @@ def generate_launch_description():
         parameters=[
             configured_voxel_params,
             configured_nav2_tunnel_override,
-            {"use_sim_time": use_sim_time},
+            {
+                "use_sim_time": use_sim_time,
+                "publish_free_cells_ext": ParameterValue(
+                    voxel_publish_free_cells_ext, value_type=bool
+                ),
+            },
         ],
     )
 
@@ -314,121 +339,147 @@ def generate_launch_description():
         parameters=[configured_tunnel_align_params, {"use_sim_time": use_sim_time}],
     )
 
-    load_nodes = GroupAction(
-        condition=IfCondition(PythonExpression(["not ", use_composition])),
-        actions=[
-            Node(
-                package="fake_vel_transform",
-                executable="fake_vel_transform_node",
-                name="fake_vel_transform",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_controller",
-                executable="controller_server",
-                name="controller_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params, configured_nav2_tunnel_override],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[("cmd_vel", "cmd_vel_controller")],
-            ),
-            Node(
-                package="nav2_smoother",
-                executable="smoother_server",
-                name="smoother_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_planner",
-                executable="planner_server",
-                name="planner_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params, configured_nav2_tunnel_override],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_behaviors",
-                executable="behavior_server",
-                name="behavior_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_bt_navigator",
-                executable="bt_navigator",
-                name="bt_navigator",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params, configured_nav2_tunnel_override],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
-            Node(
-                package="nav2_waypoint_follower",
-                executable="waypoint_follower",
-                name="waypoint_follower",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_velocity_smoother",
-                executable="velocity_smoother",
-                name="velocity_smoother",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params, configured_nav2_tunnel_override],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
-            Node(
-                package="nav2_lifecycle_manager",
-                executable="lifecycle_manager",
-                name="lifecycle_manager_navigation",
-                output="screen",
-                arguments=["--ros-args", "--log-level", log_level],
-                parameters=[
-                    {"use_sim_time": use_sim_time},
-                    {"autostart": autostart},
-                    {"node_names": lifecycle_nodes},
-                ],
-            ),
-        ],
-    )
+    def _build_nav_servers(context):
+        use_comp = IfCondition(use_composition).evaluate(context)
+        with_smoother = IfCondition(enable_smoother).evaluate(context)
+        with_waypoint = IfCondition(enable_waypoint_follower).evaluate(context)
 
-    load_composable_nodes = LoadComposableNodes(
-        condition=IfCondition(use_composition),
-        target_container=container_name_full,
-        composable_node_descriptions=[
+        active_lifecycle_nodes = [
+            "controller_server",
+            "planner_server",
+            "behavior_server",
+            "bt_navigator",
+            "velocity_smoother",
+        ]
+        if with_smoother:
+            active_lifecycle_nodes.insert(1, "smoother_server")
+        if with_waypoint:
+            active_lifecycle_nodes.insert(-1, "waypoint_follower")
+
+        if not use_comp:
+            actions = [
+                Node(
+                    package="fake_vel_transform",
+                    executable="fake_vel_transform_node",
+                    name="fake_vel_transform",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="nav2_controller",
+                    executable="controller_server",
+                    name="controller_server",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params, configured_nav2_tunnel_override],
+                    arguments=["--ros-args", "--log-level", log_level],
+                    remappings=[("cmd_vel", "cmd_vel_controller")],
+                ),
+            ]
+            if with_smoother:
+                actions.append(
+                    Node(
+                        package="nav2_smoother",
+                        executable="smoother_server",
+                        name="smoother_server",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params],
+                        arguments=["--ros-args", "--log-level", log_level],
+                    )
+                )
+            actions.extend(
+                [
+                    Node(
+                        package="nav2_planner",
+                        executable="planner_server",
+                        name="planner_server",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params, configured_nav2_tunnel_override],
+                        arguments=["--ros-args", "--log-level", log_level],
+                    ),
+                    Node(
+                        package="nav2_behaviors",
+                        executable="behavior_server",
+                        name="behavior_server",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params],
+                        arguments=["--ros-args", "--log-level", log_level],
+                        remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                    ),
+                    Node(
+                        package="nav2_bt_navigator",
+                        executable="bt_navigator",
+                        name="bt_navigator",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params, configured_nav2_tunnel_override],
+                        arguments=["--ros-args", "--log-level", log_level],
+                    ),
+                ]
+            )
+            if with_waypoint:
+                actions.append(
+                    Node(
+                        package="nav2_waypoint_follower",
+                        executable="waypoint_follower",
+                        name="waypoint_follower",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params],
+                        arguments=["--ros-args", "--log-level", log_level],
+                    )
+                )
+            actions.extend(
+                [
+                    Node(
+                        package="nav2_velocity_smoother",
+                        executable="velocity_smoother",
+                        name="velocity_smoother",
+                        output="screen",
+                        respawn=use_respawn,
+                        respawn_delay=2.0,
+                        parameters=[configured_params, configured_nav2_tunnel_override],
+                        arguments=["--ros-args", "--log-level", log_level],
+                        remappings=[
+                            ("cmd_vel", "cmd_vel_controller"),
+                            ("cmd_vel_smoothed", "cmd_vel_nav2_result"),
+                        ],
+                    ),
+                    Node(
+                        package="nav2_lifecycle_manager",
+                        executable="lifecycle_manager",
+                        name="lifecycle_manager_navigation",
+                        output="screen",
+                        arguments=["--ros-args", "--log-level", log_level],
+                        parameters=[
+                            {"use_sim_time": use_sim_time},
+                            {"autostart": autostart},
+                            {"node_names": active_lifecycle_nodes},
+                        ],
+                    ),
+                ]
+            )
+            return [GroupAction(actions=actions)]
+
+        composable_nodes = [
             ComposableNode(
                 package="fake_vel_transform",
                 plugin="fake_vel_transform::FakeVelTransform",
                 name="fake_vel_transform",
                 parameters=[configured_params],
+                extra_arguments=[{"use_intra_process_comms": True}],
             ),
             ComposableNode(
                 package="nav2_controller",
@@ -437,63 +488,82 @@ def generate_launch_description():
                 parameters=[configured_params, configured_nav2_tunnel_override],
                 remappings=[("cmd_vel", "cmd_vel_controller")],
             ),
-            ComposableNode(
-                package="nav2_smoother",
-                plugin="nav2_smoother::SmootherServer",
-                name="smoother_server",
-                parameters=[configured_params],
-            ),
-            ComposableNode(
-                package="nav2_planner",
-                plugin="nav2_planner::PlannerServer",
-                name="planner_server",
-                parameters=[configured_params, configured_nav2_tunnel_override],
-            ),
-            ComposableNode(
-                package="nav2_behaviors",
-                plugin="behavior_server::BehaviorServer",
-                name="behavior_server",
-                parameters=[configured_params],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
-            ComposableNode(
-                package="nav2_bt_navigator",
-                plugin="nav2_bt_navigator::BtNavigator",
-                name="bt_navigator",
-                parameters=[configured_params, configured_nav2_tunnel_override],
-            ),
-            ComposableNode(
-                package="nav2_waypoint_follower",
-                plugin="nav2_waypoint_follower::WaypointFollower",
-                name="waypoint_follower",
-                parameters=[configured_params],
-            ),
-            ComposableNode(
-                package="nav2_velocity_smoother",
-                plugin="nav2_velocity_smoother::VelocitySmoother",
-                name="velocity_smoother",
-                parameters=[configured_params, configured_nav2_tunnel_override],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
-            ComposableNode(
-                package="nav2_lifecycle_manager",
-                plugin="nav2_lifecycle_manager::LifecycleManager",
-                name="lifecycle_manager_navigation",
-                parameters=[
-                    {
-                        "use_sim_time": use_sim_time,
-                        "autostart": autostart,
-                        "node_names": lifecycle_nodes,
-                    }
-                ],
-            ),
-        ],
-    )
+        ]
+        if with_smoother:
+            composable_nodes.append(
+                ComposableNode(
+                    package="nav2_smoother",
+                    plugin="nav2_smoother::SmootherServer",
+                    name="smoother_server",
+                    parameters=[configured_params],
+                )
+            )
+        composable_nodes.extend(
+            [
+                ComposableNode(
+                    package="nav2_planner",
+                    plugin="nav2_planner::PlannerServer",
+                    name="planner_server",
+                    parameters=[configured_params, configured_nav2_tunnel_override],
+                ),
+                ComposableNode(
+                    package="nav2_behaviors",
+                    plugin="behavior_server::BehaviorServer",
+                    name="behavior_server",
+                    parameters=[configured_params],
+                    remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                ),
+                ComposableNode(
+                    package="nav2_bt_navigator",
+                    plugin="nav2_bt_navigator::BtNavigator",
+                    name="bt_navigator",
+                    parameters=[configured_params, configured_nav2_tunnel_override],
+                ),
+            ]
+        )
+        if with_waypoint:
+            composable_nodes.append(
+                ComposableNode(
+                    package="nav2_waypoint_follower",
+                    plugin="nav2_waypoint_follower::WaypointFollower",
+                    name="waypoint_follower",
+                    parameters=[configured_params],
+                )
+            )
+        composable_nodes.extend(
+            [
+                ComposableNode(
+                    package="nav2_velocity_smoother",
+                    plugin="nav2_velocity_smoother::VelocitySmoother",
+                    name="velocity_smoother",
+                    parameters=[configured_params, configured_nav2_tunnel_override],
+                    remappings=[
+                        ("cmd_vel", "cmd_vel_controller"),
+                        ("cmd_vel_smoothed", "cmd_vel_nav2_result"),
+                    ],
+                ),
+                ComposableNode(
+                    package="nav2_lifecycle_manager",
+                    plugin="nav2_lifecycle_manager::LifecycleManager",
+                    name="lifecycle_manager_navigation",
+                    parameters=[
+                        {
+                            "use_sim_time": use_sim_time,
+                            "autostart": autostart,
+                            "node_names": active_lifecycle_nodes,
+                        }
+                    ],
+                ),
+            ]
+        )
+        return [
+            LoadComposableNodes(
+                target_container=container_name_full,
+                composable_node_descriptions=composable_nodes,
+            )
+        ]
+
+    start_nav_servers_cmd = OpaqueFunction(function=_build_nav_servers)
 
     # Create the launch description and populate
     ld = LaunchDescription()
@@ -513,6 +583,9 @@ def generate_launch_description():
     ld.add_action(declare_log_level_cmd)
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
+    ld.add_action(declare_voxel_publish_free_cells_ext_cmd)
+    ld.add_action(declare_enable_smoother_cmd)
+    ld.add_action(declare_enable_waypoint_follower_cmd)
     ld.add_action(declare_use_lifter_pose_tf_cmd)
     ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
@@ -527,7 +600,6 @@ def generate_launch_description():
     ld.add_action(start_lifter_pose_tf_cmd)
     ld.add_action(start_tunnel_align_supervisor_cmd)
     ld.add_action(start_sim_cboard_emulator_cmd)
-    ld.add_action(load_nodes)
-    ld.add_action(load_composable_nodes)
+    ld.add_action(start_nav_servers_cmd)
 
     return ld

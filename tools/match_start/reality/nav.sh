@@ -22,9 +22,15 @@ GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
 AUTO_SAVE_MAP="${AUTO_SAVE_MAP:-False}"
 AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-False}"
 ROS_LOG_DIR="${ROS_LOG_DIR:-$WORKSPACE/log/ros}"
+NAV_CPU_AFFINITY="${NAV_CPU_AFFINITY:-}"
 
 # Keep Python bytecode caches out of the repository tree.
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${HOME:-/home/pfa}/.cache/pfa-pycache}"
+# Eliminate OpenMP busy-wait spinning on single-host NUC.
+# NOTE: Do NOT force ROS_LOCALHOST_ONLY=1 under ROS 2 Humble FastDDS — it disables SHM
+# transport and forces >212 KB BEST_EFFORT LiDAR clouds onto UDP loopback (causing silent drops).
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-0}"
 
 if [[ ! -f "$SETUP_FILE" || ! -s "$SETUP_FILE" ]]; then
   echo "ERROR: required workspace setup file is missing or empty: $SETUP_FILE" >&2
@@ -83,4 +89,9 @@ if [[ -n "$NAMESPACE" ]]; then
   launch_args+=("namespace:=$NAMESPACE")
 fi
 
+if [[ -n "$NAV_CPU_AFFINITY" ]]; then
+  echo "[pfa_navigation] CPU affinity: $NAV_CPU_AFFINITY (OMP_WAIT_POLICY=$OMP_WAIT_POLICY)"
+  exec taskset -c "$NAV_CPU_AFFINITY" ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${launch_args[@]}" "$@"
+fi
+echo "[pfa_navigation] OMP_WAIT_POLICY=$OMP_WAIT_POLICY GOMP_SPINCOUNT=$GOMP_SPINCOUNT"
 exec ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${launch_args[@]}" "$@"

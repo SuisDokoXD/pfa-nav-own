@@ -5,6 +5,16 @@ project(small_gicp_relocalization)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(PFA_ENABLE_AVX2 "Enable portable -mavx2 -mfma vectorization on x86_64" ON)
+set(PFA_AVX2_FLAGS "")
+if(PFA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mavx2 -mfma" COMPILER_SUPPORTS_AVX2_FMA)
+  if(COMPILER_SUPPORTS_AVX2_FMA)
+    set(PFA_AVX2_FLAGS -mavx2 -mfma)
+  endif()
+endif()
+
 ## By adding -Wall and -Werror, the compiler does not ignore warnings anymore,
 ## enforcing cleaner code.
 add_definitions(-Wall -Werror)
@@ -22,6 +32,7 @@ find_package(Eigen3 REQUIRED)
 find_package(small_gicp REQUIRED)
 find_package(GTSAM REQUIRED)
 find_package(GTSAM_UNSTABLE REQUIRED)
+find_package(TBB QUIET)
 ament_auto_find_build_dependencies()
 
 ###########
@@ -48,6 +59,10 @@ target_link_libraries(localization_smoother
     gtsam
     gtsam_unstable
 )
+if(TBB_FOUND)
+  target_compile_definitions(localization_smoother PRIVATE PFA_HAVE_TBB_GLOBAL_CONTROL)
+  target_link_libraries(localization_smoother PRIVATE TBB::tbb)
+endif()
 
 # Pure C++ prior-map residual dynamic filter (unit-testable without ROS)
 add_library(prior_map_dynamic_filter SHARED
@@ -69,10 +84,20 @@ target_link_libraries(prior_map_dynamic_filter
     OpenMP::OpenMP_CXX
     ${PCL_LIBRARIES}
 )
+if(PFA_AVX2_FLAGS)
+  target_compile_options(prior_map_dynamic_filter PRIVATE ${PFA_AVX2_FLAGS})
+  target_compile_definitions(prior_map_dynamic_filter PRIVATE
+    EIGEN_MAX_ALIGN_BYTES=16 EIGEN_MAX_STATIC_ALIGN_BYTES=16 EIGEN_MALLOC_ALREADY_ALIGNED=1)
+endif()
 
 ament_auto_add_library(${PROJECT_NAME} SHARED
   src/small_gicp_relocalization.cpp
 )
+if(PFA_AVX2_FLAGS)
+  target_compile_options(${PROJECT_NAME} PRIVATE ${PFA_AVX2_FLAGS})
+  target_compile_definitions(${PROJECT_NAME} PRIVATE
+    EIGEN_MAX_ALIGN_BYTES=16 EIGEN_MAX_STATIC_ALIGN_BYTES=16 EIGEN_MALLOC_ALREADY_ALIGNED=1)
+endif()
 target_include_directories(${PROJECT_NAME}
   SYSTEM PRIVATE
     ${GTSAM_INCLUDE_DIR}
@@ -125,6 +150,13 @@ if(BUILD_TESTING)
     SYSTEM PRIVATE
       ${EIGEN3_INCLUDE_DIRS}
       ${PCL_INCLUDE_DIRS}
+  )
+
+  ament_add_gtest(test_registration_throttle
+    test/test_registration_throttle.cpp
+  )
+  target_include_directories(test_registration_throttle PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
 
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")

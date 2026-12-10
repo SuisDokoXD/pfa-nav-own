@@ -133,6 +133,8 @@ def generate_launch_description():
     gimbal_port = LaunchConfiguration("gimbal_port")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
+    enable_smoother = LaunchConfiguration("enable_smoother")
+    enable_waypoint_follower = LaunchConfiguration("enable_waypoint_follower")
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
     rviz_config_file = LaunchConfiguration("rviz_config_file")
@@ -223,6 +225,18 @@ def generate_launch_description():
         "use_composition",
         default_value="True",
         description="Whether to use composed bringup",
+    )
+
+    declare_enable_smoother_cmd = DeclareLaunchArgument(
+        "enable_smoother",
+        default_value="False",
+        description="Launch optional nav2 smoother_server (disabled by default to save CPU/RAM).",
+    )
+
+    declare_enable_waypoint_follower_cmd = DeclareLaunchArgument(
+        "enable_waypoint_follower",
+        default_value="False",
+        description="Launch optional nav2 waypoint_follower (disabled by default to save CPU/RAM).",
     )
 
     declare_use_respawn_cmd = DeclareLaunchArgument(
@@ -517,6 +531,8 @@ def generate_launch_description():
             "tunnel_mask_yaml": tunnel_mask_yaml,
             "autostart": autostart,
             "use_composition": use_composition,
+            "enable_smoother": enable_smoother,
+            "enable_waypoint_follower": enable_waypoint_follower,
             "use_respawn": use_respawn,
             "log_level": log_level,
             "auto_save_map": auto_save_map,
@@ -556,6 +572,9 @@ def generate_launch_description():
 
     # PCL must resolve the system libusb, not the older copy bundled by MVS.
     ld.add_action(navigation_ld_library_path_envvar)
+    # Prevent OpenMP threads (small_gicp / point_lio) from busy-spinning between callbacks.
+    ld.add_action(SetEnvironmentVariable("OMP_WAIT_POLICY", "PASSIVE"))
+    ld.add_action(SetEnvironmentVariable("GOMP_SPINCOUNT", "0"))
 
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
@@ -568,6 +587,8 @@ def generate_launch_description():
     ld.add_action(declare_params_file_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)
+    ld.add_action(declare_enable_smoother_cmd)
+    ld.add_action(declare_enable_waypoint_follower_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_rviz_fixed_frame_cmd)
     ld.add_action(declare_use_robot_state_pub_cmd)

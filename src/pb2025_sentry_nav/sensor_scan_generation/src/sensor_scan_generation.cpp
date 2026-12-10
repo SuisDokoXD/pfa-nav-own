@@ -44,53 +44,59 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   br_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   pub_laser_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("sensor_scan", 2);
-  pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 2);
+  pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 5);
 
-  rmw_qos_profile_t qos_profile = {
-    RMW_QOS_POLICY_HISTORY_KEEP_LAST,
-    1,
-    RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
-    RMW_QOS_POLICY_DURABILITY_VOLATILE,
-    RMW_QOS_DEADLINE_DEFAULT,
-    RMW_QOS_LIFESPAN_DEFAULT,
-    RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT,
-    RMW_QOS_LIVELINESS_LEASE_DURATION_DEFAULT,
-    false};
-
-  odometry_sub_.subscribe(this, "lidar_odometry", qos_profile);
-  laser_cloud_sub_.subscribe(this, "registered_scan", qos_profile);
-
-  sync_ = std::make_unique<message_filters::Synchronizer<SyncPolicy>>(
-    SyncPolicy(100), odometry_sub_, laser_cloud_sub_);
-  sync_->registerCallback(std::bind(
-    &SensorScanGenerationNode::laserCloudAndOdometryHandler, this, std::placeholders::_1,
-    std::placeholders::_2));
+  // Drive odom->base_footprint TF and /odometry directly from lightweight lidar_odometry (700 B)
+  // instead of synchronizing against 220 KB PointCloud2. Lazy-gate sensor_scan transform so zero
+  // CPU/bandwidth is spent when nothing subscribes to sensor_scan.
+  odometry_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+    "lidar_odometry", 5,
+    std::bind(&SensorScanGenerationNode::odometryHandler, this, std::placeholders::_1));
+  laser_cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+    "registered_scan", 5,
+    std::bind(&SensorScanGenerationNode::laserCloudHandler, this, std::placeholders::_1));
 }
 
-void SensorScanGenerationNode::laserCloudAndOdometryHandler(
-  const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg,
-  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pcd_msg)
+void SensorScanGenerationNode::odometryHandler(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
 {
-  tf2::Transform tf_lidar_to_chassis;
-  tf2::Transform tf_odom_to_chassis;
-  tf2::Transform tf_odom_to_robot_base;
   tf2::Transform tf_odom_to_lidar;
+  tf2::fromMsg(msg->pose.pose, tf_odom_to_lidar);
+  {
+    std::lock_guard<std::mutex> lock(odom_mtx_);
+    latest_tf_odom_to_lidar_ = tf_odom_to_lidar;
+    has_latest_odom_ = true;
+  }
 
-  tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
-  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, pcd_msg->header.stamp);
-  tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, pcd_msg->header.stamp);
+  const rclcpp::Time stamp(msg->header.stamp);
+  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, stamp);
+  const tf2::Transform tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, stamp);
 
-  tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
-  tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
+  const tf2::Transform tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
+  const tf2::Transform tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
 
-  publishTransform(
-    tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, pcd_msg->header.stamp);
-  publishOdometry(
-    tf_odom_to_robot_base, odometry_msg->header.frame_id, robot_base_frame_, pcd_msg->header.stamp);
+  publishTransform(tf_odom_to_chassis, msg->header.frame_id, base_frame_, stamp);
+  publishOdometry(tf_odom_to_robot_base, msg->header.frame_id, robot_base_frame_, stamp);
+}
 
-  sensor_msgs::msg::PointCloud2 out;
-  pcl_ros::transformPointCloud(lidar_frame_, tf_odom_to_lidar.inverse(), *pcd_msg, out);
-  pub_laser_cloud_->publish(out);
+void SensorScanGenerationNode::laserCloudHandler(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr pcd_msg)
+{
+  if (!pub_laser_cloud_ || pub_laser_cloud_->get_subscription_count() == 0) {
+    return;
+  }
+
+  tf2::Transform tf_odom_to_lidar;
+  {
+    std::lock_guard<std::mutex> lock(odom_mtx_);
+    if (!has_latest_odom_) {
+      return;
+    }
+    tf_odom_to_lidar = latest_tf_odom_to_lidar_;
+  }
+
+  auto out = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  pcl_ros::transformPointCloud(lidar_frame_, tf_odom_to_lidar.inverse(), *pcd_msg, *out);
+  pub_laser_cloud_->publish(std::move(out));
 }
 
 tf2::Transform SensorScanGenerationNode::getTransform(
@@ -159,16 +165,16 @@ void SensorScanGenerationNode::publishOdometry(
 {
   tf2::Transform tf_out = force_2d_mode_ ? flatten2D(transform) : transform;
 
-  nav_msgs::msg::Odometry out;
-  out.header.stamp = stamp;
-  out.header.frame_id = parent_frame;
-  out.child_frame_id = child_frame;
+  auto out = std::make_unique<nav_msgs::msg::Odometry>();
+  out->header.stamp = stamp;
+  out->header.frame_id = parent_frame;
+  out->child_frame_id = child_frame;
 
   const auto & origin = tf_out.getOrigin();
-  out.pose.pose.position.x = origin.x();
-  out.pose.pose.position.y = origin.y();
-  out.pose.pose.position.z = origin.z();
-  out.pose.pose.orientation = tf2::toMsg(tf_out.getRotation());
+  out->pose.pose.position.x = origin.x();
+  out->pose.pose.position.y = origin.y();
+  out->pose.pose.position.z = origin.z();
+  out->pose.pose.orientation = tf2::toMsg(tf_out.getRotation());
 
   if (has_prev_odom_) {
     const double dt = (stamp - prev_odom_stamp_).seconds();
@@ -193,12 +199,12 @@ void SensorScanGenerationNode::publishOdometry(
         body_angular_vel = tf2::Vector3(q_rel.x() * scale, q_rel.y() * scale, q_rel.z() * scale);
       }
 
-      out.twist.twist.linear.x = body_linear_vel.x();
-      out.twist.twist.linear.y = body_linear_vel.y();
-      out.twist.twist.linear.z = body_linear_vel.z();
-      out.twist.twist.angular.x = body_angular_vel.x();
-      out.twist.twist.angular.y = body_angular_vel.y();
-      out.twist.twist.angular.z = body_angular_vel.z();
+      out->twist.twist.linear.x = body_linear_vel.x();
+      out->twist.twist.linear.y = body_linear_vel.y();
+      out->twist.twist.linear.z = body_linear_vel.z();
+      out->twist.twist.angular.x = body_angular_vel.x();
+      out->twist.twist.angular.y = body_angular_vel.y();
+      out->twist.twist.angular.z = body_angular_vel.z();
     }
   }
 
@@ -206,7 +212,7 @@ void SensorScanGenerationNode::publishOdometry(
   prev_odom_stamp_ = stamp;
   has_prev_odom_ = true;
 
-  pub_chassis_odometry_->publish(out);
+  pub_chassis_odometry_->publish(std::move(out));
 }
 
 }  // namespace sensor_scan_generation

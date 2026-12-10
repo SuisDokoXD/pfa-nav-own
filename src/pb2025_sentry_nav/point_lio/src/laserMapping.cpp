@@ -215,6 +215,67 @@ void prune_old_pcd_snapshots()
   }
 }
 
+namespace
+{
+
+// Pack PCL PointXYZINormal (48 B/pt) into tight 16 B/pt float32 {x, y, z, intensity} PointCloud2.
+// Cuts wire/DDS payload by 3x (-66.7%) with zero precision loss for all downstream consumers.
+sensor_msgs::msg::PointCloud2::UniquePtr packCloudXYZI(
+  const PointCloudXYZI & cloud, const rclcpp::Time & stamp, const std::string & frame_id,
+  const std::vector<uint8_t> * dyn_mask = nullptr, bool select_dynamic = false)
+{
+  auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  msg->header.stamp = stamp;
+  msg->header.frame_id = frame_id;
+  msg->height = 1;
+  msg->is_bigendian = false;
+  msg->is_dense = true;
+  msg->point_step = 16;
+
+  msg->fields.resize(4);
+  static constexpr const char * kNames[4] = {"x", "y", "z", "intensity"};
+  for (uint32_t i = 0; i < 4; ++i) {
+    msg->fields[i].name = kNames[i];
+    msg->fields[i].offset = i * 4U;
+    msg->fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+    msg->fields[i].count = 1;
+  }
+
+  const size_t n_in = cloud.points.size();
+  const bool use_mask = (dyn_mask != nullptr) && (dyn_mask->size() == n_in);
+  size_t n_out = n_in;
+  if (use_mask) {
+    n_out = 0;
+    for (size_t i = 0; i < n_in; ++i) {
+      const bool is_dyn = ((*dyn_mask)[i] != 0);
+      if (is_dyn == select_dynamic) {
+        ++n_out;
+      }
+    }
+  }
+
+  msg->width = static_cast<uint32_t>(n_out);
+  msg->row_step = static_cast<uint32_t>(n_out * 16U);
+  msg->data.resize(n_out * 16U);
+
+  uint8_t * dst = msg->data.data();
+  for (size_t i = 0; i < n_in; ++i) {
+    if (use_mask) {
+      const bool is_dyn = ((*dyn_mask)[i] != 0);
+      if (is_dyn != select_dynamic) {
+        continue;
+      }
+    }
+    const auto & pt = cloud.points[i];
+    const float xyzi[4] = {pt.x, pt.y, pt.z, pt.intensity};
+    std::memcpy(dst, xyzi, 16U);
+    dst += 16U;
+  }
+  return msg;
+}
+
+}  // namespace
+
 void publish_frame_world(
   const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudFullRes,
   const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudStatic,
@@ -222,27 +283,62 @@ void publish_frame_world(
 {
   if (scan_pub_en) {
     const auto stamp = get_ros_time(lidar_end_time);
-    sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*feats_down_world, laserCloudmsg);
-
-    laserCloudmsg.header.stamp = stamp;
-    laserCloudmsg.header.frame_id = "camera_init";
-    // Always publish ALL points on cloud_registered so voxel_clearance / Nav2 / tunnel_align
-    // maintain 100% obstacle awareness of dynamic enemy/ally robots.
-    pubLaserCloudFullRes->publish(laserCloudmsg);
-
-    const bool has_mask =
-      dyn_filter_params.enable && (point_is_dynamic_frame.size() == feats_down_world->size());
+    const bool want_full_pub =
+      pubLaserCloudFullRes && (pubLaserCloudFullRes->get_subscription_count() > 0);
     const bool want_static_pub =
       pubLaserCloudStatic && (pubLaserCloudStatic->get_subscription_count() > 0);
     const bool want_dyn_pub =
       dyn_filter_params.enable && pubLaserCloudDynamic &&
       (pubLaserCloudDynamic->get_subscription_count() > 0);
 
+    const bool has_mask =
+      dyn_filter_params.enable && (point_is_dynamic_frame.size() == feats_down_world->size());
+    size_t dyn_count = 0;
+    if (has_mask) {
+      for (uint8_t flag : point_is_dynamic_frame) {
+        if (flag != 0) {
+          ++dyn_count;
+        }
+      }
+    }
+
+    // Always publish ALL points on cloud_registered so voxel_clearance / Nav2 / tunnel_align
+    // maintain 100% obstacle awareness of dynamic enemy/ally robots.
+    if (want_full_pub || (want_static_pub && (!has_mask || dyn_count == 0))) {
+      auto full_msg = packCloudXYZI(*feats_down_world, stamp, "camera_init");
+      if (want_static_pub && (!has_mask || dyn_count == 0)) {
+        // Zero dynamic points in this frame: reuse the already-packed 16 B/pt buffer directly.
+        if (want_full_pub) {
+          pubLaserCloudFullRes->publish(*full_msg);
+        }
+        pubLaserCloudStatic->publish(std::move(full_msg));
+      } else if (want_full_pub) {
+        pubLaserCloudFullRes->publish(std::move(full_msg));
+      }
+    }
+
+    if (want_static_pub && has_mask && dyn_count > 0) {
+      auto static_msg =
+        packCloudXYZI(*feats_down_world, stamp, "camera_init", &point_is_dynamic_frame, false);
+      pubLaserCloudStatic->publish(std::move(static_msg));
+    }
+
+    if (want_dyn_pub) {
+      auto dyn_msg = packCloudXYZI(
+        *feats_down_world, stamp, "camera_init", has_mask ? &point_is_dynamic_frame : nullptr,
+        true);
+      if (!has_mask) {
+        dyn_msg->width = 0;
+        dyn_msg->row_step = 0;
+        dyn_msg->data.clear();
+      }
+      pubLaserCloudDynamic->publish(std::move(dyn_msg));
+    }
+
     PointCloudXYZI::Ptr static_cloud;
-    if (has_mask && (want_static_pub || pcd_save_en)) {
+    if (pcd_save_en && has_mask && dyn_count > 0) {
       static_cloud.reset(new PointCloudXYZI());
-      static_cloud->points.reserve(feats_down_world->size());
+      static_cloud->points.reserve(feats_down_world->size() - dyn_count);
       for (size_t i = 0; i < feats_down_world->size(); ++i) {
         if (point_is_dynamic_frame[i] == 0) {
           static_cloud->points.push_back(feats_down_world->points[i]);
@@ -251,40 +347,6 @@ void publish_frame_world(
       static_cloud->width = static_cast<uint32_t>(static_cloud->points.size());
       static_cloud->height = 1;
       static_cloud->is_dense = true;
-    }
-
-    if (want_static_pub) {
-      if (static_cloud) {
-        sensor_msgs::msg::PointCloud2 static_msg;
-        pcl::toROSMsg(*static_cloud, static_msg);
-        static_msg.header.stamp = stamp;
-        static_msg.header.frame_id = "camera_init";
-        pubLaserCloudStatic->publish(static_msg);
-      } else {
-        // When dynamic filtering is disabled, forward the full cloud so downstream static
-        // subscribers keep running cleanly without remapping changes.
-        pubLaserCloudStatic->publish(laserCloudmsg);
-      }
-    }
-
-    if (want_dyn_pub) {
-      PointCloudXYZI dyn_cloud;
-      if (has_mask) {
-        dyn_cloud.points.reserve(256);
-        for (size_t i = 0; i < feats_down_world->size(); ++i) {
-          if (point_is_dynamic_frame[i] != 0) {
-            dyn_cloud.points.push_back(feats_down_world->points[i]);
-          }
-        }
-      }
-      dyn_cloud.width = static_cast<uint32_t>(dyn_cloud.points.size());
-      dyn_cloud.height = 1;
-      dyn_cloud.is_dense = true;
-      sensor_msgs::msg::PointCloud2 dyn_msg;
-      pcl::toROSMsg(dyn_cloud, dyn_msg);
-      dyn_msg.header.stamp = stamp;
-      dyn_msg.header.frame_id = "camera_init";
-      pubLaserCloudDynamic->publish(dyn_msg);
     }
 
     //--------------------------save map-----------------------------------

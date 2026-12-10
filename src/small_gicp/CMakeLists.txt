@@ -28,6 +28,7 @@ option(BUILD_WITH_PCL "Build with PCL (required for benchmark and test only)" OF
 option(BUILD_WITH_FAST_GICP "Build with fast_gicp (required for benchmark and test only)" OFF)
 option(BUILD_WITH_IRIDESCENCE "Build with Iridescence (required for benchmark)" OFF)
 option(BUILD_WITH_MARCH_NATIVE "Build with -march=native" OFF)
+option(PFA_ENABLE_AVX2 "Enable portable -mavx2 -mfma vectorization on x86_64" ON)
 
 # Set mandatory dependencies of optional features
 if(BUILD_TESTS OR BUILD_EXAMPLES OR BUILD_BENCHMARKS)
@@ -93,6 +94,13 @@ endif()
 
 if(BUILD_WITH_MARCH_NATIVE)
   add_compile_options(-march=native)
+elseif(PFA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mavx2 -mfma" COMPILER_SUPPORTS_AVX2_FMA)
+  if(COMPILER_SUPPORTS_AVX2_FMA)
+    add_compile_options(-mavx2 -mfma)
+    add_compile_definitions(EIGEN_MAX_ALIGN_BYTES=16 EIGEN_MAX_STATIC_ALIGN_BYTES=16 EIGEN_MALLOC_ALREADY_ALIGNED=1)
+  endif()
 endif()
 
 if(MSVC)

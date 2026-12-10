@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "pcl_conversions/pcl_conversions.h"
@@ -41,19 +42,56 @@ void appendFinitePoints(
   }
   dst.points.reserve(dst.points.size() + n);
 
-  sensor_msgs::PointCloud2ConstIterator<float> iter_x(msg, "x");
-  sensor_msgs::PointCloud2ConstIterator<float> iter_y(msg, "y");
-  sensor_msgs::PointCloud2ConstIterator<float> iter_z(msg, "z");
-  for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z) {
-    const float x = *iter_x;
-    const float y = *iter_y;
-    const float z = *iter_z;
-    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-      pcl::PointXYZ pt;
-      pt.x = x;
-      pt.y = y;
-      pt.z = z;
-      dst.points.push_back(pt);
+  uint32_t ox = 0;
+  uint32_t oy = 0;
+  uint32_t oz = 0;
+  bool has_x = false;
+  bool has_y = false;
+  bool has_z = false;
+  for (const auto & f : msg.fields) {
+    if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) {
+      continue;
+    }
+    if (f.name == "x") {
+      ox = f.offset;
+      has_x = true;
+    } else if (f.name == "y") {
+      oy = f.offset;
+      has_y = true;
+    } else if (f.name == "z") {
+      oz = f.offset;
+      has_z = true;
+    }
+  }
+
+  const std::size_t step = static_cast<std::size_t>(msg.point_step);
+  if (
+    has_x && has_y && has_z && !msg.is_bigendian && step >= 12U && ox + 4U <= step &&
+    oy + 4U <= step && oz + 4U <= step && msg.data.size() >= n * step)
+  {
+    const uint8_t * ptr = msg.data.data();
+    for (std::size_t i = 0; i < n; ++i, ptr += step) {
+      float x = 0.0f;
+      float y = 0.0f;
+      float z = 0.0f;
+      std::memcpy(&x, ptr + ox, sizeof(float));
+      std::memcpy(&y, ptr + oy, sizeof(float));
+      std::memcpy(&z, ptr + oz, sizeof(float));
+      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        dst.points.emplace_back(x, y, z);
+      }
+    }
+  } else {
+    sensor_msgs::PointCloud2ConstIterator<float> iter_x(msg, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> iter_y(msg, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> iter_z(msg, "z");
+    for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z) {
+      const float x = *iter_x;
+      const float y = *iter_y;
+      const float z = *iter_z;
+      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        dst.points.emplace_back(x, y, z);
+      }
     }
   }
   dst.width = static_cast<std::uint32_t>(dst.points.size());
@@ -99,7 +137,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("freeze_during_lift", true);
   this->declare_parameter("lift_settle_sec", 0.15);
   this->declare_parameter("publish_2d_tf", true);
-  this->declare_parameter("max_accumulated_points", 40000);
+  this->declare_parameter("max_accumulated_points", 12000);
+  this->declare_parameter(
+    "stationary_register_period_sec", throttle_params_.stationary_period_sec);
+  this->declare_parameter("stationary_dist_m", throttle_params_.stationary_dist_m);
+  this->declare_parameter("stationary_rot_deg", throttle_params_.stationary_rot_deg);
+  this->declare_parameter("backoff_period_sec", throttle_params_.backoff_period_sec);
   this->declare_parameter("map_frame", "map");
   this->declare_parameter("odom_frame", "odom");
   this->declare_parameter("scan_topic", "registered_scan");
@@ -169,6 +212,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("lift_settle_sec", lift_settle_sec_);
   this->get_parameter("publish_2d_tf", publish_2d_tf_);
   this->get_parameter("max_accumulated_points", max_accumulated_points_);
+  this->get_parameter("stationary_register_period_sec", throttle_params_.stationary_period_sec);
+  this->get_parameter("stationary_dist_m", throttle_params_.stationary_dist_m);
+  this->get_parameter("stationary_rot_deg", throttle_params_.stationary_rot_deg);
+  this->get_parameter("backoff_period_sec", throttle_params_.backoff_period_sec);
   this->get_parameter("map_frame", map_frame_);
   this->get_parameter("odom_frame", odom_frame_);
   this->get_parameter("scan_topic", scan_topic_);
@@ -488,8 +535,21 @@ void SmallGicpRelocalizationNode::performRegistration()
   bool paused_for_lift = false;
   const double now_sec = this->now().seconds();
 
+  bool reset_pending = false;
+  {
+    std::lock_guard<std::mutex> rlock(result_mtx_);
+    reset_pending = smoother_reset_pending_;
+  }
+  const auto now_wall = std::chrono::steady_clock::now();
+  const double now_wall_sec =
+    std::chrono::duration<double>(now_wall.time_since_epoch()).count();
+
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
+    if (reset_pending) {
+      has_last_reg_state_ = false;
+      reg_consec_not_converged_ = 0;
+    }
     if (freeze_during_lift_) {
       const bool settling = (lift_settled_since_sec_ >= 0.0) &&
                             ((now_sec - lift_settled_since_sec_) < lift_settle_sec_);
@@ -497,15 +557,47 @@ void SmallGicpRelocalizationNode::performRegistration()
         paused_for_lift = true;
       }
     }
+    has_odom = has_odom_;
+    odom_body = latest_odom_body_;
+    odom_stamp_sec = has_odom ? latest_odom_stamp_sec_ : last_scan_time_.seconds();
+
+    if (!paused_for_lift && has_odom && !reset_pending) {
+      const bool in_warmup = (use_isam2_smoother_ && smoother_) ? smoother_->inWarmup() : (reg_total_ < 3);
+      double moved_dist = 0.0;
+      double rotated_deg = 0.0;
+      if (has_last_reg_state_) {
+        const Eigen::Isometry3d delta = last_reg_odom_body_.inverse() * odom_body;
+        moved_dist = delta.translation().norm();
+        const Eigen::AngleAxisd aa(delta.linear());
+        rotated_deg = std::abs(aa.angle()) * (180.0 / M_PI);
+      }
+      const double elapsed = now_wall_sec - last_reg_wall_sec_;
+      if (shouldSkipRegistrationCycle(
+            in_warmup, has_last_reg_state_, last_reg_converged_, elapsed, moved_dist, rotated_deg,
+            reg_consec_not_converged_, throttle_params_))
+      {
+        ++reg_skipped_throttle_;
+        // Keep only the freshest scan tail while throttled so subscriber never spins OpenMP
+        // and motion resumption immediately has fresh points (zero "No accumulated points" stalls).
+        const size_t keep_pts = static_cast<size_t>(std::max(1000, max_accumulated_points_ / 3));
+        if (accumulated_cloud_->size() > keep_pts) {
+          const size_t drop = accumulated_cloud_->size() - keep_pts;
+          accumulated_cloud_->points.erase(
+            accumulated_cloud_->points.begin(),
+            accumulated_cloud_->points.begin() + static_cast<std::ptrdiff_t>(drop));
+          accumulated_cloud_->width = static_cast<uint32_t>(accumulated_cloud_->points.size());
+          accumulated_cloud_->height = 1;
+        }
+        return;
+      }
+    }
+
     if (!paused_for_lift && !accumulated_cloud_->empty()) {
       batch = accumulated_cloud_;
       accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
       crossed_lift = crossed_lift_pending_;
       crossed_lift_pending_ = false;
     }
-    has_odom = has_odom_;
-    odom_body = latest_odom_body_;
-    odom_stamp_sec = has_odom ? latest_odom_stamp_sec_ : last_scan_time_.seconds();
   }
 
   if (paused_for_lift) {
@@ -590,16 +682,24 @@ void SmallGicpRelocalizationNode::performRegistration()
     small_gicp::estimate_covariances_omp(*source_, num_neighbors_, num_threads_);
 
     // Note: unused source_tree_ removed (GICPFactor::linearize queries target_tree_ only).
-    const bool wide_recovery = smoother_->inWarmup() || reg_consec_not_converged_ >= 3;
+    const bool in_warmup = smoother_->inWarmup();
+    const bool wide_recovery = in_warmup || reg_consec_not_converged_ >= 3;
     register_->reduction.num_threads = num_threads_;
     register_->rejector.max_dist_sq =
       wide_recovery ? std::max(max_dist_sq_, warmup_max_dist_sq_) : max_dist_sq_;
+    // Allow extra iterations during initial warmup so large initial pose offsets snap on frame 1,
+    // while capping post-warmup iterations to prevent runaway recovery spikes.
     register_->optimizer.max_iterations =
-      wide_recovery ? std::max(max_iterations_, max_iterations_ + 15) : max_iterations_;
+      in_warmup ? std::max(max_iterations_, max_iterations_ + 15) : max_iterations_;
 
     const auto result = register_->align(*target_, *source_, *target_tree_, pred_map_body);
     const auto t_reg1 = std::chrono::steady_clock::now();
     reg_consec_not_converged_ = result.converged ? 0 : (reg_consec_not_converged_ + 1);
+    has_last_reg_state_ = true;
+    last_reg_converged_ = result.converged;
+    last_reg_wall_sec_ =
+      std::chrono::duration<double>(t_reg1.time_since_epoch()).count();
+    last_reg_odom_body_ = odom_body;
 
     GicpMeasurement meas;
     meas.valid = true;
@@ -740,6 +840,13 @@ void SmallGicpRelocalizationNode::performRegistration()
   const auto result = register_->align(*target_, *source_, *target_tree_, guess);
   const auto t_reg1 = std::chrono::steady_clock::now();
   const double reg_ms = std::chrono::duration<double, std::milli>(t_reg1 - t_reg0).count();
+  reg_consec_not_converged_ = result.converged ? 0 : (reg_consec_not_converged_ + 1);
+  has_last_reg_state_ = true;
+  last_reg_converged_ = result.converged;
+  last_reg_wall_sec_ = std::chrono::duration<double>(t_reg1.time_since_epoch()).count();
+  if (has_odom) {
+    last_reg_odom_body_ = odom_body;
+  }
 
   if (result.converged) {
     std::lock_guard<std::mutex> rlock(result_mtx_);

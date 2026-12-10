@@ -142,7 +142,11 @@ PriorMapDynamicFilterResult PriorMapDynamicFilter::filter(
     std::size_t nn_idx = 0;
     double sq_dist = std::numeric_limits<double>::infinity();
     const Eigen::Vector4d q(p_map.x(), p_map.y(), p_map.z(), 1.0);
-    const std::size_t found = target_tree.nearest_neighbor_search(q, &nn_idx, &sq_dist);
+    small_gicp::KnnSetting knn_setting;
+    knn_setting.max_sq_dist =
+      std::nextafter(std::max(dist_thresh_sq, ground_protect_sq), std::numeric_limits<double>::infinity());
+    const std::size_t found =
+      target_tree.nearest_neighbor_search(q, &nn_idx, &sq_dist, knn_setting);
     nn_sq_dists[i] = (found > 0) ? sq_dist : std::numeric_limits<double>::infinity();
     if (found == 0 || sq_dist > dist_thresh_sq) {
       is_candidate[i] = 1;

@@ -21,8 +21,8 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
-from launch_ros.actions import Node
-from launch_ros.descriptions import ParameterFile
+from launch_ros.actions import LoadComposableNodes, Node
+from launch_ros.descriptions import ComposableNode, ParameterFile
 from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
@@ -37,6 +37,9 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     use_sim_time = LaunchConfiguration("use_sim_time")
     autostart = LaunchConfiguration("autostart")
+    use_composition = LaunchConfiguration("use_composition")
+    container_name = LaunchConfiguration("container_name")
+    container_name_full = (namespace, "/", container_name)
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
     auto_save_map = LaunchConfiguration("auto_save_map")
@@ -110,6 +113,18 @@ def generate_launch_description():
         "autostart",
         default_value="True",
         description="Automatically startup the nav2 stack",
+    )
+
+    declare_use_composition_cmd = DeclareLaunchArgument(
+        "use_composition",
+        default_value="False",
+        description="Use composed bringup if True",
+    )
+
+    declare_container_name_cmd = DeclareLaunchArgument(
+        "container_name",
+        default_value="nav2_container",
+        description="the name of container that nodes will load in if use composition",
     )
 
     declare_use_respawn_cmd = DeclareLaunchArgument(
@@ -314,8 +329,9 @@ def generate_launch_description():
         ],
     )
 
-    # Add loam_interface node to publish odom->base_footprint TF
+    # Add loam_interface and sensor_scan_generation (composed with zero-copy when use_composition:=True)
     start_loam_interface_node = Node(
+        condition=IfCondition(PythonExpression(["not ", use_composition])),
         package="loam_interface",
         executable="loam_interface_node",
         name="loam_interface",
@@ -326,8 +342,8 @@ def generate_launch_description():
         arguments=["--ros-args", "--log-level", log_level],
     )
 
-    # Add sensor_scan_generation node for sensor data processing
     start_sensor_scan_generation_node = Node(
+        condition=IfCondition(PythonExpression(["not ", use_composition])),
         package="sensor_scan_generation",
         executable="sensor_scan_generation_node",
         name="sensor_scan_generation",
@@ -336,6 +352,27 @@ def generate_launch_description():
         respawn_delay=2.0,
         parameters=[configured_params],
         arguments=["--ros-args", "--log-level", log_level],
+    )
+
+    load_composable_slam_frontend = LoadComposableNodes(
+        condition=IfCondition(use_composition),
+        target_container=container_name_full,
+        composable_node_descriptions=[
+            ComposableNode(
+                package="loam_interface",
+                plugin="loam_interface::LoamInterfaceNode",
+                name="loam_interface",
+                parameters=[configured_params],
+                extra_arguments=[{"use_intra_process_comms": True}],
+            ),
+            ComposableNode(
+                package="sensor_scan_generation",
+                plugin="sensor_scan_generation::SensorScanGenerationNode",
+                name="sensor_scan_generation",
+                parameters=[configured_params],
+                extra_arguments=[{"use_intra_process_comms": True}],
+            ),
+        ],
     )
 
     # Optional GTSAM iSAM2 3D closed-loop mapping backend (Phase 1 offline PCD / Stage 3 live TF + 2D /map)
@@ -368,6 +405,8 @@ def generate_launch_description():
     ld.add_action(declare_params_file_cmd)
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_autostart_cmd)
+    ld.add_action(declare_use_composition_cmd)
+    ld.add_action(declare_container_name_cmd)
     ld.add_action(declare_use_respawn_cmd)
     ld.add_action(declare_log_level_cmd)
     ld.add_action(declare_auto_save_map_cmd)
@@ -395,6 +434,7 @@ def generate_launch_description():
     # Add localization-related nodes needed in SLAM mode
     ld.add_action(start_loam_interface_node)
     ld.add_action(start_sensor_scan_generation_node)
+    ld.add_action(load_composable_slam_frontend)
     ld.add_action(start_loop_closure_3d_node)
 
     return ld

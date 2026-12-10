@@ -82,6 +82,8 @@ def generate_launch_description():
     tunnel_mask_yaml = LaunchConfiguration("tunnel_mask_yaml")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
+    enable_smoother = LaunchConfiguration("enable_smoother")
+    enable_waypoint_follower = LaunchConfiguration("enable_waypoint_follower")
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
     auto_save_map = LaunchConfiguration("auto_save_map")
@@ -197,6 +199,18 @@ def generate_launch_description():
         "use_composition",
         default_value="True",
         description="Whether to use composed bringup",
+    )
+
+    declare_enable_smoother_cmd = DeclareLaunchArgument(
+        "enable_smoother",
+        default_value="False",
+        description="Launch optional nav2 smoother_server (disabled by default to save CPU/RAM).",
+    )
+
+    declare_enable_waypoint_follower_cmd = DeclareLaunchArgument(
+        "enable_waypoint_follower",
+        default_value="False",
+        description="Launch optional nav2 waypoint_follower (disabled by default to save CPU/RAM).",
     )
 
     declare_use_respawn_cmd = DeclareLaunchArgument(
@@ -379,6 +393,8 @@ def generate_launch_description():
                     "namespace": namespace,
                     "use_sim_time": use_sim_time,
                     "autostart": autostart,
+                    "use_composition": use_composition,
+                    "container_name": "nav2_container",
                     "use_respawn": use_respawn,
                     "params_file": params_file,
                     "log_level": log_level,
@@ -443,6 +459,9 @@ def generate_launch_description():
                     "params_file": params_file,
                     "use_voxel_clearance": use_voxel_clearance,
                     "voxel_clearance_params_file": voxel_clearance_params_file,
+                    "voxel_publish_free_cells_ext": use_isam2_loop_closure,
+                    "enable_smoother": enable_smoother,
+                    "enable_waypoint_follower": enable_waypoint_follower,
                     "use_lifter_pose_tf": use_lifter_pose_tf,
                     "lifter_joint_states_topic": lifter_joint_states_topic,
                     "use_tunnel_align": use_tunnel_align,
@@ -466,6 +485,8 @@ def generate_launch_description():
     ld.add_action(stdout_linebuf_envvar)
     ld.add_action(colorized_output_envvar)
     ld.add_action(navigation_ld_library_path_envvar)
+    ld.add_action(SetEnvironmentVariable("OMP_WAIT_POLICY", "PASSIVE"))
+    ld.add_action(SetEnvironmentVariable("GOMP_SPINCOUNT", "0"))
 
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
@@ -476,6 +497,8 @@ def generate_launch_description():
     ld.add_action(declare_params_file_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)
+    ld.add_action(declare_enable_smoother_cmd)
+    ld.add_action(declare_enable_waypoint_follower_cmd)
     ld.add_action(declare_use_respawn_cmd)
     ld.add_action(declare_enable_nav_cmd)
     ld.add_action(declare_log_level_cmd)

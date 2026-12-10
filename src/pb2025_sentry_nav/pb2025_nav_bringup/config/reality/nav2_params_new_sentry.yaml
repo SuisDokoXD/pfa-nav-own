@@ -90,7 +90,7 @@ point_lio:
                      0.0, 0.0, 1.0 ]
 
     odometry:
-      publish_odometry_without_downsample: True
+      publish_odometry_without_downsample: False
 
     publish:
       path_en: False
@@ -213,6 +213,8 @@ small_gicp_relocalization:
     max_iterations: 20
     global_leaf_size: 0.1
     registered_leaf_size: 0.12
+    max_accumulated_points: 12000
+    stationary_register_period_sec: 1.0
     max_dist_sq: 1.0
     warmup_max_dist_sq: 2.5
     freeze_during_lift: True
@@ -339,7 +341,7 @@ bt_navigator:
     global_frame: map
     robot_base_frame: gimbal_yaw_fake
     odom_topic: odometry
-    bt_loop_duration: 10
+    bt_loop_duration: 20
     default_server_timeout: 100
     wait_for_service_timeout: 1000
     default_nav_to_pose_bt_xml: $(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml
@@ -451,7 +453,7 @@ local_costmap:
     ros__parameters:
       use_sim_time: false
       update_frequency: 10.0
-      publish_frequency: 5.0
+      publish_frequency: 2.0
       global_frame: odom
       robot_base_frame: gimbal_yaw_fake
       rolling_window: true
@@ -468,10 +470,10 @@ local_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: -1.20
-        unknown_threshold: 5
-        z_resolution: 0.20
-        z_voxels: 16
+        origin_z: -1.50
+        unknown_threshold: 1
+        z_resolution: 2.00
+        z_voxels: 2
         min_obstacle_height: -1.5
         max_obstacle_height: 2.5
         min_obstacle_intensity: 0.1
@@ -499,7 +501,7 @@ global_costmap:
     ros__parameters:
       use_sim_time: false
       update_frequency: 5.0
-      publish_frequency: 2.0
+      publish_frequency: 1.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
       # 0.27 m topological planning radius keeps genuine 0.795 m doorways open in SmacPlanner2D
@@ -517,10 +519,10 @@ global_costmap:
         publish_voxel_map: false
         combination_method: 1
         mark_threshold: 0
-        origin_z: -1.20
-        unknown_threshold: 5
-        z_resolution: 0.20
-        z_voxels: 16
+        origin_z: -1.50
+        unknown_threshold: 1
+        z_resolution: 2.00
+        z_voxels: 2
         min_obstacle_height: -1.5
         max_obstacle_height: 2.5
         min_obstacle_intensity: 0.1
@@ -570,7 +572,7 @@ planner_server:
       downsampling_factor: 1
       max_iterations: 1000000
       max_on_approach_iterations: 1000
-      max_planning_time: 3.5
+      max_planning_time: 1.0
       cost_travel_multiplier: 2.0
       motion_model_for_search: "MOORE"
       angle_quantization_bins: 64
@@ -588,10 +590,10 @@ planner_server:
       allow_reverse_expansion: False
       smooth_path: True
       smoother:
-        max_iterations: 1000
+        max_iterations: 200
         w_smooth: 0.3
         w_data: 0.2
-        tolerance: 1.0e-10
+        tolerance: 1.0e-4
         do_refinement: true
 
 smoother_server:

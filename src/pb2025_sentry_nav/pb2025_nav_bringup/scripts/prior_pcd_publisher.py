@@ -341,6 +341,7 @@ class PriorPCDPublisher(Node):
             depth=1,
         )
         self.pub = self.create_publisher(PointCloud2, "prior_map", qos)
+        self.timer = None
         self._tick()
         if period > 0.0:
             self.timer = self.create_timer(max(period, 0.5), self._tick)
@@ -349,7 +350,6 @@ class PriorPCDPublisher(Node):
                 f"every {period:.2f}s (frame_id='{frame_id}')"
             )
         else:
-            self.timer = None
             self.get_logger().info(
                 f"Published static latched '{self.get_namespace().rstrip('/')}/prior_map' once "
                 f"(frame_id='{frame_id}', 0% steady-state CPU)"

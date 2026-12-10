@@ -8,8 +8,19 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(PFA_ENABLE_AVX2 "Enable portable -mavx2 -mfma vectorization on x86_64" ON)
+if(PFA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mavx2 -mfma" COMPILER_SUPPORTS_AVX2_FMA)
+  if(COMPILER_SUPPORTS_AVX2_FMA)
+    add_compile_options(-mavx2 -mfma)
+    add_compile_definitions(EIGEN_MAX_ALIGN_BYTES=16 EIGEN_MAX_STATIC_ALIGN_BYTES=16 EIGEN_MALLOC_ALREADY_ALIGNED=1)
+  endif()
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -29,19 +40,20 @@ target_include_directories(voxel_clearance_core PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 
-add_executable(voxel_clearance_node
+add_library(voxel_clearance_component SHARED
   src/voxel_clearance_node.cpp
 )
-target_include_directories(voxel_clearance_node PUBLIC
+target_include_directories(voxel_clearance_component PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(voxel_clearance_node
+target_link_libraries(voxel_clearance_component
   voxel_clearance_core
   ${PCL_LIBRARIES}
 )
-ament_target_dependencies(voxel_clearance_node
+ament_target_dependencies(voxel_clearance_component
   rclcpp
+  rclcpp_components
   sensor_msgs
   nav_msgs
   geometry_msgs
@@ -51,6 +63,10 @@ ament_target_dependencies(voxel_clearance_node
   tf2_geometry_msgs
   tf2_sensor_msgs
   pcl_conversions
+)
+rclcpp_components_register_node(voxel_clearance_component
+  PLUGIN "voxel_clearance::VoxelClearanceNode"
+  EXECUTABLE voxel_clearance_node
 )
 
 add_executable(lifter_pose_tf_node
@@ -62,7 +78,7 @@ ament_target_dependencies(lifter_pose_tf_node
   std_msgs
 )
 
-install(TARGETS voxel_clearance_core
+install(TARGETS voxel_clearance_core voxel_clearance_component
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
