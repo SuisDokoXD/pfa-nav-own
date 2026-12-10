@@ -1989,3 +1989,276 @@ TEST(ClearanceGridTest, SensorBlindRadiusRejectsOffCenterDomeGhostsWhileKeepingT
   EXPECT_NE(grid.queryCell(-0.05, +0.35), CellClass::HARD_OBSTACLE);
   EXPECT_EQ(grid.queryCell(-0.05, +0.42), CellClass::HARD_OBSTACLE);
 }
+
+TEST(ClearanceGridTest, TransientSingleScanBurstNeverConfirmsWithDistinctScanGate)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.transient_obstacle_decay_time = 0.30;
+  p.transient_decay_max_range = 5.5;
+  p.persistent_obstacle_hits = 10;
+  p.min_obstacle_confirm_frames = 4;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 0.8, 3.0, -1.0, 1.0, 0.0, 0.05);
+  for (int i = 0; i < 4; ++i) {
+    grid.insertPoints(floor_pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+
+  // Single 1-scan thick noise burst at t=1.5 across 2x2 cells, then no further hits.
+  std::vector<Point3D> burst = floor_pts;
+  for (double x : {1.85, 1.95}) {
+    for (double y : {-0.05, 0.05}) {
+      for (double z = 0.05; z <= 0.35; z += 0.05) {
+        burst.push_back({x, y, z});
+      }
+    }
+  }
+  grid.insertPoints(burst, 1.5);
+  for (int k = 0; k < 6; ++k) {
+    const double t = 1.5 + 0.1 * k;
+    if (k > 0) {
+      grid.insertPoints(floor_pts, t);
+    }
+    grid.classify(t);
+    EXPECT_NE(grid.queryCell(1.85, 0.05), CellClass::HARD_OBSTACLE) << "Confirmed at t=" << t;
+  }
+}
+
+TEST(ClearanceGridTest, TransientNearObstacleDecaysFastWhilePersistentWallRetainsFullDecay)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.transient_obstacle_decay_time = 0.30;
+  p.transient_decay_max_range = 5.5;
+  p.persistent_obstacle_hits = 10;
+  p.min_obstacle_confirm_frames = 4;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 0.6, 3.2, -1.2, 1.2, 0.0, 0.05);
+
+  // Build persistent static wall at x=2.55 (12 distinct scans) and young transient blob at x=1.65 (4 scans).
+  for (int i = 0; i < 12; ++i) {
+    const double t = 1.0 + 0.1 * i;
+    std::vector<Point3D> scan = floor_pts;
+    for (double y = -0.35; y <= 0.35; y += 0.10) {
+      for (double z = 0.05; z <= 0.45; z += 0.05) {
+        scan.push_back({2.55, y, z});
+      }
+    }
+    if (i >= 8) {
+      for (double y = -0.15; y <= 0.15; y += 0.10) {
+        for (double z = 0.05; z <= 0.35; z += 0.05) {
+          scan.push_back({1.65, y, z});
+        }
+      }
+    }
+    grid.insertPoints(scan, t);
+    grid.classify(t);
+  }
+  ASSERT_EQ(grid.queryCell(2.55, 0.05), CellClass::HARD_OBSTACLE);
+  ASSERT_EQ(grid.queryCell(1.65, 0.05), CellClass::HARD_OBSTACLE);
+
+  // 0.40 s later (last obstacle scan at t=2.1 -> age=0.40s > 0.30s, < 1.5s):
+  // Young transient near-field blob MUST clear; persistent static wall MUST remain HARD_OBSTACLE!
+  grid.insertPoints(floor_pts, 2.5);
+  grid.classify(2.5);
+  EXPECT_EQ(grid.queryCell(1.65, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(2.55, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, ExactTwoCellOpenIslandDespeckledWithoutErodingThreeCellRobot)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.persistent_obstacle_hits = 10;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = true;
+  p.despeckle_two_cell_open_islands = true;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 0.8, 3.2, -1.2, 1.2, 0.0, 0.05);
+  for (int i = 0; i < 4; ++i) {
+    grid.insertPoints(floor_pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+
+  std::vector<Point3D> scan = floor_pts;
+  // Exact 2-cell open-floor micro-island at (1.55, 0.55) & (1.65, 0.55) -> MUST despeckle!
+  for (double x : {1.55, 1.65}) {
+    for (double z = 0.05; z <= 0.35; z += 0.05) {
+      scan.push_back({x, 0.55, z});
+    }
+  }
+  // 3-cell narrow robot front face (with skirt gap, !cluster0_thick) at y=-0.55, x=1.55..1.75 -> MUST preserve ALL 3!
+  for (double x : {1.55, 1.65, 1.75}) {
+    scan.push_back({x, -0.55, 0.14});
+    scan.push_back({x, -0.55, 0.16});
+  }
+  grid.insertPoints(scan, 1.5);
+  grid.classify(1.5);
+  EXPECT_EQ(grid.queryCell(1.55, 0.55), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.65, 0.55), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.55, -0.55), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.65, -0.55), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.75, -0.55), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, FrozenGridPreservesTransientBinsDuringLift)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.transient_obstacle_decay_time = 0.30;
+  p.transient_decay_max_range = 5.5;
+  p.persistent_obstacle_hits = 10;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  std::vector<Point3D> scan;
+  appendFlatSurface(scan, 0.8, 3.0, -1.0, 1.0, 0.0, 0.05);
+  for (double y = -0.25; y <= 0.25; y += 0.10) {
+    for (double z = 0.05; z <= 0.35; z += 0.05) {
+      scan.push_back({1.85, y, z});
+    }
+  }
+  grid.insertPoints(scan, 1.0);
+  grid.classify(1.0);
+  ASSERT_EQ(grid.queryCell(1.85, 0.05), CellClass::HARD_OBSTACLE);
+
+  // Freeze during 1.0 s lift stroke: young obstacle MUST NOT decay while frozen!
+  grid.setFrozen(true);
+  grid.classify(2.0);
+  EXPECT_EQ(grid.queryCell(1.85, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, ZShiftEpochPurgesDoubleFloorGhostWallImmediatelyOnFreshScan)
+{
+  // Reproduces post-lift / Point-LIO non-lift Z-jump (+16 cm) double-floor fake-wall burst:
+  // Pre-epoch floor at z=0.0 MUST be purged immediately when fresh post-epoch floor at z=+0.16
+  // arrives, keeping the entire floor FREE while preserving real post-epoch walls & latched tunnels!
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.z_shift_stale_grace_sec = 0.25;
+  p.low_clearance_latch_time = 18.0;
+  p.max_ground_thickness = 0.135;
+  p.max_step_height = 0.10;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 1;
+  p.min_low_clearance_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+  p.allow_floorless_header_guess = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  // Pre-epoch scan at t=1.0: flat floor z=0.0 + latched LOW_CLEARANCE tunnel beam at (2.45, 0.05).
+  std::vector<Point3D> pre_scan;
+  appendFlatSurface(pre_scan, 0.5, 3.0, -1.0, 1.0, 0.0, 0.05);
+  for (double z = 0.25; z <= 0.42; z += 0.03) {
+    pre_scan.push_back({2.45, 0.05, z});
+  }
+  grid.insertPoints(pre_scan, 1.0);
+  grid.classify(1.0);
+  ASSERT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+  ASSERT_EQ(grid.queryCell(2.45, 0.05), CellClass::LOW_CLEARANCE);
+
+  // Z-reference jumps +0.16 m (below shiftVerticalFrame moving threshold, e.g. post-lift / Z-jump).
+  grid.markZShiftEpoch(1.05, true);
+  grid.updateRobotPose(0.20, 0.0, 0.16, 0.30);
+
+  // Fresh post-epoch scan at t=1.10 (only 0.10 s after pre-epoch!): floor at z=+0.16 + real wall at x=1.95.
+  std::vector<Point3D> post_scan;
+  appendFlatSurface(post_scan, 0.5, 3.0, -1.0, 1.0, 0.16, 0.05);
+  for (double y = -0.35; y <= 0.35; y += 0.10) {
+    for (double z = 0.20; z <= 0.56; z += 0.04) {
+      post_scan.push_back({1.95, y, z});
+    }
+  }
+  grid.insertPoints(post_scan, 1.10);
+  grid.classify(1.10);
+
+  // Flat floor MUST remain FREE (ZERO double-floor fake wall!), real wall MUST remain HARD_OBSTACLE,
+  // and confirmed tunnel beam MUST stay latched LOW_CLEARANCE!
+  EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.25, -0.35), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.95, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(2.45, 0.05), CellClass::LOW_CLEARANCE);
+}
+
+TEST(ClearanceGridTest, ZShiftEpochExpiresUntouchedStaleFloorAndInvalidatesPreJumpGroundMemory)
+{
+  // Ensures untouched pre-epoch floor cells expire after z_shift_stale_grace_sec (0.25 s) AND
+  // invalidated pre-jump ground memory (z=0.0) never turns adjacent post-jump floor (z=+0.16)
+  // into st_mem fake walls!
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.z_shift_stale_grace_sec = 0.25;
+  p.max_step_height = 0.10;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  std::vector<Point3D> pre_scan;
+  appendFlatSurface(pre_scan, 0.5, 2.5, -0.8, 0.8, 0.0, 0.05);
+  grid.insertPoints(pre_scan, 1.0);
+  grid.classify(1.0);
+  ASSERT_EQ(grid.queryCell(0.85, 0.05), CellClass::FREE);
+  ASSERT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+
+  grid.markZShiftEpoch(1.05, true);
+  grid.updateRobotPose(0.20, 0.0, 0.16, 0.30);
+
+  // Only rescan x in [1.2, 2.5] at z=+0.16 (leaving x in [0.5, 1.1] untouched in blind spot!).
+  std::vector<Point3D> partial_post;
+  appendFlatSurface(partial_post, 1.2, 2.5, -0.8, 0.8, 0.16, 0.05);
+  grid.insertPoints(partial_post, 1.35);
+  grid.classify(1.35);  // now_sec - epoch = 0.30 s > 0.25 s grace
+
+  // Untouched pre-epoch cell (0.85, 0.05) expired cleanly; boundary post-jump floor (1.25, 0.05)
+  // MUST be FREE (NOT turned into st_mem HARD_OBSTACLE by old z=0.0 ground memory!).
+  EXPECT_EQ(grid.queryCell(0.85, 0.05), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(1.25, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+}

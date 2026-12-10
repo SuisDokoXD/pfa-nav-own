@@ -1368,4 +1368,67 @@ TEST(TunnelGeometryTest, OffCenterFlankBrushRoutesToApproachWhileTrappedOrUnderB
   EXPECT_FALSE(shouldRouteOffCenterToApproach(open_off));
 }
 
+TEST(TunnelGeometryTest, DetectTunnelAlongPathLTurnUsesStraightInteriorChord)
+{
+  // Reproduces Leg 2 / Leg 7 90-deg L-turn approach into Outpost ramp tunnel:
+  // Path travels East along y=5.95, curves 90-deg right right at the tunnel mouth (x=4.67, y=5.80),
+  // then runs dead straight South (-90 deg) through the tunnel mask y in [4.20, 5.85].
+  std::vector<Point2D> path;
+  // East approach: x in [2.5, 4.1], y = 5.95
+  for (int i = 0; i <= 16; ++i) {
+    path.push_back({2.5 + 0.1 * i, 5.95});
+  }
+  // 90-deg circular arc fillet of radius 0.57 m centered at (4.10, 5.38), angle +90 deg -> 0 deg
+  for (int i = 1; i <= 12; ++i) {
+    const double ang = (0.5 * kPi) * (1.0 - static_cast<double>(i) / 12.0);
+    path.push_back({4.10 + 0.57 * std::cos(ang), 5.38 + 0.57 * std::sin(ang)});
+  }
+  // Straight South tunnel interior + exit: x = 4.67, y from 5.30 down to 3.20
+  for (int i = 1; i <= 21; ++i) {
+    path.push_back({4.67, 5.38 - 0.1 * i});
+  }
+
+  auto mask = [](const Point2D & p) {
+    return (p.x >= 4.25 && p.x <= 5.10 && p.y >= 4.20 && p.y <= 5.85);
+  };
+  TunnelEstimatorParams est_p;
+  PathTriggerParams trig_p;
+  trig_p.trigger_by_narrow_walls = false;
+  trig_p.max_lookahead_m = 2.50;
+  trig_p.min_low_clearance_hits = 2;
+
+  const Point2D robot{3.20, 5.95};
+  const PathTunnelTrigger trig = detectTunnelAlongPath(path, robot, {}, est_p, trig_p, mask);
+  ASSERT_TRUE(trig.triggered);
+  ASSERT_TRUE(trig.by_low_clearance);
+  // Must align with the straight -90 deg tunnel interior, NOT the ~-50 deg mouth corner curve!
+  const double err_deg = std::abs(normalizeAngleRad(trig.tunnel_heading_rad - (-0.5 * kPi))) * 180.0 / kPi;
+  EXPECT_LT(err_deg, 5.0) << "Got crooked heading " << (trig.tunnel_heading_rad * 180.0 / kPi) << " deg";
+}
+
+TEST(TunnelGeometryTest, UnstickBottomToMiddleAllowsMediumRampCrestAtLowTilt)
+{
+  // Reproduces Leg 7 Outpost ramp crest belly hang: seesawed at 1.5 deg tilt under confirmed
+  // 0.40 m MEDIUM-only roof (roof_ultra=0, ahead_ultra=0, roof_med=10, ahead_med=14).
+  UnstickMiddleInputs crest;
+  crest.has_lidar_odom = true;
+  crest.has_live_lc = true;
+  crest.robot_tilt_rad = 1.5 * kPi / 180.0;
+  crest.roof_ultra = 0;
+  crest.ahead_ultra = 0;
+  crest.roof_med = 10;
+  crest.ahead_med = 14;
+  EXPECT_TRUE(shouldUnstickLiftBottomToMiddle(crest));
+
+  // If ANY ultra-low cell is ahead at low tilt, must still stay BOTTOM!
+  UnstickMiddleInputs crest_with_ultra = crest;
+  crest_with_ultra.ahead_ultra = 1;
+  EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(crest_with_ultra));
+
+  // Dead-flat ground (0.2 deg) still stays BOTTOM even with medium roof.
+  UnstickMiddleInputs flat_med = crest;
+  flat_med.robot_tilt_rad = 0.2 * kPi / 180.0;
+  EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(flat_med));
+}
+
 }  // namespace tunnel_align

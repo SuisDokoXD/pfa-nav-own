@@ -66,6 +66,18 @@ void ClearanceGrid::reset()
   has_z_ref_ = false;
   z_ref_base_z_ = 0.0;
   z_ref_accum_dxy_ = 0.0;
+  z_shift_epoch_stamp_ = -1e9;
+  z_shift_invalidate_ground_mem_ = false;
+}
+
+void ClearanceGrid::markZShiftEpoch(double epoch_stamp_sec, bool invalidate_ground_memory)
+{
+  if (epoch_stamp_sec > z_shift_epoch_stamp_) {
+    z_shift_epoch_stamp_ = epoch_stamp_sec;
+    z_shift_invalidate_ground_mem_ = invalidate_ground_memory;
+  } else if (invalidate_ground_memory && epoch_stamp_sec >= z_shift_epoch_stamp_ - 1e-3) {
+    z_shift_invalidate_ground_mem_ = true;
+  }
 }
 
 void ClearanceGrid::setParams(const ClearanceParams & params)
@@ -211,8 +223,11 @@ void ClearanceGrid::resetColumnPreservingBins(Column & col, int world_ix, int wo
   col.confirmed_low_clearance = false;
   col.last_ground_z = 0.0;
   col.last_ground_stamp = -1e9;
+  col.last_confirm_obs_stamp = -1e9;
   col.consecutive_hard_frames = 0;
   col.consecutive_low_frames = 0;
+  col.confirmed_obs_hits = 0;
+  col.pure_free_frames = 0;
   col.active = false;
   col.has_ground = false;
   col.has_ground_memory = false;
@@ -424,6 +439,17 @@ void ClearanceGrid::classify(
   // Zero sorting needed and guarantees sequential cache locality + deterministic Pass 2B order.
   active_cols_buf_.clear();
   const double h_req_low_gap = params_.robot_height_low + params_.clearance_margin_low;
+  const double xy_res_p1 = params_.xy_resolution;
+  const double transient_r2_max =
+    params_.transient_decay_max_range * params_.transient_decay_max_range;
+  if (z_shift_epoch_stamp_ > now_sec + 1.0) {
+    z_shift_epoch_stamp_ = -1e9;
+    z_shift_invalidate_ground_mem_ = false;
+  }
+  const bool has_z_epoch =
+    (params_.z_shift_stale_grace_sec > 0.0) && (z_shift_epoch_stamp_ > -1e8);
+  const bool epoch_grace_expired =
+    has_z_epoch && ((now_sec - z_shift_epoch_stamp_) > params_.z_shift_stale_grace_sec);
 
   auto processColumnPass1 = [&](int sy, int sx, int w, int bit) {
     Column * col = &columns_[static_cast<size_t>(sy * grid_width_ + sx)];
@@ -456,6 +482,33 @@ void ClearanceGrid::classify(
     // (skip decay/pruning while frozen so static map is preserved during lift).
     if (!frozen_ && !col->bins.empty()) {
       const bool do_decay = (params_.decay_time > 0.0);
+      const double col_cx = (static_cast<double>(col->world_ix) + 0.5) * xy_res_p1;
+      const double col_cy = (static_cast<double>(col->world_iy) + 0.5) * xy_res_p1;
+      const double col_r2 =
+        (col_cx - robot_x_) * (col_cx - robot_x_) + (col_cy - robot_y_) * (col_cy - robot_y_);
+      const bool young_non_persistent =
+        (params_.transient_obstacle_decay_time > 0.0) &&
+        (!pose_initialized_ || col_r2 <= transient_r2_max) &&
+        !col->confirmed_low_clearance &&
+        (col->confirmed_obs_hits < params_.persistent_obstacle_hits);
+      bool col_has_post_epoch_bin = false;
+      if (has_z_epoch && !epoch_grace_expired) {
+        for (const auto & bin : col->bins) {
+          if (bin.last_stamp >= z_shift_epoch_stamp_) {
+            col_has_post_epoch_bin = true;
+            break;
+          }
+        }
+      }
+      const bool drop_pre_epoch_bins =
+        has_z_epoch && (epoch_grace_expired || col_has_post_epoch_bin);
+      if (drop_pre_epoch_bins && z_shift_invalidate_ground_mem_ &&
+          col->has_ground_memory && !col->confirmed_low_clearance &&
+          col->last_ground_stamp < z_shift_epoch_stamp_)
+      {
+        col->has_ground_memory = false;
+        col->last_ground_stamp = -1e9;
+      }
       double fresh_min_z = std::numeric_limits<double>::infinity();
       double fresh_max_z = -std::numeric_limits<double>::infinity();
       uint32_t fresh_pts = 0;
@@ -467,6 +520,14 @@ void ClearanceGrid::classify(
         const double age = now_sec - bins[br].last_stamp;
         if (do_decay && age > params_.decay_time) {
           continue;
+        }
+        if (drop_pre_epoch_bins && bins[br].last_stamp < z_shift_epoch_stamp_) {
+          continue;
+        }
+        if (young_non_persistent && age > params_.transient_obstacle_decay_time) {
+          if (!col->has_ground_memory || bins[br].max_z > col->last_ground_z + 0.06) {
+            continue;
+          }
         }
         if (age <= 0.25) {
           if (bins[br].min_z < fresh_min_z) {
@@ -487,7 +548,7 @@ void ClearanceGrid::classify(
       bins.resize(bw);
 
       // Prune stale vertical Z-drift ghost tails clinging just beneath or above actively-scanned
-      // fresh hits: during lifter strokes or slopes, Point-LIO odom Z can shift +/-5..15 cm within
+      // fresh hits: during lifter strokes or slopes, Point-LIO odom Z can shift +/-5..20 cm within
       // decay_time, leaving older bins (age > 0.35..0.40 s) smeared below/above the fresh surface
       // and falsely triggering cluster0_thick or sub-beam ovhL obstacles. Genuine overhead beams
       // (>= 0.21 m above floor) and live walls (thick fresh bins) remain untouched.
@@ -499,7 +560,7 @@ void ClearanceGrid::classify(
         for (size_t tr = 0; tr < bins.size(); ++tr) {
           const ZBin & bin = bins[tr];
           const double age = now_sec - bin.last_stamp;
-          if (age > 0.35 && bin.max_z < fresh_min_z && (fresh_min_z - bin.min_z) <= 0.17) {
+          if (age > 0.35 && bin.max_z < fresh_min_z && (fresh_min_z - bin.min_z) <= 0.20) {
             continue;
           }
           if (fresh_is_thin_surface && age > 0.40 && bin.min_z > fresh_max_z &&
@@ -550,10 +611,21 @@ void ClearanceGrid::classify(
         col->active = true;
         col->classification = CellClass::LOW_CLEARANCE;
         active_cols_buf_.push_back(col);
-      } else if (!col->has_ground_memory && col->consecutive_hard_frames == 0 &&
-                 col->consecutive_low_frames == 0)
-      {
-        row_bits_[static_cast<size_t>(sy * row_words_ + w)] &= ~(1ULL << bit);
+      } else {
+        col->consecutive_hard_frames = 0;
+        col->consecutive_low_frames = 0;
+        col->confirmed_obs_hits = 0;
+        col->last_confirm_obs_stamp = -1e9;
+        if (has_z_epoch && z_shift_invalidate_ground_mem_ &&
+            col->has_ground_memory && !col->confirmed_low_clearance &&
+            col->last_ground_stamp < z_shift_epoch_stamp_)
+        {
+          col->has_ground_memory = false;
+          col->last_ground_stamp = -1e9;
+        }
+        if (!col->has_ground_memory) {
+          row_bits_[static_cast<size_t>(sy * row_words_ + w)] &= ~(1ULL << bit);
+        }
       }
       return;
     }
@@ -1872,6 +1944,7 @@ void ClearanceGrid::classify(
       }
       int hard_neighbors = 0;
       int free_neighbors = 0;
+      const Column * sole_hard_nb = nullptr;
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
           if (dx == 0 && dy == 0) {
@@ -1883,13 +1956,43 @@ void ClearanceGrid::classify(
           }
           if (nb->classification == CellClass::HARD_OBSTACLE) {
             hard_neighbors++;
+            sole_hard_nb = nb;
           } else if (nb->classification == CellClass::FREE) {
             free_neighbors++;
           }
         }
       }
+      bool is_exact_two_cell_pair = false;
+      if (hard_neighbors == 1 && free_neighbors >= 5 && sole_hard_nb != nullptr) {
+        int nb_hard = 0;
+        int nb_free = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            const Column * nb2 = findColumn(sole_hard_nb->world_ix + dx, sole_hard_nb->world_iy + dy);
+            if (!nb2 || !nb2->active) {
+              continue;
+            }
+            if (nb2->classification == CellClass::HARD_OBSTACLE) {
+              nb_hard++;
+            } else if (nb2->classification == CellClass::FREE) {
+              nb_free++;
+            }
+          }
+        }
+        is_exact_two_cell_pair = (nb_hard == 1 && nb_free >= 5);
+      }
+      const bool clear_two_cell_island =
+        params_.despeckle_two_cell_open_islands && is_exact_two_cell_pair &&
+        col->pure_free_frames >= 3 &&
+        col->confirmed_obs_hits < params_.persistent_obstacle_hits &&
+        sole_hard_nb->pure_free_frames >= 3 &&
+        sole_hard_nb->confirmed_obs_hits < params_.persistent_obstacle_hits;
       if ((hard_neighbors == 0 && free_neighbors >= 2) ||
-          (hard_neighbors <= 1 && free_neighbors >= 5 && !col->cluster0_thick))
+          (is_exact_two_cell_pair && !col->cluster0_thick) ||
+          clear_two_cell_island)
       {
         to_clear_buf_.push_back(col);
       }
@@ -1940,7 +2043,55 @@ void ClearanceGrid::classify(
   for (Column * col : active_cols) {
     if (col->classification == CellClass::HARD_OBSTACLE) {
       col->consecutive_low_frames = 0;
-      col->consecutive_hard_frames += 1;
+      if (col->last_confirm_obs_stamp > now_sec + 0.5) {
+        col->last_confirm_obs_stamp = -1e9;
+      }
+      double latest_obs_stamp = -std::numeric_limits<double>::infinity();
+      const bool has_same_col_floor_p5 = col->has_ground && !col->is_step_obstacle;
+      for (const auto & bin : col->bins) {
+        if (has_same_col_floor_p5) {
+          if (bin.max_z <= col->surface_z + 0.06) {
+            continue;
+          }
+        } else if (bin.max_z < col->cluster0_min_z - 0.01) {
+          continue;
+        }
+        if (bin.last_stamp > latest_obs_stamp) {
+          latest_obs_stamp = bin.last_stamp;
+        }
+      }
+      const bool new_distinct_scan =
+        std::isfinite(latest_obs_stamp) &&
+        (latest_obs_stamp > col->last_confirm_obs_stamp + params_.confirm_min_scan_dt);
+      if (params_.require_distinct_scan_confirm) {
+        if (new_distinct_scan) {
+          col->last_confirm_obs_stamp = latest_obs_stamp;
+          col->consecutive_hard_frames += 1;
+          if (col->confirmed_obs_hits < 60000) {
+            col->confirmed_obs_hits += 1;
+          }
+        } else if (!frozen_ && col->consecutive_hard_frames < min_confirm) {
+          const double unconf_timeout =
+            (params_.transient_obstacle_decay_time > 0.0) ?
+            std::max(0.25, params_.transient_obstacle_decay_time) : 0.35;
+          if (!std::isfinite(latest_obs_stamp) || (now_sec - latest_obs_stamp) > unconf_timeout) {
+            col->consecutive_hard_frames = 0;
+            col->confirmed_obs_hits = 0;
+            col->last_confirm_obs_stamp = -1e9;
+          }
+        }
+      } else {
+        col->consecutive_hard_frames += 1;
+        if (new_distinct_scan) {
+          col->last_confirm_obs_stamp = latest_obs_stamp;
+          if (col->confirmed_obs_hits < 60000) {
+            col->confirmed_obs_hits += 1;
+          }
+        }
+      }
+      if (col->consecutive_hard_frames >= 12) {
+        col->pure_free_frames = 0;
+      }
       if (col->consecutive_hard_frames < min_confirm) {
         col->classification = col->has_ground ? CellClass::FREE : CellClass::UNKNOWN;
       } else {
@@ -1962,12 +2113,15 @@ void ClearanceGrid::classify(
       }
     } else if (col->classification == CellClass::LOW_CLEARANCE) {
       col->consecutive_hard_frames = 0;
+      col->confirmed_obs_hits = 0;
+      col->last_confirm_obs_stamp = -1e9;
       if (col->has_overhead) {
         col->consecutive_low_frames += 1;
         if (col->consecutive_low_frames >= min_low_confirm) {
           col->low_clearance_latch_until = now_sec + params_.low_clearance_latch_time;
           col->latched_clearance_m = col->overhead_min_z - col->surface_z;
           col->confirmed_low_clearance = true;
+          col->pure_free_frames = 0;
           col->last_ground_z = col->surface_z;
           col->last_ground_stamp = now_sec;
         } else if (now_sec > col->low_clearance_latch_until) {
@@ -1977,11 +2131,25 @@ void ClearanceGrid::classify(
     } else {
       col->consecutive_hard_frames = 0;
       col->consecutive_low_frames = 0;
+      col->confirmed_obs_hits = 0;
+      col->last_confirm_obs_stamp = -1e9;
       // Persist verified traversable road elevation in static ground memory so close-range
       // horizontal LiDAR floor blind spots (<= 3.28 m) still resolve 0.12 m curbs and low beams.
       if (col->is_traversable_ground && col->classification == CellClass::FREE && !col->has_overhead) {
         col->last_ground_z = col->surface_z;
         col->last_ground_stamp = now_sec;
+        if (!col->cluster0_thick && col->slope_rad <= 0.18) {
+          bool clean_floor = !col->bins.empty();
+          for (const auto & bin : col->bins) {
+            if (bin.max_z > col->surface_z + 0.08) {
+              clean_floor = false;
+              break;
+            }
+          }
+          if (clean_floor && col->pure_free_frames < 60000U) {
+            ++col->pure_free_frames;
+          }
+        }
       }
     }
   }

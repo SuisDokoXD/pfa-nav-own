@@ -1129,34 +1129,26 @@ PathTunnelTrigger detectTunnelAlongPath(
     return out;
   }
 
-  auto sampleAt = [&](double target_s, Point2D & pos, double & heading) -> bool {
+  auto samplePosAt = [&](double target_s) -> Point2D {
     size_t i = idx0;
     while (i + 1 < path_odom.size() && cum_s[i + 1] < target_s) {
       ++i;
     }
     if (i + 1 >= path_odom.size()) {
-      pos = path_odom.back();
-    } else {
-      const double seg = cum_s[i + 1] - cum_s[i];
-      const double t = (seg > 1e-6) ? std::clamp((target_s - cum_s[i]) / seg, 0.0, 1.0) : 0.0;
-      pos = {
-        path_odom[i].x + t * (path_odom[i + 1].x - path_odom[i].x),
-        path_odom[i].y + t * (path_odom[i + 1].y - path_odom[i].y)};
+      return path_odom.back();
     }
+    const double seg = cum_s[i + 1] - cum_s[i];
+    const double t = (seg > 1e-6) ? std::clamp((target_s - cum_s[i]) / seg, 0.0, 1.0) : 0.0;
+    return {
+      path_odom[i].x + t * (path_odom[i + 1].x - path_odom[i].x),
+      path_odom[i].y + t * (path_odom[i + 1].y - path_odom[i].y)};
+  };
+
+  auto sampleAt = [&](double target_s, Point2D & pos, double & heading) -> bool {
+    pos = samplePosAt(target_s);
     // Tangent from chord ~0.40 m ahead along path
     const double ahead_s = std::min(total_rem, target_s + 0.40);
-    size_t j = i;
-    while (j + 1 < path_odom.size() && cum_s[j + 1] < ahead_s) {
-      ++j;
-    }
-    Point2D pos_ahead = path_odom.back();
-    if (j + 1 < path_odom.size()) {
-      const double seg = cum_s[j + 1] - cum_s[j];
-      const double t = (seg > 1e-6) ? std::clamp((ahead_s - cum_s[j]) / seg, 0.0, 1.0) : 0.0;
-      pos_ahead = {
-        path_odom[j].x + t * (path_odom[j + 1].x - path_odom[j].x),
-        path_odom[j].y + t * (path_odom[j + 1].y - path_odom[j].y)};
-    }
+    const Point2D pos_ahead = samplePosAt(ahead_s);
     const double dx = pos_ahead.x - pos.x;
     const double dy = pos_ahead.y - pos.y;
     if (std::hypot(dx, dy) < 0.08) {
@@ -1254,9 +1246,46 @@ PathTunnelTrigger detectTunnelAlongPath(
   }
 
   if (lc_hits >= trig_params.min_low_clearance_hits) {
+    // Trace the full first contiguous low-clearance run starting at first_lc_s (even slightly
+    // beyond max_s) so 90-deg L-turn approaches compute the tunnel axis from the straight
+    // tunnel interior chord instead of the curved corner fillet at the doorway mouth!
+    double run_end_s = first_lc_s;
+    const double scan_limit_s = std::min(total_rem, first_lc_s + 2.20);
+    int miss_streak = 0;
+    for (double sr = first_lc_s + step; sr <= scan_limit_s + 1e-6; sr += step) {
+      const Point2D rpt = samplePosAt(sr);
+      if (is_low_clearance && is_low_clearance(rpt)) {
+        run_end_s = sr;
+        miss_streak = 0;
+      } else {
+        if (++miss_streak >= 2) {
+          break;
+        }
+      }
+    }
+
+    double best_lc_heading = first_lc_heading;
+    const double run_len = run_end_s - first_lc_s;
+    if (run_len >= 0.45) {
+      // Trim 20% at entry and 15% at exit to avoid curved corner fillets right outside either mouth.
+      double s_a = first_lc_s + 0.20 * run_len;
+      double s_b = run_end_s - 0.15 * run_len;
+      if ((s_b - s_a) < 0.30) {
+        s_a = first_lc_s;
+        s_b = run_end_s;
+      }
+      const Point2D pa = samplePosAt(s_a);
+      const Point2D pb = samplePosAt(s_b);
+      const double dx = pb.x - pa.x;
+      const double dy = pb.y - pa.y;
+      if (std::hypot(dx, dy) >= 0.25) {
+        best_lc_heading = std::atan2(dy, dx);
+      }
+    }
+
     out.triggered = true;
     out.by_low_clearance = true;
-    out.tunnel_heading_rad = first_lc_heading;
+    out.tunnel_heading_rad = best_lc_heading;
     out.dist_along_path_m = first_lc_s;
     out.trigger_point_odom = first_lc_pt;
     // If bilateral flanking curbs/walls exist around the low-clearance gantry beam, refine
@@ -1267,7 +1296,7 @@ PathTunnelTrigger detectTunnelAlongPath(
       p_lc.roi_max_x = 1.20;
       p_lc.max_heading_correction_deg = 25.0;
       const TunnelEstimate lc_est =
-        estimateTunnelFromWalls(obstacle_pts, first_lc_pt, first_lc_heading, p_lc, false);
+        estimateTunnelFromWalls(obstacle_pts, first_lc_pt, best_lc_heading, p_lc, false);
       if (lc_est.valid && lc_est.corridor_width_m <= trig_params.max_narrow_corridor_width_m) {
         const double nx = -std::sin(lc_est.axis_heading_rad);
         const double ny = std::cos(lc_est.axis_heading_rad);
@@ -1631,10 +1660,18 @@ bool shouldUnstickLiftBottomToMiddle(const UnstickMiddleInputs & in)
   if (in.tried_middle_this_traverse || in.middle_stalled_this_traverse) {
     return false;
   }
-  // Never lift BOTTOM -> MIDDLE on flat/near-flat ground (< 4.0 deg): flat stalls are side-wall
-  // snags or floor blockers, NEVER ramp-crest belly hangs, and lifting risks hitting the beam!
+  // Never lift BOTTOM -> MIDDLE on flat/near-flat ground (< 4.0 deg) under an ultra-low beam:
+  // flat stalls are side-wall snags or floor blockers, NEVER ramp-crest belly hangs.
+  // Exception: on a confirmed 0.40 m MEDIUM-only ramp crest (zero ultra-low overhead/ahead,
+  // strong roof_med >= 6 and ahead_med >= 4), the chassis can seesaw across the breakover apex
+  // at 0.8..3.9 deg tilt while MIDDLE (0.348 m) still has >5 cm roof clearance.
   const bool on_ramp_tilt = in.has_lidar_odom && (in.robot_tilt_rad >= 4.0 * kPi / 180.0);
-  if (!on_ramp_tilt) {
+  const bool on_medium_ramp_crest =
+    in.has_lidar_odom && in.has_live_lc &&
+    (in.robot_tilt_rad >= 0.8 * kPi / 180.0) &&
+    (in.roof_ultra == 0) && (in.ahead_ultra == 0) &&
+    (in.roof_med >= 6) && (in.ahead_med >= 4);
+  if (!on_ramp_tilt && !on_medium_ramp_crest) {
     return false;
   }
   if (!in.has_live_lc || in.roof_ultra <= 1) {

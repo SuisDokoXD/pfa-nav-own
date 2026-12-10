@@ -228,6 +228,14 @@ private:
     params_.decay_time = declare_parameter<double>("decay_time", params_.decay_time);
     params_.single_hit_decay_time =
       declare_parameter<double>("single_hit_decay_time", params_.single_hit_decay_time);
+    params_.transient_obstacle_decay_time = declare_parameter<double>(
+      "transient_obstacle_decay_time", params_.transient_obstacle_decay_time);
+    params_.transient_decay_max_range = declare_parameter<double>(
+      "transient_decay_max_range", params_.transient_decay_max_range);
+    params_.persistent_obstacle_hits = declare_parameter<int>(
+      "persistent_obstacle_hits", params_.persistent_obstacle_hits);
+    params_.z_shift_stale_grace_sec = declare_parameter<double>(
+      "z_shift_stale_grace_sec", params_.z_shift_stale_grace_sec);
     params_.low_clearance_latch_time =
       declare_parameter<double>("low_clearance_latch_time", params_.low_clearance_latch_time);
     params_.min_rel_z = declare_parameter<double>("min_rel_z", params_.min_rel_z);
@@ -260,10 +268,16 @@ private:
       declare_parameter<double>("max_step_height", params_.max_step_height);
     params_.despeckle_isolated_obstacles = declare_parameter<bool>(
       "despeckle_isolated_obstacles", params_.despeckle_isolated_obstacles);
+    params_.despeckle_two_cell_open_islands = declare_parameter<bool>(
+      "despeckle_two_cell_open_islands", params_.despeckle_two_cell_open_islands);
     params_.min_plane_fit_neighbors =
       declare_parameter<int>("min_plane_fit_neighbors", params_.min_plane_fit_neighbors);
     params_.min_obstacle_confirm_frames =
       declare_parameter<int>("min_obstacle_confirm_frames", params_.min_obstacle_confirm_frames);
+    params_.require_distinct_scan_confirm = declare_parameter<bool>(
+      "require_distinct_scan_confirm", params_.require_distinct_scan_confirm);
+    params_.confirm_min_scan_dt = declare_parameter<double>(
+      "confirm_min_scan_dt", params_.confirm_min_scan_dt);
     params_.robot_height_high =
       declare_parameter<double>("robot_height_high", params_.robot_height_high);
     params_.robot_height_low =
@@ -303,6 +317,20 @@ private:
         params_.decay_time = p.as_double();
       } else if (name == "single_hit_decay_time") {
         params_.single_hit_decay_time = p.as_double();
+      } else if (name == "transient_obstacle_decay_time") {
+        params_.transient_obstacle_decay_time = p.as_double();
+      } else if (name == "transient_decay_max_range") {
+        params_.transient_decay_max_range = p.as_double();
+      } else if (name == "persistent_obstacle_hits") {
+        params_.persistent_obstacle_hits = static_cast<int>(p.as_int());
+      } else if (name == "z_shift_stale_grace_sec") {
+        params_.z_shift_stale_grace_sec = p.as_double();
+      } else if (name == "despeckle_two_cell_open_islands") {
+        params_.despeckle_two_cell_open_islands = p.as_bool();
+      } else if (name == "require_distinct_scan_confirm") {
+        params_.require_distinct_scan_confirm = p.as_bool();
+      } else if (name == "confirm_min_scan_dt") {
+        params_.confirm_min_scan_dt = p.as_double();
       } else if (name == "sensor_blind_radius") {
         params_.sensor_blind_radius = p.as_double();
       } else if (name == "robot_height_high") {
@@ -374,8 +402,36 @@ private:
     latest_lidar_odom_z_ = msg->pose.pose.position.z;
     const double base_z = computeGroundBaseZ(
       latest_lidar_odom_tf_, latest_t_l2b_, has_latest_t_l2b_, current_lidar_z_offset_);
-    latest_base_z_ = base_z;
     const double odom_t = rclcpp::Time(msg->header.stamp).seconds();
+    if (has_odom_ && !(freeze_during_lift_ && !lifter_transformable_)) {
+      const double dbz = std::abs(base_z - latest_base_z_);
+      const double cos_tilt = std::clamp(latest_lidar_odom_tf_.getBasis()[2][2], -1.0, 1.0);
+      const double tilt_deg = std::acos(cos_tilt) * 180.0 / M_PI;
+      bool flat_window_jump = false;
+      if (tilt_deg < 4.0 && odom_t > 0.0) {
+        if (!has_flat_z_ref_ || odom_t < flat_z_ref_stamp_ || (odom_t - flat_z_ref_stamp_) > 0.25) {
+          has_flat_z_ref_ = true;
+          flat_z_ref_base_z_ = base_z;
+          flat_z_ref_stamp_ = odom_t;
+        } else if (std::abs(base_z - flat_z_ref_base_z_) >= 0.09) {
+          flat_window_jump = true;
+          flat_z_ref_base_z_ = base_z;
+          flat_z_ref_stamp_ = odom_t;
+        }
+      } else {
+        has_flat_z_ref_ = false;
+      }
+      if (dbz >= 0.08 || (tilt_deg < 4.0 && dbz >= 0.06) || flat_window_jump) {
+        const double epoch_sec =
+          (last_scan_stamp_sec_ > 0.0) ? (last_scan_stamp_sec_ + 0.005) : odom_t;
+        grid_.markZShiftEpoch(epoch_sec, true);
+        RCLCPP_WARN_THROTTLE(
+          this->get_logger(), *this->get_clock(), 1000,
+          "[Z_EPOCH] Abrupt non-lift base_z jump %.3f -> %.3f (dbz=%.3fm tilt=%.1fdeg flat_win=%d): purging stale floor bins",
+          latest_base_z_, base_z, dbz, tilt_deg, flat_window_jump ? 1 : 0);
+      }
+    }
+    latest_base_z_ = base_z;
     if (odom_t > 0.0) {
       if (latest_odom_stamp_sec_ > 0.0 && odom_t < latest_odom_stamp_sec_ - 1.0) {
         pending_extra_clouds_.clear();
@@ -409,6 +465,7 @@ private:
       return;
     }
     std::lock_guard<std::mutex> lock(mtx_);
+    const bool was_transformable = lifter_transformable_;
     const int pos = msg->data[0];           // 0=TOP, 1=BOTTOM, 2=MIDDLE
     const bool transformable = (msg->data[1] != 0);
     lifter_transformable_ = transformable;
@@ -428,6 +485,10 @@ private:
     if (freeze_during_lift_) {
       grid_.setFrozen(!transformable);
       if (!transformable) {
+        if (was_transformable && has_odom_) {
+          pre_lift_base_z_ = latest_base_z_;
+          has_pre_lift_base_z_ = true;
+        }
         // Freeze grid pose & offset strictly at pre-lift values for the entire stroke:
         // lifter_pos_ stays at the starting state (e.g. 0=TOP) while lidar_odometry Z drops
         // by -9..19 cm, so recomputing base_z mid-stroke would falsely drop base_z and turn
@@ -448,6 +509,16 @@ private:
       latest_base_z_ = computeGroundBaseZ(
         latest_lidar_odom_tf_, latest_t_l2b_, has_latest_t_l2b_, current_lidar_z_offset_);
       grid_.updateRobotPose(robot_x_, robot_y_, latest_base_z_, current_lidar_z_offset_);
+    }
+    if (freeze_during_lift_ && !was_transformable && transformable) {
+      pending_extra_clouds_.clear();
+      const bool big_lift_z_shift =
+        has_pre_lift_base_z_ && has_odom_ && (std::abs(latest_base_z_ - pre_lift_base_z_) >= 0.06);
+      const double epoch_sec =
+        (last_scan_stamp_sec_ > 0.0) ? (last_scan_stamp_sec_ + 0.005) : now_sec;
+      grid_.markZShiftEpoch(epoch_sec, big_lift_z_shift);
+      has_pre_lift_base_z_ = false;
+      has_flat_z_ref_ = false;
     }
   }
 
@@ -1147,6 +1218,11 @@ private:
   double current_lidar_z_offset_ = 0.256;
   int lifter_pos_ = 0;
   bool lifter_transformable_ = true;
+  bool has_pre_lift_base_z_ = false;
+  double pre_lift_base_z_ = 0.0;
+  bool has_flat_z_ref_ = false;
+  double flat_z_ref_base_z_ = 0.0;
+  double flat_z_ref_stamp_ = 0.0;
 
   bool has_odom_ = false;
   bool has_cloud_ = false;

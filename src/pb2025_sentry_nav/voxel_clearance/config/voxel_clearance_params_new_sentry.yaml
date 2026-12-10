@@ -37,6 +37,12 @@ voxel_clearance:
     decay_time: 1.5
     # Expire vertically isolated 1-hit flying-pixel/blooming outliers before 4-frame (0.40s) confirm
     single_hit_decay_time: 0.22
+    # Aggressive fast-cleanup for young/transient near-field obstacles while keeping >=10-scan walls at 1.5s
+    transient_obstacle_decay_time: 0.30
+    transient_decay_max_range: 5.5
+    persistent_obstacle_hits: 10
+    # Purge pre-lift / pre-Z-jump double-floor ghost bins immediately on fresh post-epoch scan (max 0.25s grace)
+    z_shift_stale_grace_sec: 0.25
     low_clearance_latch_time: 18.0
 
     # Slope-aware vertical crop relative to chassis base_z
@@ -67,8 +73,11 @@ voxel_clearance:
     max_traversable_slope_deg: 30.0
     max_step_height: 0.10
     despeckle_isolated_obstacles: true
+    despeckle_two_cell_open_islands: true
     min_plane_fit_neighbors: 5
     min_obstacle_confirm_frames: 4
+    require_distinct_scan_confirm: true
+    confirm_min_scan_dt: 0.04
     min_low_clearance_confirm_frames: 3
     max_suspended_overhead_range: 3.8
     # Strict hollow-only mode (no floor-less one-sided wall/slope guessing): only true same-column

@@ -49,6 +49,16 @@ struct ClearanceParams
   // suppresses 1-shot flying-pixel / blooming outliers before they confirm as HARD_OBSTACLE while
   // keeping multi-hit cells and vertically spanned walls/robots/curbs for the full decay_time.
   double single_hit_decay_time = 0.0;
+  // Fast decay (sec) for unconfirmed or young (< persistent_obstacle_hits distinct scans) obstacle
+  // bins within transient_decay_max_range (m). <= 0 disables (legacy). Persistent static walls
+  // (>= persistent_obstacle_hits) and confirmed LOW_CLEARANCE retain the full decay_time.
+  double transient_obstacle_decay_time = 0.0;
+  double transient_decay_max_range = 5.5;
+  int persistent_obstacle_hits = 10;
+  // Max grace window (sec) to keep un-refreshed pre-epoch bins after a lift completion or abrupt
+  // Z-reference jump (markZShiftEpoch). Fresh post-epoch scans immediately purge pre-epoch bins
+  // in the same column, eliminating double-floor fake-wall rings. <= 0 disables.
+  double z_shift_stale_grace_sec = 0.25;
   double ground_memory_time = 60.0;
   double low_clearance_latch_time = 6.0;
 
@@ -77,8 +87,16 @@ struct ClearanceParams
   double max_traversable_slope_deg = 30.0;
   double max_step_height = 0.12;
   bool despeckle_isolated_obstacles = true;
+  // Also prune exact 2-cell connected non-persistent HARD_OBSTACLE micro-islands on verified open
+  // floor (pure_free_frames >= 3) surrounded by FREE cells without eroding >= 3-cell clusters.
+  bool despeckle_two_cell_open_islands = false;
   int min_plane_fit_neighbors = 5;
   int min_obstacle_confirm_frames = 1;
+  // Require each pre-confirmation increment of consecutive_hard_frames to observe a genuinely new
+  // obstacle scan (timestamp advance >= confirm_min_scan_dt) so 1-scan noise bursts cannot confirm
+  // merely by sitting in decay_time.
+  bool require_distinct_scan_confirm = false;
+  double confirm_min_scan_dt = 0.04;
 
   // Step C: overhead vertical clearance classification (supports dual-height lifter)
   double robot_height_high = 0.55;
@@ -146,6 +164,12 @@ public:
   /// Freeze/unfreeze new point cloud insertion (used during stationary lifter stroke).
   void setFrozen(bool frozen) { frozen_ = frozen; }
   bool isFrozen() const { return frozen_; }
+
+  /// Record a Z-reference shift epoch (e.g. lifter stroke completion or abrupt odom Z-jump).
+  /// Pre-epoch ZBins (< epoch_stamp_sec) are immediately purged from any column receiving fresh
+  /// post-epoch hits (eliminating double-floor ghost walls) and expire after z_shift_stale_grace_sec
+  /// when untouched, while preserving confirmed LOW_CLEARANCE latches.
+  void markZShiftEpoch(double epoch_stamp_sec, bool invalidate_ground_memory = false);
 
   /// Update robot 3D ground-reference pose in odom frame (and optional current LiDAR Z offset).
   void updateRobotPose(
@@ -228,8 +252,11 @@ private:
     double latched_clearance_m = -1.0;
     double overhead_min_z = 0.0;
     double slope_rad = 0.0;
+    double last_confirm_obs_stamp = -1e9;
     int consecutive_hard_frames = 0;
     int consecutive_low_frames = 0;
+    int confirmed_obs_hits = 0;
+    uint16_t pure_free_frames = 0;
   };
 
   int worldToGrid(double v) const;
@@ -272,6 +299,8 @@ private:
   bool has_z_ref_ = false;
   double z_ref_base_z_ = 0.0;
   double z_ref_accum_dxy_ = 0.0;
+  double z_shift_epoch_stamp_ = -1e9;
+  bool z_shift_invalidate_ground_mem_ = false;
   int center_ix_ = 0;
   int center_iy_ = 0;
   int center_slot_x_ = 0;

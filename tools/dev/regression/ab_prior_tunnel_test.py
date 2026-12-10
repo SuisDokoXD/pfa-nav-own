@@ -291,6 +291,10 @@ def main():
         "extra_snapshots": [],
     }
 
+    # 0a & 0b. One-shot direct cross-arena round-trip (Red Home <-> Blue Home, no intermediate waypoints!)
+    report["legs"].append(node.go("0a_DIRECT_RED_TO_BLUE_HOME", +9.69, 0.00, timeout=75.0))
+    report["legs"].append(node.go("0b_DIRECT_BLUE_TO_RED_HOME", -9.69, 0.00, timeout=75.0))
+
     # 1. Red Inner Tunnel direct from spawn
     report["legs"].append(node.go("1_RED_DIRECT", +2.50, +5.95, timeout=40.0))
 

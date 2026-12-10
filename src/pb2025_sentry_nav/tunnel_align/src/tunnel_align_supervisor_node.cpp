@@ -1160,7 +1160,7 @@ private:
                 best_h = cand;
               }
             }
-            if (best_diff <= 28.0 * kPi / 180.0) {
+            if (best_diff <= 42.0 * kPi / 180.0) {
               dw.axis_heading_rad = best_h;
             }
           }
@@ -1677,8 +1677,8 @@ private:
     const PathTunnelTrigger trig = detectTunnelAlongPath(
       path_odom, robot_odom, pts, est_params_, trig_cfg, lc_query);
     bool trig_los_clear = true;
+    double chk_heading = trig.tunnel_heading_rad;
     if (trig.triggered) {
-      double chk_heading = trig.tunnel_heading_rad;
       Point2D chk_center = trig.trigger_point_odom;
       if (usingStaticTunnelMaskLocked()) {
         DoorwayEstimate chk_dw;
@@ -1687,7 +1687,7 @@ private:
         chk_dw.axis_heading_rad = chk_heading;
         chk_dw.opening_width_m = (trig.corridor_width_m > 0.1) ? trig.corridor_width_m : 0.85;
         refinePlanDoorwayWithWallsOrMaskLocked(chk_dw, pts);
-        if (std::abs(normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <= 28.0 * kPi / 180.0) {
+        if (std::abs(normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <= 42.0 * kPi / 180.0) {
           chk_heading = chk_dw.axis_heading_rad;
           chk_center = chk_dw.center_odom;
         }
@@ -1711,7 +1711,7 @@ private:
     if (trig.triggered && trig_los_clear) {
       ahead_confirm_ticks_++;
       if (ahead_confirm_ticks_ >= std::max(1, path_trigger_confirm_ticks_)) {
-        publishAheadHint(true, trig.tunnel_heading_rad, trig.dist_along_path_m);
+        publishAheadHint(true, chk_heading, trig.dist_along_path_m);
         return;
       }
     } else {
@@ -2200,15 +2200,19 @@ private:
                 refinePlanDoorwayWithWallsOrMaskLocked(seed_dw, seed_wall_pts);
                 const double diff = std::abs(
                   normalizeAngleRad(seed_dw.axis_heading_rad - action_seed_heading_odom_));
-                if (diff > 0.5 * kPi / 180.0 && diff <= 28.0 * kPi / 180.0) {
-                  RCLCPP_INFO(
-                    get_logger(),
-                    "STOP_AND_ALIGN_GIMBAL refined plan seed heading %.1fdeg -> %.1fdeg via tunnel mask PCA.",
-                    action_seed_heading_odom_ * 180.0 / kPi,
-                    seed_dw.axis_heading_rad * 180.0 / kPi);
-                  action_seed_heading_odom_ = seed_dw.axis_heading_rad;
-                  has_stop_align_target_ = false;
+                if (diff <= 42.0 * kPi / 180.0) {
+                  // Static tunnel mask PCA confirmed (or already matches) the corridor axis;
+                  // do not let oblique doorway bevel walls pull an already-aligned mask seed off-axis!
                   seed_refined = true;
+                  if (diff > 0.5 * kPi / 180.0) {
+                    RCLCPP_INFO(
+                      get_logger(),
+                      "STOP_AND_ALIGN_GIMBAL refined plan seed heading %.1fdeg -> %.1fdeg via tunnel mask PCA.",
+                      action_seed_heading_odom_ * 180.0 / kPi,
+                      seed_dw.axis_heading_rad * 180.0 / kPi);
+                    action_seed_heading_odom_ = seed_dw.axis_heading_rad;
+                    has_stop_align_target_ = false;
+                  }
                 }
                 break;
               }
@@ -2805,8 +2809,12 @@ private:
       // Only allow early bilateral lock once chassis is ALREADY aligned square, near the tunnel
       // centerline (|lat| <= 0.10 m) and heading agrees tightly (skip when following an exact
       // remembered corridor so return trips always stage cleanly on the flat highland!).
+      // When approaching a painted static tunnel mask doorway, cap early bilateral heading
+      // deviation at 3.5 deg so oblique ramp-mouth bevel walls cannot skew a dead-straight mask axis.
+      const double max_early_lock_err_deg =
+        (usingStaticTunnelMaskLocked() && approach_from_plan_) ? 3.5 : 8.0;
       if (
-        !using_remembered_tunnel_ && est.valid && axis_err_deg <= 8.0 &&
+        !using_remembered_tunnel_ && est.valid && axis_err_deg <= max_early_lock_err_deg &&
         std::abs(est.lateral_offset_m) <= 0.10 && dist_to_doorway <= 1.8 &&
         dist_to_stage <= 0.45)
       {
