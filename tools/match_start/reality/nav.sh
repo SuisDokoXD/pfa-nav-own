@@ -16,6 +16,7 @@ USE_ROBOT_STATE_PUB="${USE_ROBOT_STATE_PUB:-True}"
 USE_LIVOX_DRIVER="${USE_LIVOX_DRIVER:-True}"
 USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-False}"
 USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-False}"
+TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 USE_GIMBAL_BRIDGE="${USE_GIMBAL_BRIDGE:-False}"
 GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
 AUTO_SAVE_MAP="${AUTO_SAVE_MAP:-False}"
@@ -52,7 +53,7 @@ set -u
 
 cd "$WORKSPACE"
 echo "[pfa_navigation] workspace: $WORKSPACE"
-echo "[pfa_navigation] robot_model: $ROBOT_MODEL (slam=$SLAM_MODE, voxel_clearance=$USE_VOXEL_CLEARANCE, tunnel_align=$USE_TUNNEL_ALIGN, gimbal_bridge=$USE_GIMBAL_BRIDGE)"
+echo "[pfa_navigation] robot_model: $ROBOT_MODEL (slam=$SLAM_MODE, voxel_clearance=$USE_VOXEL_CLEARANCE, tunnel_align=$USE_TUNNEL_ALIGN[$TUNNEL_MODE], gimbal_bridge=$USE_GIMBAL_BRIDGE)"
 echo "[pfa_navigation] map: $MAP_FILE"
 echo "[pfa_navigation] point cloud: $PCD_FILE"
 echo "[pfa_navigation] namespace: ${NAMESPACE:-<empty>}"
@@ -69,6 +70,7 @@ launch_args=(
   use_livox_driver:="$USE_LIVOX_DRIVER" \
   use_voxel_clearance:="$USE_VOXEL_CLEARANCE" \
   use_tunnel_align:="$USE_TUNNEL_ALIGN" \
+  tunnel_mode:="$TUNNEL_MODE" \
   use_gimbal_bridge:="$USE_GIMBAL_BRIDGE" \
   gimbal_port:="$GIMBAL_PORT" \
   use_rviz:="$USE_RVIZ" \

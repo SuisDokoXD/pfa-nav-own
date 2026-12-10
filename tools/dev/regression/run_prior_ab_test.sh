@@ -14,6 +14,7 @@ OUT_DIR="${OUT_DIR:-$WS_ROOT/log/regression}"
 MAP_YAML="${MAP_YAML:-$BRINGUP_DIR/map/simulation/game.yaml}"
 PRIOR_PCD="${PRIOR_PCD:-$BRINGUP_DIR/pcd/simulation/game.pcd}"
 USE_RVIZ="${USE_RVIZ:-False}"
+HEADLESS="${HEADLESS:-True}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 PARAMS_FILE="${PARAMS_FILE:-}"
 TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
@@ -72,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       USE_RVIZ="True"
       shift
       ;;
+    --gui)
+      HEADLESS="False"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -121,9 +126,9 @@ bash "$WS_ROOT/tools/dev/maintenance/kill_ros2_leftovers.sh" --include-sim --for
 rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* 2>/dev/null || true
 sleep 1
 
-echo "[$TAG] Launching Gazebo (rmuc_2027, $ROBOT_MODEL)..."
+echo "[$TAG] Launching Gazebo (rmuc_2027, $ROBOT_MODEL, headless=$HEADLESS)..."
 setsid ros2 launch rmu_gazebo_simulator bringup_sim.launch.py \
-  world:=rmuc_2027 robot_model:="$ROBOT_MODEL" \
+  world:=rmuc_2027 robot_model:="$ROBOT_MODEL" headless:="$HEADLESS" \
   > "$OUT_DIR/${TAG}_gz.log" 2>&1 &
 GZ_PID=$!
 

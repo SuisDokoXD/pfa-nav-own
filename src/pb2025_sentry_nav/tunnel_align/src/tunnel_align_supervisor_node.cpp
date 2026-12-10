@@ -1936,7 +1936,8 @@ private:
       return;
     }
     visualization_msgs::msg::MarkerArray arr;
-    const auto stamp = now();
+    // Zero stamp so RViz resolves odom->map with latest TF instead of future-extrapolation flicker.
+    const builtin_interfaces::msg::Time stamp;
 
     // Centerline arrow
     visualization_msgs::msg::Marker arrow;

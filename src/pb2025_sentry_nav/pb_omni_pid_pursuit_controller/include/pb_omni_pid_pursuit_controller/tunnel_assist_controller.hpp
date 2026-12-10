@@ -286,6 +286,9 @@ private:
   rclcpp::Time state_enter_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_compute_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time post_crossing_cooldown_until_{0, 0, RCL_ROS_TIME};
+  bool has_last_exited_tunnel_ = false;
+  tunnel_align::Point2D last_exited_doorway_odom_{0.0, 0.0};
+  double last_exited_axis_rad_ = 0.0;
 
   // Locked tunnel geometry
   double locked_axis_rad_ = 0.0;

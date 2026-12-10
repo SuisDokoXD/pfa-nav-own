@@ -852,15 +852,17 @@ int main(int argc, char ** argv)
       }
       dyn_ekf_processed_in_frame = 0;
       dyn_ekf_skipped_in_frame = 0;
+      bool nhc_lifting = false;
       {
         bool pre_pause_lift = false;
-        if (dyn_filter_params.enable && init_map) {
+        if (init_map && (dyn_filter_params.enable || nhc_vz_sigma > 0.0 || nhc_max_body_vz > 0.0)) {
           const double now_s = nh->now().seconds();
           std::lock_guard<std::mutex> lk(lifter_mtx);
           pre_pause_lift = !lifter_transformable ||
                            (lift_settled_since_sec >= 0.0 &&
                             (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
         }
+        nhc_lifting = pre_pause_lift;
         const double pre_r22 = use_imu_as_input ? kf_input.x_.rot(2, 2) : kf_output.x_.rot(2, 2);
         const double pre_tilt_deg =
           std::acos(std::clamp(pre_r22, -1.0, 1.0)) * (180.0 / M_PI);
@@ -873,6 +875,22 @@ int main(int argc, char ** argv)
                                 dyn_voxel_filter.ekfSkipAllowed() && !pre_pause_lift &&
                                 !pre_tilted && !pre_fast_vz;
       }
+      // Lightweight state-only safety clamp on body-frame vertical velocity during 200 Hz IMU
+      // updates (does NOT modify P, preserving full LiDAR-to-velocity cross-covariance while
+      // preventing extreme lifter end-stop IMU shocks from launching Z free-fall mid-scan).
+      auto clampBodyVzOnly = [&](auto & kf, double cap_vz) {
+        if (!init_map || cap_vz <= 0.0) {
+          return;
+        }
+        const Eigen::Vector3d u =
+          Eigen::Vector3d(kf.x_.rot(0, 2), kf.x_.rot(1, 2), kf.x_.rot(2, 2)).normalized();
+        const Eigen::Vector3d v_cur(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2));
+        const double v_bz = u.dot(v_cur);
+        if (std::isfinite(v_bz) && std::abs(v_bz) > cap_vz) {
+          const Eigen::Vector3d v_clamped = v_cur - (v_bz - std::copysign(cap_vz, v_bz)) * u;
+          kf.x_.vel << v_clamped(0), v_clamped(1), v_clamped(2);
+        }
+      };
       if (!use_imu_as_input) {
         bool imu_upda_cov = false;
         effct_feat_num = 0;
@@ -944,6 +962,9 @@ int main(int argc, char ** argv)
                     propag_time += omp_get_wtime() - propag_imu_start;
                     double solve_imu_start = omp_get_wtime();
                     kf_output.update_iterated_dyn_share_IMU();
+                    if (nhc_max_body_vz > 0.0) {
+                      clampBodyVzOnly(kf_output, nhc_max_body_vz + 0.10);
+                    }
                     solve_time += omp_get_wtime() - solve_imu_start;
                   }
                 }
@@ -1066,6 +1087,9 @@ int main(int argc, char ** argv)
                   imu_next.linear_acceleration.z;
                 // acc_avr_norm = acc_avr * G_m_s2 / acc_norm;
                 kf_output.update_iterated_dyn_share_IMU();
+                if (nhc_max_body_vz > 0.0) {
+                  clampBodyVzOnly(kf_output, nhc_max_body_vz + 0.10);
+                }
                 imu_deque.pop_front();
                 if (imu_deque.empty()) break;
                 imu_last = imu_next;
@@ -1126,6 +1150,9 @@ int main(int argc, char ** argv)
                 time_update_last = get_time_sec(imu_last.header.stamp);  //time_current;
               }
               kf_input.predict(dt, Q_input, input_in, true, false);
+              if (nhc_max_body_vz > 0.0) {
+                clampBodyVzOnly(kf_input, nhc_max_body_vz + 0.10);
+              }
               t_last = get_time_sec(imu_last.header.stamp);
               imu_prop_cov = true;
 
@@ -1266,14 +1293,6 @@ int main(int argc, char ** argv)
       //                     (euler_cur(0), euler_cur(1), euler_cur(2));
       /*** Optional ground-vehicle body-frame NHC-Z constraint: (R^T * v_world).z ~= 0 ***/
       if (init_map && (nhc_vz_sigma > 0.0 || nhc_max_body_vz > 0.0)) {
-        bool nhc_lifting = false;
-        {
-          const double now_s = nh->now().seconds();
-          std::lock_guard<std::mutex> lk(lifter_mtx);
-          nhc_lifting = !lifter_transformable ||
-                        (lift_settled_since_sec >= 0.0 &&
-                         (now_s - lift_settled_since_sec) < dyn_lift_settle_sec);
-        }
         auto applyNhcZ = [&](auto & kf) {
           using CovMat = typename std::decay<decltype(kf.get_P())>::type;
           constexpr int kDim = CovMat::RowsAtCompileTime;
@@ -1303,14 +1322,8 @@ int main(int argc, char ** argv)
             }
           }
           if (nhc_max_body_vz > 0.0) {
-            const double max_vz = nhc_lifting ? (nhc_max_body_vz + 0.15) : nhc_max_body_vz;
-            const Eigen::Vector3d v_cur(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2));
-            const double v_bz = u.dot(v_cur);
-            if (std::isfinite(v_bz) && std::abs(v_bz) > max_vz) {
-              const Eigen::Vector3d v_clamped =
-                v_cur - (v_bz - std::copysign(max_vz, v_bz)) * u;
-              kf.x_.vel << v_clamped(0), v_clamped(1), v_clamped(2);
-            }
+            // Keep ceiling at nhc_max_body_vz (0.35 m/s) even during 0.10 m/s 4-bar lifter strokes.
+            clampBodyVzOnly(kf, nhc_max_body_vz);
           }
         };
         if (use_imu_as_input) {

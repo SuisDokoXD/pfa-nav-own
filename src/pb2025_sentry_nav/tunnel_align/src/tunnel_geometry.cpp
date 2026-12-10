@@ -1668,9 +1668,9 @@ bool shouldUnstickLiftBottomToMiddle(const UnstickMiddleInputs & in)
   const bool on_ramp_tilt = in.has_lidar_odom && (in.robot_tilt_rad >= 4.0 * kPi / 180.0);
   const bool on_medium_ramp_crest =
     in.has_lidar_odom && in.has_live_lc &&
-    (in.robot_tilt_rad >= 0.8 * kPi / 180.0) &&
+    (in.robot_tilt_rad >= 0.5 * kPi / 180.0) &&
     (in.roof_ultra == 0) && (in.ahead_ultra == 0) &&
-    (in.roof_med >= 6) && (in.ahead_med >= 4);
+    (in.roof_med >= 4) && (in.ahead_med >= 4);
   if (!on_ramp_tilt && !on_medium_ramp_crest) {
     return false;
   }

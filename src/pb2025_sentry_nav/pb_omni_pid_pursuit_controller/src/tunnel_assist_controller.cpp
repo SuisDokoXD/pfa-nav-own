@@ -889,12 +889,8 @@ void TunnelAssistController::stepOpenFieldLocked(
   out.override_velocity = false;
   out.bypass_local_costmap_collision = false;
 
-  // Respect post-crossing cooldown so we don't immediately re-trigger on the tunnel we just exited.
-  if (post_crossing_cooldown_until_.nanoseconds() > 0 && now_t < post_crossing_cooldown_until_) {
-    ahead_confirm_ticks_ = 0;
-    publishAheadHint(false, 0.0, 0.0);
-    return;
-  }
+  const bool in_cooldown =
+    (post_crossing_cooldown_until_.nanoseconds() > 0 && now_t < post_crossing_cooldown_until_);
 
   if (path_odom.size() < 2) {
     ahead_confirm_ticks_ = 0;
@@ -945,6 +941,27 @@ void TunnelAssistController::stepOpenFieldLocked(
 
   const double ch = std::cos(chk_heading);
   const double sh = std::sin(chk_heading);
+
+  // During post-crossing cooldown, only suppress re-triggering on the SAME tunnel just exited;
+  // allow immediate pre-alignment if chaining into a DIFFERENT adjacent/perpendicular tunnel.
+  if (in_cooldown) {
+    bool same_as_exited = !has_last_exited_tunnel_;
+    if (has_last_exited_tunnel_) {
+      const double d_prev = std::hypot(
+        chk_center.x - last_exited_doorway_odom_.x,
+        chk_center.y - last_exited_doorway_odom_.y);
+      const double ang_diff =
+        std::abs(tunnel_align::normalizeAngleRad(chk_heading - last_exited_axis_rad_));
+      const double ang_same_line = std::min(ang_diff, kPi - ang_diff);
+      same_as_exited = (d_prev < 1.80) && (ang_same_line < 45.0 * kPi / 180.0);
+    }
+    if (same_as_exited) {
+      ahead_confirm_ticks_ = 0;
+      publishAheadHint(false, 0.0, 0.0);
+      return;
+    }
+  }
+
   const tunnel_align::Point2D stage_pt{
     chk_center.x - cfg_.doorway_stage_dist_m * ch,
     chk_center.y - cfg_.doorway_stage_dist_m * sh};
@@ -965,7 +982,17 @@ void TunnelAssistController::stepOpenFieldLocked(
 
   ahead_confirm_ticks_++;
   publishAheadHint(true, chk_heading, trig.dist_along_path_m);
-  if (ahead_confirm_ticks_ < std::max(1, cfg_.auto_trigger_confirm_ticks)) {
+  int req_confirm = std::max(1, cfg_.auto_trigger_confirm_ticks);
+  if (perception_.usingStaticTunnelMask() && mask_centered) {
+    // Verified static-mask doorway: fast-confirm at close range (especially after sharp 90-deg
+    // corner turns) so PRE_ALIGN_APPROACH engages before Pure Pursuit hits doorway costmap walls.
+    if (trig.dist_along_path_m <= 0.75) {
+      req_confirm = 1;
+    } else if (trig.dist_along_path_m <= 1.35) {
+      req_confirm = std::min(req_confirm, 2);
+    }
+  }
+  if (ahead_confirm_ticks_ < req_confirm) {
     return;
   }
 
@@ -1102,8 +1129,10 @@ void TunnelAssistController::stepPreAlignApproachLocked(
     v_u = std::max(v_u, 0.72 * cfg_.approach_speed);
   }
 
-  // On 90-deg turns (large |dv| > 0.22 m), prioritize lateral alignment before advancing past mouth
-  if (std::abs(dv) > 0.22 && du < 0.35 && v_u > 0.0) {
+  // On 90-deg turns (large |dv|), prioritize lateral alignment before advancing past mouth
+  if (std::abs(dv) > 0.35 && du < 0.45 && v_u > 0.0) {
+    v_u *= 0.15;
+  } else if (std::abs(dv) > 0.22 && du < 0.40 && v_u > 0.0) {
     v_u *= 0.25;
   }
 
@@ -1837,12 +1866,15 @@ void TunnelAssistController::stepCorridorBackOutLocked(
     perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+  const bool clear_for_restore = !overhead_now && !est.spin_zone_blocked;
 
   if (has_last_back_odom_) {
     const double step_d = std::hypot(pose.pos.x - last_back_odom_.x, pose.pos.y - last_back_odom_.y);
-    if (!overhead_now && !est.spin_zone_blocked && !est.valid) {
+    // Do NOT require !est.valid here: est looks +1.10 m FORWARD into the tunnel mouth we are
+    // backing away from, so it stays valid even after the robot is 1 m clear in the open field!
+    if (clear_for_restore) {
       back_clear_dist_ += step_d;
-    } else if (overhead_now || est.spin_zone_blocked) {
+    } else {
       back_clear_dist_ = 0.0;
     }
   }
@@ -1851,17 +1883,19 @@ void TunnelAssistController::stepCorridorBackOutLocked(
 
   const double back_traveled = std::hypot(
     pose.pos.x - back_out_start_odom_.x, pose.pos.y - back_out_start_odom_.y);
-  if (!overhead_now && !est.spin_zone_blocked &&
-      (back_clear_dist_ >= 0.35 || back_traveled >= 3.5))
+  const double back_elapsed = (now_t - state_enter_time_).seconds();
+  const bool rear_blocked =
+    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, back_heading, cfg_.estimator);
+
+  if (clear_for_restore &&
+      (back_clear_dist_ >= 0.45 || back_traveled >= 2.5 || rear_blocked || back_elapsed >= 4.5))
   {
     setStateLocked(TunnelState::EXIT_RESTORE, now_t, "backed out clear of tunnel");
     stepExitRestoreLocked(pose, wall_pts, now_t, out);
     return;
   }
 
-  // Check rear obstacle safety
-  const bool rear_blocked =
-    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, back_heading, cfg_.estimator);
+  // Check rear obstacle safety while still under beam / in tight walls
   if (rear_blocked) {
     out.override_velocity = true;
     out.bypass_local_costmap_collision = true;
@@ -1964,6 +1998,9 @@ void TunnelAssistController::stepExitRestoreLocked(
   publishTunnelAlign(false, 0.0);
   publishCmdSpin(cfg_.resume_spin_speed);
   publishAheadHint(false, 0.0, 0.0);
+  has_last_exited_tunnel_ = true;
+  last_exited_doorway_odom_ = doorway_center_odom_;
+  last_exited_axis_rad_ = locked_axis_rad_;
   post_crossing_cooldown_until_ =
     now_t + rclcpp::Duration::from_seconds(cfg_.post_crossing_cooldown_sec);
   setStateLocked(TunnelState::OPEN_FIELD, now_t, "tunnel complete, spin restored");

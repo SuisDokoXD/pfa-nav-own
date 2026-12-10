@@ -1429,6 +1429,13 @@ TEST(TunnelGeometryTest, UnstickBottomToMiddleAllowsMediumRampCrestAtLowTilt)
   UnstickMiddleInputs flat_med = crest;
   flat_med.robot_tilt_rad = 0.2 * kPi / 180.0;
   EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(flat_med));
+
+  // Ramp-foot threshold snag (0.7 deg tilt, roof_med=5, ahead_med=6, zero ultra-low) lifts to MIDDLE.
+  UnstickMiddleInputs ramp_foot = crest;
+  ramp_foot.robot_tilt_rad = 0.7 * kPi / 180.0;
+  ramp_foot.roof_med = 5;
+  ramp_foot.ahead_med = 6;
+  EXPECT_TRUE(shouldUnstickLiftBottomToMiddle(ramp_foot));
 }
 
 TEST(TunnelGeometryTest, HasClearSegmentDetectsMidSegmentObstacleAndIgnoresSelfZone)

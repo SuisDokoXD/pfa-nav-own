@@ -12,12 +12,14 @@ set -Eeuo pipefail
 #   Prior-map match navigation (default): ./tools/match_start/reality/nav_new_sentry.sh
 #   Real-robot online SLAM mapping      : SLAM_MODE=True AUTO_SAVE_MAP=True ./tools/match_start/reality/nav_new_sentry.sh
 #   Without C-board serial attached     : USE_GIMBAL_BRIDGE=False ./tools/match_start/reality/nav_new_sentry.sh
+#   Controller-integrated tunnel mode   : TUNNEL_MODE=controller ./tools/match_start/reality/nav_new_sentry.sh
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 export ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 export SLAM_MODE="${SLAM_MODE:-False}"
 export USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-True}"
 export USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-True}"
+export TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 export USE_GIMBAL_BRIDGE="${USE_GIMBAL_BRIDGE:-True}"
 export GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
 export USE_ROBOT_STATE_PUB="${USE_ROBOT_STATE_PUB:-True}"
