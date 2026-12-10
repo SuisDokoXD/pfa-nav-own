@@ -231,7 +231,8 @@ class PriorPCDPublisher(Node):
             [],
             descriptor=ParameterDescriptor(dynamic_typing=True),
         )
-        self.declare_parameter("publish_period_sec", 1.0)
+        self.declare_parameter("publish_period_sec", 0.0)
+        self.declare_parameter("display_voxel_size", 0.25)
         self.declare_parameter("transform_timeout_sec", 1.0)
 
         file_name = self.get_parameter("file_name").get_parameter_value().string_value
@@ -240,6 +241,7 @@ class PriorPCDPublisher(Node):
         lidar_frame = self.get_parameter("lidar_frame").get_parameter_value().string_value
         old_lidar_pose = list(self.get_parameter("old_lidar_pose").value)
         period = self.get_parameter("publish_period_sec").get_parameter_value().double_value
+        display_voxel = self.get_parameter("display_voxel_size").get_parameter_value().double_value
         timeout_sec = (
             self.get_parameter("transform_timeout_sec").get_parameter_value().double_value
         )
@@ -311,25 +313,52 @@ class PriorPCDPublisher(Node):
                 tf_executor.remove_node(self)
                 tf_thread.join(timeout=1.0)
 
+        if display_voxel > 1e-4 and len(arr) > 0 and all(f in arr.dtype.names for f in ("x", "y", "z")):
+            orig_n = len(arr)
+            inv_v = 1.0 / float(display_voxel)
+            qx = np.floor(arr["x"].astype(np.float64) * inv_v).astype(np.int64)
+            qy = np.floor(arr["y"].astype(np.float64) * inv_v).astype(np.int64)
+            qz = np.floor(arr["z"].astype(np.float64) * inv_v).astype(np.int64)
+            keys = np.stack((qx, qy, qz), axis=1)
+            _, unique_idx = np.unique(keys, axis=0, return_index=True)
+            arr = arr[np.sort(unique_idx)]
+            self.get_logger().info(
+                f"Downsampled display prior_map with voxel={display_voxel:.2f}m: "
+                f"{orig_n} -> {len(arr)} points"
+            )
+
         self.cloud_msg = build_pointcloud2_msg(arr, fields, sizes, types, counts, frame_id)
         self.get_logger().info(
             f"Loaded {self.cloud_msg.width} points, fields={fields}, "
             f"point_step={self.cloud_msg.point_step}, frame_id='{frame_id}'"
         )
 
+        # Publish once with TRANSIENT_LOCAL QoS so RViz receives the static cloud immediately
+        # upon subscribing without 1 Hz Python DDS re-serialization and GPU buffer rebuild spam.
         qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
             depth=1,
         )
         self.pub = self.create_publisher(PointCloud2, "prior_map", qos)
-        self.timer = self.create_timer(max(period, 0.05), self._tick)
-        self.get_logger().info(
-            f"Publishing on '{self.get_namespace().rstrip('/')}/prior_map' "
-            f"every {period:.2f}s (frame_id='{frame_id}')"
-        )
+        self._tick()
+        if period > 0.0:
+            self.timer = self.create_timer(max(period, 0.5), self._tick)
+            self.get_logger().info(
+                f"Publishing latched '{self.get_namespace().rstrip('/')}/prior_map' "
+                f"every {period:.2f}s (frame_id='{frame_id}')"
+            )
+        else:
+            self.timer = None
+            self.get_logger().info(
+                f"Published static latched '{self.get_namespace().rstrip('/')}/prior_map' once "
+                f"(frame_id='{frame_id}', 0% steady-state CPU)"
+            )
 
     def _tick(self):
+        # Skip redundant periodic republishes when no visualization subscriber is attached
+        if self.timer is not None and self.pub.get_subscription_count() == 0:
+            return
         self.cloud_msg.header.stamp = self.get_clock().now().to_msg()
         self.pub.publish(self.cloud_msg)
 

@@ -8,7 +8,7 @@ from launch.actions import (
     IncludeLaunchDescription,
 )
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, TextSubstitution
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 
@@ -17,6 +17,7 @@ def generate_launch_description():
 
     world_sdf_path = LaunchConfiguration("world_sdf_path")
     ign_config_path = LaunchConfiguration("ign_config_path")
+    headless = LaunchConfiguration("headless")
 
     declare_world_sdf_path = DeclareLaunchArgument(
         "world_sdf_path",
@@ -30,6 +31,12 @@ def generate_launch_description():
         "ign_config_path",
         default_value=os.path.join(pkg_simulator, "resource", "ign", "gui.config"),
         description="Path to the Ignition Gazebo GUI configuration file",
+    )
+
+    declare_headless = DeclareLaunchArgument(
+        "headless",
+        default_value="False",
+        description="Run Gazebo server-only (-s) without GUI window.",
     )
 
     # Set Gazebo plugin and resource path
@@ -53,13 +60,20 @@ def generate_launch_description():
         launch_arguments={
             "gz_version": "6",
             "gz_args": [
+                PythonExpression(
+                    ["'-s --headless-rendering ' if '", headless, "'.lower() == 'true' else ''"]
+                ),
                 world_sdf_path,
                 # Keep the world paused while the robot is inserted. Gazebo 6
                 # may crash in its sensor render thread when a visual model is
                 # dynamically inserted into an already-running world. The
                 # spawn launch unpauses the world after insertion completes.
-                TextSubstitution(text=" --gui-config "),
-                ign_config_path,
+                PythonExpression(
+                    ["'' if '", headless, "'.lower() == 'true' else ' --gui-config '"]
+                ),
+                PythonExpression(
+                    ["'' if '", headless, "'.lower() == 'true' else '", ign_config_path, "'"]
+                ),
             ],
         }.items(),
     )
@@ -76,6 +90,7 @@ def generate_launch_description():
 
     ld.add_action(declare_world_sdf_path)
     ld.add_action(declare_ign_config_path)
+    ld.add_action(declare_headless)
     ld.add_action(append_enviroment_worlds)
     ld.add_action(append_enviroment_models)
     ld.add_action(gazebo)

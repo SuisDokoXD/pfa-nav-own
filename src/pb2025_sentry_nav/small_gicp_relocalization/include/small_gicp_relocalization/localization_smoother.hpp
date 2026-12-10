@@ -64,7 +64,7 @@ struct SmootherParams
   double z_innov_max_xy_m = 0.40;
   double z_innov_max_yaw_deg = 5.0;
   double z_innov_min_inlier_ratio = 0.75;
-  double z_innov_max_mean_error = 0.15;
+  double z_innov_max_mean_error = 0.35;
 
   // Startup / post-/initialpose warmup gate
   int warmup_frames = 3;

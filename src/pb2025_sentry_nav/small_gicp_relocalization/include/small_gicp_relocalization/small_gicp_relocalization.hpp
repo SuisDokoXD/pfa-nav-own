@@ -73,6 +73,7 @@ private:
   float warmup_max_dist_sq_;
   bool freeze_during_lift_;
   double lift_settle_sec_;
+  bool publish_2d_tf_;
   bool use_isam2_smoother_;
   int max_accumulated_points_;
   std::vector<double> init_pose_;

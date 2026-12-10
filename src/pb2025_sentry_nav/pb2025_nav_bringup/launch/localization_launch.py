@@ -143,7 +143,8 @@ def generate_launch_description():
             # Match small_gicp's prior map transform so RViz shows the same map used for relocalization.
             {"base_frame": "base_footprint"},
             {"lidar_frame": "front_mid360"},
-            {"publish_period_sec": 1.0},
+            {"publish_period_sec": 0.0},
+            {"display_voxel_size": 0.25},
         ],
         arguments=["--ros-args", "--log-level", log_level],
     )

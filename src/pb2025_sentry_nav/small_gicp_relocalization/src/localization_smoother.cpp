@@ -220,14 +220,15 @@ SmootherStepResult LocalizationSmoother::update(
       // map->odom shift (e.g. abrupt Point-LIO Z jump after a ramp impact), while continuing to
       // reject single-frame outliers and symmetric 180-deg yaw flips. For pure-Z shifts (tight XY
       // and yaw agreement), allow single-axis tunnel degeneracy (degenerate_trans_axes <= 1).
+      const bool pure_z_relock =
+        (out.innovation_xy_m <= params_.z_innov_max_xy_m) &&
+        (out.innovation_yaw_deg <= params_.z_innov_max_yaw_deg);
+      const double relock_max_err = pure_z_relock ? params_.z_innov_max_mean_error : 0.25;
       if (
         !warmup && out.innovation_yaw_deg <= max_dyaw && measurement.inlier_ratio >= 0.70 &&
-        measurement.mean_error <= 0.15) {
+        measurement.mean_error <= relock_max_err) {
         shapeInformationMatrix(
           measurement.H, params_, &out.lambda_min_t, &out.lambda_max_t, &out.degenerate_trans_axes);
-        const bool pure_z_relock =
-          (out.innovation_xy_m <= params_.z_innov_max_xy_m) &&
-          (out.innovation_yaw_deg <= params_.z_innov_max_yaw_deg);
         const int max_relock_degen = pure_z_relock ? 1 : 0;
         if (out.degenerate_trans_axes <= max_relock_degen) {
           const Eigen::Isometry3d cand_m2o = measurement.T_map_body * T_odom_body.inverse();

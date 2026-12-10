@@ -15,6 +15,8 @@ Defaults:
   NAV_WORLD               game
   ROBOT_MODEL             new_sentry_robot (enables voxel_clearance & tunnel_align by default)
   SLAM_MODE               False
+  HEADLESS                False (set True to disable Gazebo 3D GUI and free iGPU for RViz)
+  TUNNEL_MODE             supervisor (or controller)
   NAMESPACE               red_standard_robot1
   GAZEBO_STARTUP_SECONDS  8
 
@@ -37,6 +39,8 @@ NAV_WORLD="${NAV_WORLD:-game}"
 NAMESPACE="${NAMESPACE:-red_standard_robot1}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 SLAM_MODE="${SLAM_MODE:-False}"
+HEADLESS="${HEADLESS:-False}"
+TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 GAZEBO_STARTUP_SECONDS="${GAZEBO_STARTUP_SECONDS:-8}"
 ROS_LOG_DIR="${ROS_LOG_DIR:-$SCRIPT_DIR/log/ros}"
 
@@ -128,6 +132,7 @@ gazebo_cmd=(
   ros2 launch rmu_gazebo_simulator bringup_sim.launch.py
   world:="$GAZEBO_WORLD"
   robot_model:="$ROBOT_MODEL"
+  headless:="$HEADLESS"
 )
 
 nav_cmd=(
@@ -142,6 +147,9 @@ if ! has_launch_arg "use_voxel_clearance"; then
 fi
 if ! has_launch_arg "use_tunnel_align"; then
   nav_cmd+=(use_tunnel_align:="$USE_TUNNEL_ALIGN")
+fi
+if ! has_launch_arg "tunnel_mode"; then
+  nav_cmd+=(tunnel_mode:="$TUNNEL_MODE")
 fi
 nav_cmd+=("${nav_args[@]}")
 

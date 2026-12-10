@@ -13,6 +13,7 @@ def launch_setup(context):
 
     selected_world = LaunchConfiguration("world").perform(context)
     robot_model = LaunchConfiguration("robot_model").perform(context)
+    headless = LaunchConfiguration("headless").perform(context)
 
     world_sdf_path = os.path.join(
         pkg_simulator, "resource", "worlds", f"{selected_world}_world.sdf"
@@ -26,6 +27,7 @@ def launch_setup(context):
         launch_arguments={
             "world_sdf_path": world_sdf_path,
             "ign_config_path": ign_config_path,
+            "headless": headless,
         }.items(),
     )
 
@@ -66,6 +68,11 @@ def generate_launch_description():
             "robot_model",
             default_value="simulation_robot",
             description="Robot xmacro stem in pb2025_robot_description/resource/xmacro (e.g. simulation_robot, new_sentry_robot)",
+        ),
+        DeclareLaunchArgument(
+            "headless",
+            default_value="False",
+            description="Run Ignition Gazebo server-only (-s) without 3D GUI window to free iGPU for RViz.",
         ),
         OpaqueFunction(function=launch_setup),
     ])

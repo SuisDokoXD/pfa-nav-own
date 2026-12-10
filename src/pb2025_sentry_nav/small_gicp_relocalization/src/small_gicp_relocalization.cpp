@@ -98,6 +98,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("warmup_max_dist_sq", 2.5);
   this->declare_parameter("freeze_during_lift", true);
   this->declare_parameter("lift_settle_sec", 0.15);
+  this->declare_parameter("publish_2d_tf", true);
   this->declare_parameter("max_accumulated_points", 40000);
   this->declare_parameter("map_frame", "map");
   this->declare_parameter("odom_frame", "odom");
@@ -128,6 +129,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "smoother_max_trans_innovation_m", smoother_params_.max_trans_innovation_m);
   this->declare_parameter("smoother_max_z_innovation_m", smoother_params_.max_z_innovation_m);
   this->declare_parameter("smoother_z_innov_max_xy_m", smoother_params_.z_innov_max_xy_m);
+  this->declare_parameter(
+    "smoother_z_innov_max_mean_error", smoother_params_.z_innov_max_mean_error);
   this->declare_parameter(
     "smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->declare_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
@@ -164,6 +167,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("warmup_max_dist_sq", warmup_max_dist_sq_);
   this->get_parameter("freeze_during_lift", freeze_during_lift_);
   this->get_parameter("lift_settle_sec", lift_settle_sec_);
+  this->get_parameter("publish_2d_tf", publish_2d_tf_);
   this->get_parameter("max_accumulated_points", max_accumulated_points_);
   this->get_parameter("map_frame", map_frame_);
   this->get_parameter("odom_frame", odom_frame_);
@@ -192,6 +196,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("smoother_max_trans_innovation_m", smoother_params_.max_trans_innovation_m);
   this->get_parameter("smoother_max_z_innovation_m", smoother_params_.max_z_innovation_m);
   this->get_parameter("smoother_z_innov_max_xy_m", smoother_params_.z_innov_max_xy_m);
+  this->get_parameter(
+    "smoother_z_innov_max_mean_error", smoother_params_.z_innov_max_mean_error);
   this->get_parameter("smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->get_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
   this->get_parameter("smoother_info_scale", smoother_params_.info_scale);
@@ -766,6 +772,8 @@ void SmallGicpRelocalizationNode::publishTransform()
   }
 
   rclcpp::Time stamp;
+  bool has_odom = false;
+  Eigen::Isometry3d odom_body = Eigen::Isometry3d::Identity();
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
     if (!has_scan_time_) {
@@ -773,6 +781,8 @@ void SmallGicpRelocalizationNode::publishTransform()
     } else {
       stamp = last_scan_time_;
     }
+    has_odom = has_odom_;
+    odom_body = latest_odom_body_;
   }
 
   geometry_msgs::msg::TransformStamped transform_stamped;
@@ -781,16 +791,41 @@ void SmallGicpRelocalizationNode::publishTransform()
   transform_stamped.header.frame_id = map_frame_;
   transform_stamped.child_frame_id = odom_frame_;
 
-  const Eigen::Vector3d translation = current_t.translation();
-  const Eigen::Quaterniond rotation(current_t.rotation());
+  if (publish_2d_tf_) {
+    // Internal registration & iSAM2 smoothing stay full 6-DoF 3D, while broadcast map->odom TF is
+    // flattened to (x, y, yaw) to stay consistent with sensor_scan_generation's force_2d_mode
+    // (odom->gimbal_yaw z=0). Compensate small roll/pitch lever-arm at current robot odom XY so
+    // map->gimbal_yaw 2D position matches the exact 3D GICP XY with z=0.
+    const double yaw = std::atan2(current_t.linear()(1, 0), current_t.linear()(0, 0));
+    const double c = std::cos(yaw);
+    const double s = std::sin(yaw);
+    double tx = current_t.translation().x();
+    double ty = current_t.translation().y();
+    if (has_odom) {
+      const Eigen::Vector3d p_odom = odom_body.translation();
+      const Eigen::Vector3d p_map = current_t * p_odom;
+      tx = p_map.x() - (c * p_odom.x() - s * p_odom.y());
+      ty = p_map.y() - (s * p_odom.x() + c * p_odom.y());
+    }
+    transform_stamped.transform.translation.x = tx;
+    transform_stamped.transform.translation.y = ty;
+    transform_stamped.transform.translation.z = 0.0;
+    transform_stamped.transform.rotation.x = 0.0;
+    transform_stamped.transform.rotation.y = 0.0;
+    transform_stamped.transform.rotation.z = std::sin(0.5 * yaw);
+    transform_stamped.transform.rotation.w = std::cos(0.5 * yaw);
+  } else {
+    const Eigen::Vector3d translation = current_t.translation();
+    const Eigen::Quaterniond rotation(current_t.rotation());
 
-  transform_stamped.transform.translation.x = translation.x();
-  transform_stamped.transform.translation.y = translation.y();
-  transform_stamped.transform.translation.z = translation.z();
-  transform_stamped.transform.rotation.x = rotation.x();
-  transform_stamped.transform.rotation.y = rotation.y();
-  transform_stamped.transform.rotation.z = rotation.z();
-  transform_stamped.transform.rotation.w = rotation.w();
+    transform_stamped.transform.translation.x = translation.x();
+    transform_stamped.transform.translation.y = translation.y();
+    transform_stamped.transform.translation.z = translation.z();
+    transform_stamped.transform.rotation.x = rotation.x();
+    transform_stamped.transform.rotation.y = rotation.y();
+    transform_stamped.transform.rotation.z = rotation.z();
+    transform_stamped.transform.rotation.w = rotation.w();
+  }
 
   tf_broadcaster_->sendTransform(transform_stamped);
 }

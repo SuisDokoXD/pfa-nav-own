@@ -365,5 +365,38 @@ TEST(LocalizationSmootherTest, SingleAxisTunnelDegeneracyAllowsPureZThreeFrameRe
   }
 }
 
+TEST(LocalizationSmootherTest, RealisticMeanErrorPureZJumpAcceptedWithoutStall)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.max_trans_innovation_m = 0.80;
+  params.max_z_innovation_m = 1.50;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 1.00, 0.22};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Realistic rmuc_2027 pure-Z drift (-1.18 m) with normal converged GICP mean_error=0.24
+  // and tight XY (0.04 m) + yaw (0.0 deg): must be accepted immediately (no 200-frame stall).
+  const auto odom_z = makePose(1.0, 0.0, -1.18, 0.0, 0.0, 0.0);
+  const auto gicp_z = makePose(1.04, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement mz{true, true, gicp_z, makeIsoHessian(), 1.00, 0.24};
+  const auto rz = smoother.update(2.5, odom_z, mz);
+  EXPECT_EQ(rz.prior_status, PriorStatus::ACCEPTED);
+  EXPECT_NEAR(rz.innovation_z_m, 1.18, 1e-3);
+  EXPECT_NEAR(rz.innovation_xy_m, 0.04, 1e-3);
+
+  // Horizontal outlier with same mean_error=0.24 must still be rejected.
+  const auto odom_h = makePose(1.2, 0.0, -1.18, 0.0, 0.0, 0.0);
+  const auto gicp_bad = makePose(2.3, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement mb{true, true, gicp_bad, makeIsoHessian(), 1.00, 0.24};
+  const auto rb = smoother.update(3.0, odom_h, mb);
+  EXPECT_EQ(rb.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization
