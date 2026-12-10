@@ -8,6 +8,8 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/omni_pid_pursuit_controller.cpp
   src/pid.cpp
   src/pursuit_geometry.cpp
+  src/tunnel_perception_cache.cpp
+  src/tunnel_assist_controller.cpp
 )
 
 if(BUILD_TESTING)
@@ -17,6 +19,14 @@ if(BUILD_TESTING)
     src/pursuit_geometry.cpp
   )
   target_include_directories(test_pursuit_geometry PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+
+  ament_add_gtest(test_tunnel_assist_controller
+    test/test_tunnel_assist_controller.cpp
+  )
+  target_link_libraries(test_tunnel_assist_controller ${PROJECT_NAME})
+  target_include_directories(test_tunnel_assist_controller PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
 endif()

@@ -76,6 +76,7 @@ def generate_launch_description():
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
+    tunnel_mode = LaunchConfiguration("tunnel_mode")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
     tunnel_align_nav2_override_file = LaunchConfiguration(
@@ -313,7 +314,13 @@ def generate_launch_description():
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
         "use_tunnel_align",
         default_value="False",
-        description="Launch tunnel_align_supervisor for stop-spin, gimbal/tunnel alignment and centered traverse.",
+        description="Enable tunnel crossing support (stop-spin, yaw alignment, lifter control, centered traverse).",
+    )
+
+    declare_tunnel_mode_cmd = DeclareLaunchArgument(
+        "tunnel_mode",
+        default_value="supervisor",
+        description="Tunnel crossing backend: 'supervisor' (legacy BT CrossTunnel node) or 'controller' (integrated inside OmniPidPursuitController).",
     )
 
     declare_use_sim_cboard_emulator_cmd = DeclareLaunchArgument(
@@ -343,12 +350,18 @@ def generate_launch_description():
         default_value=PythonExpression(
             [
                 "'",
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_controller_override_new_sentry.yaml"),
+                "' if ('",
+                robot_model,
+                "' == 'new_sentry_robot' and '",
+                tunnel_mode,
+                "'.lower() == 'controller') else ('",
                 os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_new_sentry.yaml"),
                 "' if '",
                 robot_model,
                 "' == 'new_sentry_robot' else '",
                 os.path.join(tunnel_align_dir, "config", "nav2_tunnel_override_params.yaml"),
-                "'",
+                "')",
             ]
         ),
         description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
@@ -393,6 +406,7 @@ def generate_launch_description():
             "use_voxel_clearance": use_voxel_clearance,
             "voxel_clearance_params_file": voxel_clearance_params_file,
             "use_tunnel_align": use_tunnel_align,
+            "tunnel_mode": tunnel_mode,
             "use_sim_cboard_emulator": use_sim_cboard_emulator,
             "tunnel_align_params_file": tunnel_align_params_file,
             "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
@@ -460,6 +474,7 @@ def generate_launch_description():
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
+    ld.add_action(declare_tunnel_mode_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)

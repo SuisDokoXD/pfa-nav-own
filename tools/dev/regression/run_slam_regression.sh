@@ -15,6 +15,7 @@ USE_RVIZ="${USE_RVIZ:-False}"
 USE_ISAM2="${USE_ISAM2:-False}"
 ISAM2_PUBLISH_TF="${ISAM2_PUBLISH_TF:-False}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
+TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 
 usage() {
   cat <<EOF
@@ -28,6 +29,7 @@ Options:
       --out-dir DIR    Directory for logs, saved map, preview PNG, and JSON (default: $OUT_DIR)
       --isam2          Enable Phase 1 loop_closure_3d (GTSAM iSAM2) & export closed/open-loop PCDs
       --isam2-tf       Enable Stage 3 live slew-limited 2D map->odom TF & async 2D /map (implies --isam2)
+      --tunnel-mode M  Tunnel backend: supervisor (default) or controller
       --rviz           Launch RViz during the test
   -h, --help           Show this help
 
@@ -59,6 +61,10 @@ while [[ $# -gt 0 ]]; do
       USE_ISAM2="True"
       ISAM2_PUBLISH_TF="True"
       shift
+      ;;
+    --tunnel-mode)
+      TUNNEL_MODE="${2:?--tunnel-mode requires a value}"
+      shift 2
       ;;
     --rviz)
       USE_RVIZ="True"
@@ -135,7 +141,7 @@ if [[ "$USE_ISAM2" == "True" ]]; then
 fi
 setsid ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
   world:=rmuc_2027 robot_model:="$ROBOT_MODEL" slam:=True \
-  use_voxel_clearance:=True use_tunnel_align:=True use_rviz:="$USE_RVIZ" \
+  use_voxel_clearance:=True use_tunnel_align:=True tunnel_mode:="$TUNNEL_MODE" use_rviz:="$USE_RVIZ" \
   auto_save_map:=False auto_save_pcd:=False \
   "${slam_extra_args[@]}" \
   > "$OUT_DIR/${TAG}_nav.log" 2>&1 &

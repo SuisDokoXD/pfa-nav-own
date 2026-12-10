@@ -1,0 +1,217 @@
+# Opt-in Nav2 + voxel_clearance + OmniPidPursuitController override for new_sentry_robot
+# when use_tunnel_align:=True and tunnel_mode:=controller.
+#
+# Folds tunnel alignment, 3-posture lifter management, wall-centered traversal, uphill ramp surge,
+# and dynamic mid-tunnel replanning directly inside OmniPidPursuitController (controller_server),
+# eliminating BT CrossTunnel preemption and cmd_vel_override takeover.
+
+voxel_clearance:
+  ros__parameters:
+    robot_height_high: 0.330
+    robot_height_low: 0.205
+    clearance_margin_high: 0.030
+    clearance_margin_low: 0.005
+    treat_low_clearance_as_obstacle: false
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      robot_radius: 0.31
+      inflation_layer:
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.42
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      robot_radius: 0.20
+      footprint_padding: 0.0
+      inflation_layer:
+        cost_scaling_factor: 10.0
+        inflation_radius: 0.38
+
+planner_server:
+  ros__parameters:
+    GridBased:
+      cost_travel_multiplier: 1.5
+
+velocity_smoother:
+  ros__parameters:
+    # Raise linear ceiling so uphill gravity feedforward (<= 2.30 m/s) & uphill ramp lip surge
+    # (2.35 m/s) inside CORRIDOR_TRAVERSE are never clipped, while open-field cruise remains
+    # bounded by OmniPidPursuitController.v_linear_max.
+    max_velocity: [2.5, 2.5, 3.5]
+    min_velocity: [-2.5, -2.5, -3.5]
+
+controller_server:
+  ros__parameters:
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.5
+      movement_time_allowance: 15.0
+    FollowPath:
+      tunnel_assist:
+        enabled: true
+        # Perception topics & frames
+        wall_cloud_topic: "clearance_wall_cloud"
+        wall_cloud_pre_filtered: true
+        low_clearance_map_topic: "low_clearance_map"
+        tunnel_mask_topic: "tunnel_mask_map"
+        lifter_state_topic: "lifter_state"
+        gimbal_state_topic: "gimbal_state"
+        odom_topic: "odometry"
+        lidar_odom_topic: "lidar_odometry"
+        odom_frame: "odom"
+        gimbal_frame: "gimbal_yaw"
+        chassis_frame: "base_footprint"
+        # Output hardware contract topics (identical to gimbal_bridge / sim_cboard_emulator)
+        cmd_spin_topic: "cmd_spin"
+        tunnel_align_topic: "tunnel_align"
+        tunnel_axis_topic: "tunnel_axis_odom_rad"
+        lifter_cmd_topic: "lifter_cmd"
+        status_topic: "tunnel_align_status"
+        marker_topic: "tunnel_align_markers"
+        tunnel_ahead_hint_topic: "tunnel_ahead_hint"
+        # Firmware alignment contract
+        align_angle_mode: "relative_gimbal"
+        align_angle_sign: 1.0
+        chassis_symmetry_fold: 4
+        # 3-posture adaptive lifter control
+        enable_lifter_control: true
+        lifter_lower_only_on_low_clearance: true
+        stop_for_mid_traverse_raise: true
+        conservative_lower_posture: true
+        trigger_only_on_tunnel_mask: true
+        lifter_timeout_sec: 4.5
+        raise_clearance_radius_m: 0.32
+        # Rolling pre-align & doorway approach
+        rolling_pre_align: true
+        resume_spin_speed: 3.14
+        align_timeout_sec: 4.0
+        doorway_stage_dist_m: 0.65
+        approach_speed: 1.00
+        approach_kp: 2.8
+        approach_kd: 0.25
+        approach_max_decel: 1.6
+        approach_timeout_sec: 8.0
+        # Centered straight traversal
+        traverse_speed: 1.25
+        traverse_accel_time_sec: 0.25
+        lateral_kp: 3.6
+        lateral_kd: 0.30
+        lateral_max_decel: 1.8
+        max_lateral_speed: 0.60
+        min_entry_lateral_speed: 0.22
+        entry_centering_timeout_sec: 0.85
+        lateral_ema_alpha: 0.55
+        lateral_deadband_m: 0.002
+        lateral_entry_tol_m: 0.028
+        lateral_cruise_slow_m: 0.045
+        max_traverse_distance: 6.5
+        exit_clear_distance: 0.50
+        post_beam_exit_roi_max_x: 1.05
+        # Wall cloud filtering
+        wall_z_min_rel: 0.08
+        wall_z_max_rel: 0.23
+        lidar_z_offset_high: 0.3003
+        lidar_z_offset_low: 0.2181
+        wall_cloud_decay_sec: 3.0
+        front_obstacle_decay_sec: 0.5
+        wall_voxel_size: 0.02
+        wall_self_filter_radius: 0.32
+        wall_max_range: 5.5
+        imu_offset_filter_alpha: 0.2
+        # Auto-trigger & abort/back-out
+        auto_trigger_min_lookahead_m: 0.25
+        auto_trigger_max_lookahead_m: 2.10
+        auto_trigger_sample_step_m: 0.08
+        auto_trigger_min_remaining_m: 0.55
+        auto_trigger_max_width_m: 0.86
+        auto_trigger_min_lc_hits: 2
+        auto_trigger_confirm_ticks: 4
+        plan_reversal_confirm_ticks: 4
+        post_crossing_cooldown_sec: 1.2
+        blocked_abort_sec: 2.5
+        blocked_clear_resume_sec: 0.40
+        back_out_speed: 0.45
+        enable_blocked_back_out: true
+        # Parallel-wall corridor estimator sized for 0.795 m RMUC tunnels
+        roi_min_x: -0.7
+        roi_max_x: 3.5
+        min_half_width: 0.05
+        max_half_width: 0.95
+        min_corridor_width: 0.68
+        max_corridor_width: 1.12
+        slice_length: 0.18
+        wall_inlier_band: 0.25
+        min_slices_per_side: 3
+        max_heading_correction_deg: 40.0
+        min_elongation_ratio: 2.8
+        min_wall_length: 0.42
+        min_bilateral_overlap: 0.35
+        max_side_rms: 0.08
+        max_side_angle_diff_deg: 16.0
+        interior_margin_m: 0.10
+        max_interior_block_points: 5
+        front_obstacle_min_x: 0.34
+        front_obstacle_check_dist: 0.65
+        front_obstacle_half_width: 0.21
+        front_obstacle_min_points: 3
+        spin_clear_half_length: 0.42
+        spin_clear_half_width: 0.40
+        spin_clear_min_points: 3
+
+bt_navigator:
+  ros__parameters:
+    default_nav_to_pose_bt_xml: $(find-pkg-share tunnel_align)/behavior_trees/navigate_to_pose_w_controller_tunnel.xml
+    default_nav_through_poses_bt_xml: $(find-pkg-share tunnel_align)/behavior_trees/navigate_through_poses_w_controller_tunnel.xml
+    plugin_lib_names:
+      - nav2_compute_path_to_pose_action_bt_node
+      - nav2_compute_path_through_poses_action_bt_node
+      - nav2_smooth_path_action_bt_node
+      - nav2_follow_path_action_bt_node
+      - nav2_spin_action_bt_node
+      - nav2_wait_action_bt_node
+      - nav2_assisted_teleop_action_bt_node
+      - nav2_back_up_action_bt_node
+      - nav2_drive_on_heading_bt_node
+      - nav2_clear_costmap_service_bt_node
+      - nav2_is_stuck_condition_bt_node
+      - nav2_goal_reached_condition_bt_node
+      - nav2_goal_updated_condition_bt_node
+      - nav2_globally_updated_goal_condition_bt_node
+      - nav2_is_path_valid_condition_bt_node
+      - nav2_initial_pose_received_condition_bt_node
+      - nav2_reinitialize_global_localization_service_bt_node
+      - nav2_rate_controller_bt_node
+      - nav2_distance_controller_bt_node
+      - nav2_speed_controller_bt_node
+      - nav2_truncate_path_action_bt_node
+      - nav2_truncate_path_local_action_bt_node
+      - nav2_goal_updater_node_bt_node
+      - nav2_recovery_node_bt_node
+      - nav2_pipeline_sequence_bt_node
+      - nav2_round_robin_node_bt_node
+      - nav2_transform_available_condition_bt_node
+      - nav2_time_expired_condition_bt_node
+      - nav2_path_expiring_timer_condition
+      - nav2_distance_traveled_condition_bt_node
+      - nav2_single_trigger_bt_node
+      - nav2_goal_updated_controller_bt_node
+      - nav2_is_battery_low_condition_bt_node
+      - nav2_navigate_through_poses_action_bt_node
+      - nav2_navigate_to_pose_action_bt_node
+      - nav2_remove_passed_goals_action_bt_node
+      - nav2_planner_selector_bt_node
+      - nav2_controller_selector_bt_node
+      - nav2_goal_checker_selector_bt_node
+      - nav2_controller_cancel_bt_node
+      - nav2_path_longer_on_approach_bt_node
+      - nav2_wait_cancel_bt_node
+      - nav2_spin_cancel_bt_node
+      - nav2_back_up_cancel_bt_node
+      - nav2_assisted_teleop_cancel_bt_node
+      - nav2_drive_on_heading_cancel_bt_node
+      - nav2_is_battery_charging_condition_bt_node
+      - tunnel_align_trim_unsafe_goal_path_bt_node
+      - tunnel_align_clamp_goal_to_costmap_bt_node

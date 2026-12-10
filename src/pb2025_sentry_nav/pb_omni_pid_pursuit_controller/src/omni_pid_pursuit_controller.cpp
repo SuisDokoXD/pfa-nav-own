@@ -209,6 +209,9 @@ void OmniPidPursuitController::configure(
     translation_ki_);
   heading_pid_ = std::make_shared<PID>(
     control_duration_, v_angular_max_, v_angular_min_, rotation_kp_, rotation_kd_, rotation_ki_);
+
+  tunnel_assist_ = std::make_unique<TunnelAssistController>();
+  tunnel_assist_->configure(node, plugin_name_, tf_);
 }
 
 void OmniPidPursuitController::cleanup()
@@ -218,6 +221,10 @@ void OmniPidPursuitController::cleanup()
     "Cleaning up controller: %s of type"
     " pb_omni_pid_pursuit_controller::OmniPidPursuitController",
     plugin_name_.c_str());
+  if (tunnel_assist_) {
+    tunnel_assist_->cleanup();
+    tunnel_assist_.reset();
+  }
   local_path_pub_.reset();
   carrot_pub_.reset();
   curvature_points_pub_.reset();
@@ -233,6 +240,9 @@ void OmniPidPursuitController::activate()
   local_path_pub_->on_activate();
   carrot_pub_->on_activate();
   curvature_points_pub_->on_activate();
+  if (tunnel_assist_) {
+    tunnel_assist_->activate();
+  }
   last_velocity_scaling_factor_ = 1.0;
   filtered_lookahead_dist_ = min_lookahead_dist_;
   lookahead_dist_initialized_ = false;
@@ -255,6 +265,9 @@ void OmniPidPursuitController::deactivate()
     "Deactivating controller: %s of type "
     "regulated_pure_pursuit_controller::OmniPidPursuitController",
     plugin_name_.c_str());
+  if (tunnel_assist_) {
+    tunnel_assist_->deactivate();
+  }
   local_path_pub_->on_deactivate();
   carrot_pub_->on_deactivate();
   curvature_points_pub_->on_deactivate();
@@ -267,11 +280,50 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
 {
   std::lock_guard<std::mutex> lock_reinit(mutex_);
 
+  // Keep global plan transformed & local_plan published on EVERY tick (required by
+  // FakeVelTransform's odom+local_plan sync!). When actively crossing a tunnel, tolerate a
+  // momentary empty/pruned plan without aborting mid-corridor.
+  nav_msgs::msg::Path transformed_plan;
+  bool have_transformed_plan = false;
+  try {
+    transformed_plan = transformGlobalPlan(pose);
+    have_transformed_plan = true;
+  } catch (const nav2_core::PlannerException &) {
+    if (!tunnel_assist_ || !tunnel_assist_->isTunnelActive()) {
+      throw;
+    }
+    nav_msgs::msg::Path fallback_local;
+    fallback_local.header.frame_id = costmap_ros_->getBaseFrameID();
+    fallback_local.header.stamp = pose.header.stamp;
+    geometry_msgs::msg::PoseStamped origin_pose;
+    origin_pose.header = fallback_local.header;
+    origin_pose.pose.orientation.w = 1.0;
+    fallback_local.poses.push_back(origin_pose);
+    local_path_pub_->publish(fallback_local);
+  }
+
+  // Evaluate modular in-controller tunnel crossing state machine before locking costmap_
+  if (tunnel_assist_ && tunnel_assist_->isEnabled()) {
+    const TunnelStepOutput tunnel_out = tunnel_assist_->step(global_plan_, pose, velocity);
+    if (tunnel_out.override_velocity) {
+      if (move_pid_) {
+        move_pid_->setSumError(0.0);
+      }
+      geometry_msgs::msg::TwistStamped cmd_vel;
+      cmd_vel.header = pose.header;
+      cmd_vel.twist.linear.x = tunnel_out.vx_odom;
+      cmd_vel.twist.linear.y = tunnel_out.vy_odom;
+      cmd_vel.twist.angular.z = 0.0;
+      return cmd_vel;
+    }
+  }
+
+  if (!have_transformed_plan) {
+    throw nav2_core::PlannerException("Resulting plan has 0 poses in it.");
+  }
+
   nav2_costmap_2d::Costmap2D * costmap = costmap_ros_->getCostmap();
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap->getMutex()));
-
-  // Transform path to robot base frame
-  auto transformed_plan = transformGlobalPlan(pose);
 
   std::vector<Point2D> plan_points;
   plan_points.reserve(transformed_plan.poses.size());
@@ -368,10 +420,20 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   cmd_vel.twist.linear.y = vy;
   cmd_vel.twist.angular.z = angular_vel;
 
+  if (tunnel_assist_ && tunnel_assist_->isEnabled()) {
+    tunnel_assist_->publishDiagnosticsHud(vx, vy);
+  }
+
   return cmd_vel;
 }
 
-void OmniPidPursuitController::setPlan(const nav_msgs::msg::Path & path) { global_plan_ = path; }
+void OmniPidPursuitController::setPlan(const nav_msgs::msg::Path & path)
+{
+  global_plan_ = path;
+  if (tunnel_assist_ && tunnel_assist_->isEnabled()) {
+    tunnel_assist_->onNewGlobalPlan(path);
+  }
+}
 
 void OmniPidPursuitController::setSpeedLimit(
   const double & /*speed_limit*/, const bool & /*percentage*/)

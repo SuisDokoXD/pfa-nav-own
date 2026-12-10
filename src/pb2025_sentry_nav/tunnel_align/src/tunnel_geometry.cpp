@@ -1700,6 +1700,238 @@ bool shouldRouteOffCenterToApproach(const OffCenterApproachInputs & in)
   return open_toward_center >= 0.45;
 }
 
+bool hasClearSegmentOdom(
+  const Point2D & a, const Point2D & b, const std::vector<Point2D> & wall_pts,
+  double clearance_half_width_m, int min_block_points)
+{
+  const double dx = b.x - a.x;
+  const double dy = b.y - a.y;
+  const double len = std::hypot(dx, dy);
+  if (len < 0.40) {
+    return true;
+  }
+  const double ux = dx / len;
+  const double uy = dy / len;
+  const int req_pts = std::max(1, min_block_points);
+  int blocked_pts = 0;
+  for (const auto & p : wall_pts) {
+    const double rx = p.x - a.x;
+    const double ry = p.y - a.y;
+    const double along = rx * ux + ry * uy;
+    if (along < 0.35 || along > len - 0.15) {
+      continue;
+    }
+    const double lat = std::abs(-rx * uy + ry * ux);
+    if (lat <= clearance_half_width_m) {
+      if (++blocked_pts >= req_pts) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool refineDoorwayWithMaskPointsAndJambs(
+  DoorwayEstimate & dw, const std::vector<Point2D> & mask_comp_pts_odom,
+  double mask_resolution_m, const std::vector<Point2D> & wall_pts,
+  double max_pca_snap_deg)
+{
+  bool mask_centered = false;
+  if (mask_comp_pts_odom.size() >= 12 && mask_resolution_m > 1e-4) {
+    double mx_sum = 0.0;
+    double my_sum = 0.0;
+    for (const auto & p : mask_comp_pts_odom) {
+      mx_sum += p.x;
+      my_sum += p.y;
+    }
+    const double inv_n = 1.0 / static_cast<double>(mask_comp_pts_odom.size());
+    const double mean_x = mx_sum * inv_n;
+    const double mean_y = my_sum * inv_n;
+    double cxx = 0.0;
+    double cxy = 0.0;
+    double cyy = 0.0;
+    for (const auto & p : mask_comp_pts_odom) {
+      const double dx = p.x - mean_x;
+      const double dy = p.y - mean_y;
+      cxx += dx * dx;
+      cxy += dx * dy;
+      cyy += dy * dy;
+    }
+    cxx *= inv_n;
+    cxy *= inv_n;
+    cyy *= inv_n;
+    const double tr = cxx + cyy;
+    const double disc = std::hypot(cxx - cyy, 2.0 * cxy);
+    const double lam1 = 0.5 * (tr + disc);
+    const double lam2 = 0.5 * (tr - disc);
+    if (lam2 > 1e-6 && (lam1 / lam2) >= 1.55) {
+      const double phi = 0.5 * std::atan2(2.0 * cxy, cxx - cyy);
+      double best_h = dw.axis_heading_rad;
+      double best_diff = 1e9;
+      for (int k = 0; k < 4; ++k) {
+        const double cand = normalizeAngleRad(phi + static_cast<double>(k) * (0.5 * kPi));
+        const double diff = std::abs(normalizeAngleRad(cand - dw.axis_heading_rad));
+        if (diff < best_diff) {
+          best_diff = diff;
+          best_h = cand;
+        }
+      }
+      if (best_diff <= max_pca_snap_deg * kPi / 180.0) {
+        dw.axis_heading_rad = best_h;
+      }
+    }
+    const double c_ax = std::cos(dw.axis_heading_rad);
+    const double s_ax = std::sin(dw.axis_heading_rad);
+    const double nx = -s_ax;
+    const double ny = c_ax;
+    double v_min = 1e9;
+    double v_max = -1e9;
+    for (const auto & p : mask_comp_pts_odom) {
+      const double v = (p.x - dw.center_odom.x) * nx + (p.y - dw.center_odom.y) * ny;
+      v_min = std::min(v_min, v);
+      v_max = std::max(v_max, v);
+    }
+    const double mask_w = (v_max - v_min) + mask_resolution_m;
+    if (mask_w >= 0.45 && mask_w <= 1.25) {
+      const double v_shift = std::clamp(0.5 * (v_min + v_max), -0.30, 0.30);
+      dw.center_odom.x += v_shift * nx;
+      dw.center_odom.y += v_shift * ny;
+      dw.opening_width_m = std::min(dw.opening_width_m, mask_w);
+      mask_centered = true;
+    }
+  }
+
+  // Physical 3D bilateral jamb walls refine lateral center when both sides are firmly seen;
+  // when static mask PCA already centered the doorway, bound jamb nudge to +-4 cm.
+  const double c_ax = std::cos(dw.axis_heading_rad);
+  const double s_ax = std::sin(dw.axis_heading_rad);
+  const double nx = -s_ax;
+  const double ny = c_ax;
+  int left_cnt = 0;
+  int right_cnt = 0;
+  double min_left_v = 1e9;
+  double min_right_v = 1e9;
+  for (const auto & wp : wall_pts) {
+    const double dx = wp.x - dw.center_odom.x;
+    const double dy = wp.y - dw.center_odom.y;
+    const double u = dx * c_ax + dy * s_ax;
+    const double v = dx * nx + dy * ny;
+    if (u >= -0.30 && u <= 0.60 && std::abs(v) >= 0.24 && std::abs(v) <= 0.62) {
+      if (v > 0.0) {
+        left_cnt++;
+        min_left_v = std::min(min_left_v, v);
+      } else {
+        right_cnt++;
+        min_right_v = std::min(min_right_v, -v);
+      }
+    }
+  }
+  const double jamb_w = min_left_v + min_right_v;
+  const int min_jamb_pts = mask_centered ? 6 : 3;
+  if (left_cnt >= min_jamb_pts && right_cnt >= min_jamb_pts && jamb_w >= 0.62 && jamb_w <= 1.05) {
+    const double max_shift = mask_centered ? 0.04 : 0.25;
+    const double v_shift = std::clamp(0.5 * (min_left_v - min_right_v), -max_shift, max_shift);
+    dw.center_odom.x += v_shift * nx;
+    dw.center_odom.y += v_shift * ny;
+    dw.opening_width_m = std::min(dw.opening_width_m, jamb_w);
+  }
+  return mask_centered;
+}
+
+double computeUphillFeedforwardSpeed(
+  double base_speed_m_s, double climb_sin, double max_speed_m_s,
+  double slope_gain, double min_climb_sin)
+{
+  if (climb_sin < min_climb_sin) {
+    return base_speed_m_s;
+  }
+  const double boosted = std::clamp(
+    base_speed_m_s + slope_gain * climb_sin, base_speed_m_s, std::max(base_speed_m_s, max_speed_m_s));
+  return std::max(base_speed_m_s, boosted);
+}
+
+PlanReversalResult evaluatePlanReversal(
+  const std::vector<Point2D> & path_odom, const Point2D & robot_odom, double locked_axis_rad,
+  const Point2D & prev_goal_odom, bool has_prev_goal, int prev_reversal_ticks,
+  int confirm_ticks, double goal_shift_thresh_m, double dot_thresh)
+{
+  PlanReversalResult res;
+  res.reversal_ticks = 0;
+  if (path_odom.size() < 2) {
+    return res;
+  }
+
+  res.goal_odom = path_odom.back();
+  if (has_prev_goal) {
+    const double gd = std::hypot(res.goal_odom.x - prev_goal_odom.x, res.goal_odom.y - prev_goal_odom.y);
+    res.goal_changed = (gd >= goal_shift_thresh_m);
+  }
+
+  // Locate closest vertex on the path to robot_odom
+  size_t idx0 = 0;
+  double best_d2 = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < path_odom.size(); ++i) {
+    const double dx = path_odom[i].x - robot_odom.x;
+    const double dy = path_odom[i].y - robot_odom.y;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      idx0 = i;
+    }
+  }
+
+  // Find a lookahead point ~0.60 m ahead along the path (or the final goal if shorter)
+  double acc = 0.0;
+  size_t idx1 = idx0;
+  for (size_t i = idx0 + 1; i < path_odom.size(); ++i) {
+    acc += std::hypot(
+      path_odom[i].x - path_odom[i - 1].x, path_odom[i].y - path_odom[i - 1].y);
+    idx1 = i;
+    if (acc >= 0.60) {
+      break;
+    }
+  }
+  const double dx = path_odom[idx1].x - path_odom[idx0].x;
+  const double dy = path_odom[idx1].y - path_odom[idx0].y;
+  const double chord = std::hypot(dx, dy);
+  if (chord < 0.15) {
+    // Remaining path is tiny; compare goal directly relative to robot if goal shifted
+    if (res.goal_changed) {
+      const double gdx = res.goal_odom.x - robot_odom.x;
+      const double gdy = res.goal_odom.y - robot_odom.y;
+      const double glen = std::hypot(gdx, gdy);
+      if (glen >= 0.25) {
+        const double ux = std::cos(locked_axis_rad);
+        const double uy = std::sin(locked_axis_rad);
+        res.alignment_dot = (gdx * ux + gdy * uy) / glen;
+        if (res.alignment_dot < dot_thresh) {
+          res.reversal_ticks = std::max(1, confirm_ticks);
+          res.reversed = true;
+        }
+      }
+    }
+    return res;
+  }
+
+  const double ux = std::cos(locked_axis_rad);
+  const double uy = std::sin(locked_axis_rad);
+  res.alignment_dot = (dx * ux + dy * uy) / chord;
+
+  if (res.alignment_dot < dot_thresh) {
+    if (res.goal_changed) {
+      res.reversal_ticks = std::max(1, confirm_ticks);
+      res.reversed = true;
+    } else {
+      res.reversal_ticks = prev_reversal_ticks + 1;
+      res.reversed = (res.reversal_ticks >= std::max(1, confirm_ticks));
+    }
+  } else {
+    res.reversal_ticks = 0;
+    res.reversed = false;
+  }
+  return res;
+}
+
 double CircularOffsetFilter::value() const
 {
   return std::atan2(ema_sin_, ema_cos_);

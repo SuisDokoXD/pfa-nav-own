@@ -73,6 +73,7 @@ def generate_launch_description():
     use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
     lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
+    tunnel_mode = LaunchConfiguration("tunnel_mode")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
     tunnel_align_nav2_override_file = LaunchConfiguration(
@@ -313,7 +314,13 @@ def generate_launch_description():
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
         "use_tunnel_align",
         default_value="False",
-        description="Launch tunnel_align_supervisor for stop-spin, gimbal/tunnel alignment and centered traverse.",
+        description="Enable tunnel crossing support.",
+    )
+
+    declare_tunnel_mode_cmd = DeclareLaunchArgument(
+        "tunnel_mode",
+        default_value="supervisor",
+        description="Tunnel crossing backend: 'supervisor' or 'controller'.",
     )
 
     declare_use_sim_cboard_emulator_cmd = DeclareLaunchArgument(
@@ -439,6 +446,7 @@ def generate_launch_description():
                     "use_lifter_pose_tf": use_lifter_pose_tf,
                     "lifter_joint_states_topic": lifter_joint_states_topic,
                     "use_tunnel_align": use_tunnel_align,
+                    "tunnel_mode": tunnel_mode,
                     "use_sim_cboard_emulator": use_sim_cboard_emulator,
                     "tunnel_align_params_file": tunnel_align_params_file,
                     "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
@@ -487,6 +495,7 @@ def generate_launch_description():
     ld.add_action(declare_use_lifter_pose_tf_cmd)
     ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
+    ld.add_action(declare_tunnel_mode_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)

@@ -1,0 +1,139 @@
+// Copyright 2026 PFA Navigation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include "pb_omni_pid_pursuit_controller/tunnel_assist_controller.hpp"
+
+namespace pb_omni_pid_pursuit_controller
+{
+
+TEST(TunnelAssistWatchdogTest, NeverRaisesOrSpinsUnderLowBeamWhenGoalCanceled)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::CORRIDOR_TRAVERSE;
+  in.lifter_valid = true;
+  in.lifter_pos = 1;  // BOTTOM
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = true;
+  in.spin_zone_blocked = true;
+  in.align_active = true;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_TRUE(act.keep_align_locked);
+  EXPECT_FALSE(act.command_raise_top);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, SafelyRaisesToTopOnceClearOfOverheadBeam)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::EXIT_RESTORE;
+  in.lifter_valid = true;
+  in.lifter_pos = 1;  // BOTTOM
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = false;
+  in.align_active = true;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_TRUE(act.keep_align_locked);
+  EXPECT_TRUE(act.command_raise_top);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, HoldsSpinZeroUntilSpinZoneClearEvenAtTop)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::EXIT_RESTORE;
+  in.lifter_valid = true;
+  in.lifter_pos = 0;  // TOP
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = true;  // Still near flank wall
+  in.align_active = true;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_FALSE(act.command_raise_top);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, ReleasesToOpenFieldWhenTopStationaryAndFullyClear)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::EXIT_RESTORE;
+  in.lifter_valid = true;
+  in.lifter_pos = 0;  // TOP
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = false;
+  in.align_active = true;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_FALSE(act.hold_stop_spin);
+  EXPECT_FALSE(act.command_raise_top);
+  EXPECT_TRUE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, WaitsWhileLifterIsMidStrokeBeforeRestoringSpin)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::EXIT_RESTORE;
+  in.lifter_valid = true;
+  in.lifter_pos = 0;
+  in.lifter_stationary = false;  // Still moving
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = false;
+  in.align_active = true;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, OpenFieldIdleWithTightWallStillHoldsSpinZero)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::OPEN_FIELD;
+  in.lifter_valid = true;
+  in.lifter_pos = 0;
+  in.lifter_stationary = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = true;
+  in.align_active = false;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
+TEST(TunnelAssistWatchdogTest, StateNamesAreHumanReadable)
+{
+  EXPECT_STREQ(tunnelStateName(TunnelState::OPEN_FIELD), "OPEN_FIELD");
+  EXPECT_STREQ(tunnelStateName(TunnelState::PRE_ALIGN_APPROACH), "PRE_ALIGN_APPROACH");
+  EXPECT_STREQ(tunnelStateName(TunnelState::ENTRY_GATE), "ENTRY_GATE");
+  EXPECT_STREQ(tunnelStateName(TunnelState::CORRIDOR_TRAVERSE), "CORRIDOR_TRAVERSE");
+  EXPECT_STREQ(tunnelStateName(TunnelState::CORRIDOR_BACK_OUT), "CORRIDOR_BACK_OUT");
+  EXPECT_STREQ(tunnelStateName(TunnelState::EXIT_RESTORE), "EXIT_RESTORE");
+}
+
+}  // namespace pb_omni_pid_pursuit_controller

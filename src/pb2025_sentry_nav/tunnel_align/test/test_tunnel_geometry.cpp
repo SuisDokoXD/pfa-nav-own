@@ -1431,4 +1431,95 @@ TEST(TunnelGeometryTest, UnstickBottomToMiddleAllowsMediumRampCrestAtLowTilt)
   EXPECT_FALSE(shouldUnstickLiftBottomToMiddle(flat_med));
 }
 
+TEST(TunnelGeometryTest, HasClearSegmentDetectsMidSegmentObstacleAndIgnoresSelfZone)
+{
+  const Point2D a{0.0, 0.0};
+  const Point2D b{1.5, 0.0};
+  // Points within 0.35 m of robot or > 0.18 m laterally must not block
+  std::vector<Point2D> clear_pts = {
+    {0.20, 0.0}, {0.25, 0.05}, {0.30, -0.05},
+    {0.80, 0.35}, {0.90, -0.35}, {1.00, 0.25}
+  };
+  EXPECT_TRUE(hasClearSegmentOdom(a, b, clear_pts));
+
+  // 3+ points right in the middle of the segment block LOS
+  std::vector<Point2D> blocked_pts = clear_pts;
+  blocked_pts.push_back({0.75, 0.05});
+  blocked_pts.push_back({0.80, 0.00});
+  blocked_pts.push_back({0.85, -0.04});
+  EXPECT_FALSE(hasClearSegmentOdom(a, b, blocked_pts));
+}
+
+TEST(TunnelGeometryTest, RefineDoorwayMaskPcaSnaps38DegCrookedSeedAndBoundsJambNudge)
+{
+  // Elongated north-south mask strip centered at x=4.67, width ~0.75 m, length 1.60 m
+  std::vector<Point2D> mask_pts;
+  for (double y = 4.20; y <= 5.80; y += 0.05) {
+    for (double x = 4.32; x <= 5.02; x += 0.05) {
+      mask_pts.push_back({x, y});
+    }
+  }
+  DoorwayEstimate dw;
+  dw.valid = true;
+  dw.center_odom = {4.82, 5.00};  // 15 cm off-center
+  dw.axis_heading_rad = (-90.0 + 38.0) * kPi / 180.0;  // 38 deg crooked seed
+  dw.opening_width_m = 0.90;
+
+  // Oblique wall jambs slightly shifted left
+  std::vector<Point2D> walls;
+  for (double u = -0.20; u <= 0.50; u += 0.10) {
+    walls.push_back({4.67 - 0.35, 5.00 + u});
+    walls.push_back({4.67 + 0.48, 5.00 + u});
+  }
+
+  const bool centered = refineDoorwayWithMaskPointsAndJambs(dw, mask_pts, 0.05, walls, 42.0);
+  EXPECT_TRUE(centered);
+  // Axis snapped to exact -90 deg
+  const double err_deg = std::abs(normalizeAngleRad(dw.axis_heading_rad - (-0.5 * kPi))) * 180.0 / kPi;
+  EXPECT_LT(err_deg, 1.0);
+  // Center pulled to ~4.67 with jamb nudge clamped within +-0.04 m
+  EXPECT_NEAR(dw.center_odom.x, 4.67, 0.05);
+}
+
+TEST(TunnelGeometryTest, ComputeUphillFeedforwardBoostsSteepSlopeAndIgnoresFlat)
+{
+  EXPECT_DOUBLE_EQ(computeUphillFeedforwardSpeed(1.25, 0.01), 1.25);
+  EXPECT_DOUBLE_EQ(computeUphillFeedforwardSpeed(1.25, -0.25), 1.25);
+  // 18.4 deg uphill -> sin ~= 0.3156 -> 1.25 + 4.8 * 0.3156 = 2.76 -> clamped to 2.30
+  EXPECT_NEAR(computeUphillFeedforwardSpeed(1.25, 0.3156, 2.30, 4.8, 0.04), 2.30, 1e-6);
+  // 6 deg uphill -> sin ~= 0.1045 -> 1.25 + 4.8 * 0.1045 ~= 1.7516
+  EXPECT_NEAR(computeUphillFeedforwardSpeed(1.25, 0.1045, 2.30, 4.8, 0.04), 1.7516, 1e-3);
+}
+
+TEST(TunnelGeometryTest, EvaluatePlanReversalDebouncesFlickerAndReactsImmediatelyToNewGoal)
+{
+  const Point2D robot{1.0, 0.0};
+  const double locked_axis = 0.0;  // +X
+  const Point2D old_goal{5.0, 0.0};
+
+  // Forward path -> never reversed
+  std::vector<Point2D> fwd_path = {{1.0, 0.0}, {2.0, 0.0}, {5.0, 0.0}};
+  auto r0 = evaluatePlanReversal(fwd_path, robot, locked_axis, old_goal, true, 0, 4);
+  EXPECT_FALSE(r0.reversed);
+  EXPECT_EQ(r0.reversal_ticks, 0);
+
+  // Same goal, transient 1-tick backward detour -> debounced (needs 4 ticks)
+  std::vector<Point2D> rev_same_goal = {{1.0, 0.0}, {0.2, 0.0}, {-0.5, 0.0}, {5.0, 0.0}};
+  auto r1 = evaluatePlanReversal(rev_same_goal, robot, locked_axis, old_goal, true, 0, 4);
+  EXPECT_FALSE(r1.reversed);
+  EXPECT_EQ(r1.reversal_ticks, 1);
+  auto r3 = evaluatePlanReversal(rev_same_goal, robot, locked_axis, old_goal, true, 2, 4);
+  EXPECT_FALSE(r3.reversed);
+  EXPECT_EQ(r3.reversal_ticks, 3);
+  auto r4 = evaluatePlanReversal(rev_same_goal, robot, locked_axis, old_goal, true, 3, 4);
+  EXPECT_TRUE(r4.reversed);
+  EXPECT_EQ(r4.reversal_ticks, 4);
+
+  // Brand-new goal behind the robot -> reacts IMMEDIATELY on tick 1!
+  std::vector<Point2D> rev_new_goal = {{1.0, 0.0}, {0.2, 0.0}, {-3.0, 0.0}};
+  auto r_new = evaluatePlanReversal(rev_new_goal, robot, locked_axis, old_goal, true, 0, 4);
+  EXPECT_TRUE(r_new.goal_changed);
+  EXPECT_TRUE(r_new.reversed);
+}
+
 }  // namespace tunnel_align

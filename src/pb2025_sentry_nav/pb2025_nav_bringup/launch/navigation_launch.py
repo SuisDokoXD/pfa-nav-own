@@ -40,6 +40,7 @@ def generate_launch_description():
     use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
     lifter_joint_states_topic = LaunchConfiguration("lifter_joint_states_topic")
     use_tunnel_align = LaunchConfiguration("use_tunnel_align")
+    tunnel_mode = LaunchConfiguration("tunnel_mode")
     use_sim_cboard_emulator = LaunchConfiguration("use_sim_cboard_emulator")
     tunnel_align_params_file = LaunchConfiguration("tunnel_align_params_file")
     tunnel_align_nav2_override_file = LaunchConfiguration(
@@ -197,7 +198,13 @@ def generate_launch_description():
     declare_use_tunnel_align_cmd = DeclareLaunchArgument(
         "use_tunnel_align",
         default_value="False",
-        description="Launch tunnel_align_supervisor for stop-spin, gimbal/tunnel alignment and centered traverse.",
+        description="Enable tunnel crossing support.",
+    )
+
+    declare_tunnel_mode_cmd = DeclareLaunchArgument(
+        "tunnel_mode",
+        default_value="supervisor",
+        description="Tunnel crossing backend: 'supervisor' or 'controller'.",
     )
 
     declare_use_sim_cboard_emulator_cmd = DeclareLaunchArgument(
@@ -280,7 +287,9 @@ def generate_launch_description():
     )
 
     start_tunnel_align_supervisor_cmd = Node(
-        condition=IfCondition(use_tunnel_align),
+        condition=IfCondition(
+            PythonExpression([use_tunnel_align, " and '", tunnel_mode, "'.lower() != 'controller'"])
+        ),
         package="tunnel_align",
         executable="tunnel_align_supervisor_node",
         name="tunnel_align_supervisor",
@@ -389,7 +398,7 @@ def generate_launch_description():
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 arguments=["--ros-args", "--log-level", log_level],
                 remappings=[
                     ("cmd_vel", "cmd_vel_controller"),  # remap input
@@ -465,7 +474,7 @@ def generate_launch_description():
                 package="nav2_velocity_smoother",
                 plugin="nav2_velocity_smoother::VelocitySmoother",
                 name="velocity_smoother",
-                parameters=[configured_params],
+                parameters=[configured_params, configured_nav2_tunnel_override],
                 remappings=[
                     ("cmd_vel", "cmd_vel_controller"),  # remap input
                     ("cmd_vel_smoothed", "cmd_vel_nav2_result"),  # remap output
@@ -507,6 +516,7 @@ def generate_launch_description():
     ld.add_action(declare_use_lifter_pose_tf_cmd)
     ld.add_action(declare_lifter_joint_states_topic_cmd)
     ld.add_action(declare_use_tunnel_align_cmd)
+    ld.add_action(declare_tunnel_mode_cmd)
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)

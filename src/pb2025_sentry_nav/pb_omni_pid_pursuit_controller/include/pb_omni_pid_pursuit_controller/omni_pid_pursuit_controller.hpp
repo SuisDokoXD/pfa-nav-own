@@ -22,6 +22,7 @@
 #include "nav2_core/controller.hpp"
 #include "pb_omni_pid_pursuit_controller/pid.hpp"
 #include "pb_omni_pid_pursuit_controller/pursuit_geometry.hpp"
+#include "pb_omni_pid_pursuit_controller/tunnel_assist_controller.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 
 namespace pb_omni_pid_pursuit_controller
@@ -326,6 +327,9 @@ private:
   // Dynamic parameters handler
   std::mutex mutex_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr dyn_params_handler_;
+
+  // Modular in-controller tunnel crossing assistant (active when tunnel_assist.enabled:=true)
+  std::unique_ptr<TunnelAssistController> tunnel_assist_;
 };
 
 }  // namespace pb_omni_pid_pursuit_controller

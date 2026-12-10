@@ -149,8 +149,14 @@ ament_target_dependencies(tunnel_align_clamp_goal_to_costmap_bt_node
   behaviortree_cpp_v3
 )
 
+install(TARGETS tunnel_align_core
+  EXPORT export_tunnel_align_core
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+
 install(TARGETS
-  tunnel_align_core
   tunnel_align_is_tunnel_ahead_bt_node
   tunnel_align_cross_tunnel_bt_node
   tunnel_align_trim_unsafe_goal_path_bt_node
@@ -180,6 +186,7 @@ if(BUILD_TESTING)
 endif()
 
 ament_export_dependencies(rosidl_default_runtime)
+ament_export_targets(export_tunnel_align_core HAS_LIBRARY_TARGET)
 ament_export_include_directories(include)
 ament_export_libraries(
   tunnel_align_core

@@ -16,6 +16,7 @@ PRIOR_PCD="${PRIOR_PCD:-$BRINGUP_DIR/pcd/simulation/game.pcd}"
 USE_RVIZ="${USE_RVIZ:-False}"
 ROBOT_MODEL="${ROBOT_MODEL:-new_sentry_robot}"
 PARAMS_FILE="${PARAMS_FILE:-}"
+TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 
 usage() {
   cat <<EOF
@@ -31,6 +32,7 @@ Options:
                        (default: $PRIOR_PCD)
       --out-dir DIR    Directory for logs and JSON report (default: $OUT_DIR)
       --params YAML    Optional override params_file for A/B localization comparisons
+      --tunnel-mode M  Tunnel backend: supervisor (default) or controller
       --rviz           Launch RViz during the test
   -h, --help           Show this help
 
@@ -60,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --params)
       PARAMS_FILE="${2:?--params requires a value}"
+      shift 2
+      ;;
+    --tunnel-mode)
+      TUNNEL_MODE="${2:?--tunnel-mode requires a value}"
       shift 2
       ;;
     --rviz)
@@ -129,7 +135,7 @@ for _ in $(seq 1 25); do
   sleep 1
 done
 
-echo "[$TAG] Launching Nav2 PRIOR-MAP + TUNNEL MASK (slam:=False)..."
+echo "[$TAG] Launching Nav2 PRIOR-MAP + TUNNEL MASK (slam:=False, tunnel_mode:=$TUNNEL_MODE)..."
 nav_extra_args=()
 if [[ -n "$PARAMS_FILE" ]]; then
   nav_extra_args+=(params_file:="$PARAMS_FILE")
@@ -138,7 +144,7 @@ setsid ros2 launch pb2025_nav_bringup rm_navigation_simulation_launch.py \
   world:=rmuc_2027 robot_model:="$ROBOT_MODEL" slam:=False \
   map:="$MAP_YAML" \
   prior_pcd_file:="$PRIOR_PCD" \
-  use_voxel_clearance:=True use_tunnel_align:=True use_rviz:="$USE_RVIZ" \
+  use_voxel_clearance:=True use_tunnel_align:=True tunnel_mode:="$TUNNEL_MODE" use_rviz:="$USE_RVIZ" \
   "${nav_extra_args[@]}" \
   > "$OUT_DIR/${TAG}_nav.log" 2>&1 &
 NAV_PID=$!

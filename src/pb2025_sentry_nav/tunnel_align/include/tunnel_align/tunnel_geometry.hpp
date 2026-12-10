@@ -355,6 +355,48 @@ struct OffCenterApproachInputs
 /// clear, and line-of-sight to the centerline stage is unobstructed.
 bool shouldRouteOffCenterToApproach(const OffCenterApproachInputs & in);
 
+/// Check whether the straight segment from `a` to `b` in odom frame is free of wall obstacles
+/// (ignoring immediate robot self-vicinity < 0.35 m and endpoint margin 0.15 m).
+bool hasClearSegmentOdom(
+  const Point2D & a, const Point2D & b, const std::vector<Point2D> & wall_pts,
+  double clearance_half_width_m = 0.18, int min_block_points = 3);
+
+/// Refine a plan-seeded DoorwayEstimate using connected static tunnel-mask component points in
+/// odom frame (PCA axis snap within max_pca_snap_deg, lateral centering) and physical 3D
+/// bilateral jamb walls (clamped to +-4 cm when mask-centered, +-25 cm otherwise).
+/// Returns true if static mask PCA centered the doorway.
+bool refineDoorwayWithMaskPointsAndJambs(
+  DoorwayEstimate & dw, const std::vector<Point2D> & mask_comp_pts_odom,
+  double mask_resolution_m, const std::vector<Point2D> & wall_pts,
+  double max_pca_snap_deg = 42.0);
+
+/// Gravity-compensated uphill feedforward speed along a tunnel ramp.
+/// When `climb_sin >= min_climb_sin` (~2.3 deg uphill), raises cruise command smoothly up to
+/// `max_speed_m_s` so drive P-loop droop does not stall on 18+ deg competition ramps.
+double computeUphillFeedforwardSpeed(
+  double base_speed_m_s, double climb_sin, double max_speed_m_s = 2.30,
+  double slope_gain = 4.8, double min_climb_sin = 0.04);
+
+struct PlanReversalResult
+{
+  bool reversed = false;
+  bool goal_changed = false;
+  double alignment_dot = 1.0;
+  int reversal_ticks = 0;
+  Point2D goal_odom{0.0, 0.0};
+};
+
+/// Evaluate whether a newly received global path (in odom frame) asks the robot to reverse out
+/// of the currently locked tunnel axis (`locked_axis_rad`).
+/// - Immediate reversal when the path's final goal shifted > `goal_shift_thresh_m` AND the local
+///   path direction points opposite (`dot < dot_thresh`).
+/// - Debounced reversal (`confirm_ticks`) when the goal stayed put, rejecting 1-tick planner
+///   flicker inside narrow tunnels.
+PlanReversalResult evaluatePlanReversal(
+  const std::vector<Point2D> & path_odom, const Point2D & robot_odom, double locked_axis_rad,
+  const Point2D & prev_goal_odom, bool has_prev_goal, int prev_reversal_ticks,
+  int confirm_ticks = 4, double goal_shift_thresh_m = 0.50, double dot_thresh = -0.35);
+
 /// Circular exponential moving average filter for angular offsets (handles ±pi smoothly).
 class CircularOffsetFilter
 {

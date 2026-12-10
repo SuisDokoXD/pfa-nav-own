@@ -190,18 +190,19 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
   }
   const bool is_zero_vel = std::abs(msg->linear.x) < EPSILON && std::abs(msg->linear.y) < EPSILON &&
                            std::abs(msg->angular.z) < EPSILON;
+  // Always refresh latest_cmd_vel_ (including zero velocity) so 50 Hz alignWzCallback /
+  // syncCallback / publishTransform never resurrect a stale non-zero velocity during stops.
+  latest_cmd_vel_ = msg;
   if (
-    is_zero_vel ||
+    is_zero_vel || align_wz_active_ ||
     (rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT) {
-    // If received velocity cannot be synchronized, publish it directly
+    // Publish immediately on zero stop, active tunnel yaw-alignment, or unsynchronized timeout.
     auto aft_tf_vel =
       transformVelocity(*msg, static_cast<float>(liveRobotBaseAngleLocked()), !align_wz_active_);
     if (align_wz_active_) {
       aft_tf_vel.angular.z = align_wz_;
     }
     cmd_vel_chassis_pub_->publish(aft_tf_vel);
-  } else {
-    latest_cmd_vel_ = msg;
   }
 }
 

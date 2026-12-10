@@ -1,0 +1,361 @@
+// Copyright 2026 PFA Navigation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef PB_OMNI_PID_PURSUIT_CONTROLLER__TUNNEL_ASSIST_CONTROLLER_HPP_
+#define PB_OMNI_PID_PURSUIT_CONTROLLER__TUNNEL_ASSIST_CONTROLLER_HPP_
+
+#include <tf2_ros/buffer.h>
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "example_interfaces/msg/float32.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/twist.hpp"
+#include "geometry_msgs/msg/vector3.hpp"
+#include "geometry_msgs/msg/vector3_stamped.hpp"
+#include "nav_msgs/msg/path.hpp"
+#include "pb_omni_pid_pursuit_controller/tunnel_perception_cache.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "rclcpp_lifecycle/lifecycle_node.hpp"
+#include "rclcpp_lifecycle/lifecycle_publisher.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/u_int8.hpp"
+#include "tunnel_align/tunnel_geometry.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
+
+namespace pb_omni_pid_pursuit_controller
+{
+
+enum class TunnelState
+{
+  OPEN_FIELD = 0,
+  PRE_ALIGN_APPROACH = 1,
+  ENTRY_GATE = 2,
+  CORRIDOR_TRAVERSE = 3,
+  CORRIDOR_BACK_OUT = 4,
+  EXIT_RESTORE = 5,
+};
+
+const char * tunnelStateName(TunnelState s);
+
+enum class BeamPhase
+{
+  BEFORE_BEAM = 0,
+  UNDER_BEAM = 1,
+  PAST_BEAM = 2,
+};
+
+struct TunnelAssistConfig
+{
+  bool enabled = false;
+  TunnelPerceptionConfig perception;
+
+  // Output topic names (identical hardware contract to tunnel_align_supervisor / gimbal_bridge)
+  std::string cmd_spin_topic = "cmd_spin";
+  std::string tunnel_align_topic = "tunnel_align";
+  std::string tunnel_axis_topic = "tunnel_axis_odom_rad";
+  std::string lifter_cmd_topic = "lifter_cmd";
+  std::string status_topic = "tunnel_align_status";
+  std::string marker_topic = "tunnel_align_markers";
+  std::string tunnel_ahead_hint_topic = "tunnel_ahead_hint";
+
+  // Firmware alignment contract
+  tunnel_align::AlignAngleMode align_mode = tunnel_align::AlignAngleMode::RELATIVE_GIMBAL;
+  double align_angle_sign = 1.0;
+  int chassis_symmetry_fold = 4;
+
+  // Lifter control
+  bool enable_lifter_control = true;
+  bool lifter_lower_only_on_low_clearance = true;
+  bool stop_for_mid_traverse_raise = true;
+  bool conservative_lower_posture = true;
+  bool trigger_only_on_tunnel_mask = true;
+  double lifter_timeout_sec = 4.5;
+  double raise_clearance_radius_m = 0.32;
+
+  // Rolling pre-align & approach
+  bool rolling_pre_align = true;
+  double resume_spin_speed = 3.14;
+  double align_timeout_sec = 4.0;
+  double doorway_stage_dist_m = 0.65;
+  double approach_speed = 1.00;
+  double approach_kp = 2.8;
+  double approach_kd = 0.25;
+  double approach_max_decel = 1.6;
+  double approach_timeout_sec = 8.0;
+
+  // Centered corridor traversal
+  double traverse_speed = 1.25;
+  double traverse_accel_time_sec = 0.25;
+  double lateral_kp = 3.6;
+  double lateral_kd = 0.30;
+  double lateral_max_decel = 1.8;
+  double max_lateral_speed = 0.60;
+  double min_entry_lateral_speed = 0.22;
+  double entry_centering_timeout_sec = 0.85;
+  double lateral_ema_alpha = 0.55;
+  double lateral_deadband_m = 0.002;
+  double lateral_entry_tol_m = 0.028;
+  double lateral_cruise_slow_m = 0.045;
+  double max_traverse_distance = 6.5;
+  double exit_clear_distance = 0.50;
+  double post_beam_exit_roi_max_x = 1.05;
+
+  // Auto-trigger & abort/back-out
+  tunnel_align::PathTriggerParams path_trigger;
+  tunnel_align::TunnelEstimatorParams estimator;
+  int auto_trigger_confirm_ticks = 4;
+  int plan_reversal_confirm_ticks = 4;
+  double post_crossing_cooldown_sec = 1.2;
+  double blocked_abort_sec = 2.5;
+  double blocked_clear_resume_sec = 0.40;
+  double back_out_speed = 0.45;
+  bool enable_blocked_back_out = true;
+};
+
+struct TunnelStepOutput
+{
+  bool override_velocity = false;
+  bool bypass_local_costmap_collision = false;
+  double vx_odom = 0.0;
+  double vy_odom = 0.0;
+  TunnelState state = TunnelState::OPEN_FIELD;
+};
+
+/// Pure state-machine helper exposed for unit testing of the watchdog safety invariant.
+struct WatchdogSafetyInputs
+{
+  TunnelState state = TunnelState::OPEN_FIELD;
+  bool lifter_valid = false;
+  int lifter_pos = 0;
+  bool lifter_stationary = true;
+  bool enable_lifter_control = true;
+  bool overhead_low = false;
+  bool spin_zone_blocked = false;
+  bool align_active = false;
+};
+
+struct WatchdogSafetyAction
+{
+  bool hold_stop_spin = false;
+  bool keep_align_locked = false;
+  bool command_raise_top = false;
+  bool release_to_open_field = false;
+};
+
+/// Determine safe idle/cancel watchdog action when FollowPath is not actively stepping.
+/// Guarantees the robot NEVER raises into a low overhead beam and NEVER resumes chassis spin
+/// inside a tight gap, while safely finishing TOP-raise + spin-restore once clear.
+WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in);
+
+/// Modular in-controller tunnel crossing state machine + 20 Hz lifecycle safety watchdog.
+/// Owned by OmniPidPursuitController when `tunnel_assist.enabled` is true.
+class TunnelAssistController
+{
+public:
+  TunnelAssistController() = default;
+
+  void configure(
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+    const std::string & plugin_name,
+    const std::shared_ptr<tf2_ros::Buffer> & tf_buffer);
+
+  void activate();
+  void deactivate();
+  void cleanup();
+
+  bool isEnabled() const { return cfg_.enabled; }
+  bool isTunnelActive() const;
+  TunnelState currentState() const;
+
+  /// Notify controller of a freshly received global plan (from OmniPidPursuitController::setPlan).
+  void onNewGlobalPlan(const nav_msgs::msg::Path & path);
+
+  /// Execute one control tick inside OmniPidPursuitController::computeVelocityCommands.
+  TunnelStepOutput step(
+    const nav_msgs::msg::Path & active_plan,
+    const geometry_msgs::msg::PoseStamped & robot_pose,
+    const geometry_msgs::msg::Twist & robot_velocity);
+
+  /// Publish lightweight RViz HUD (floating 3D status text, velocity vector, tunnel geometry).
+  void publishDiagnosticsHud(double cmd_vx_odom, double cmd_vy_odom);
+
+private:
+  void loadParameters(
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+    const std::string & prefix);
+
+  void setStateLocked(TunnelState next, const rclcpp::Time & now_t, const std::string & reason);
+
+  void publishCmdSpin(double spin_rad_s);
+  void publishTunnelAlign(bool active, double angle_deg);
+  void publishTunnelAxis(double axis_odom_rad);
+  void publishLifterCmd(uint8_t pos_cmd);
+  void publishAheadHint(bool active, double heading_odom_rad, double dist_m);
+  void publishStatus(const std::string & extra);
+  void publishMarkersLocked(
+    const tunnel_align::Point2D & robot_odom, double cmd_vx_odom, double cmd_vy_odom);
+
+  double computeAlignAngleDegLocked(const RobotPoseOdom & pose) const;
+  uint8_t chooseLowerPostureLocked(
+    const tunnel_align::Point2D & robot_odom, double heading_rad,
+    int * out_medium_low = nullptr, int * out_ultra_low = nullptr) const;
+  bool refineDoorwayWithMaskOrWallsLocked(
+    tunnel_align::DoorwayEstimate & dw,
+    const std::vector<tunnel_align::Point2D> & wall_pts) const;
+
+  void stepOpenFieldLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & path_odom,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void stepPreAlignApproachLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & path_odom,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void stepEntryGateLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void stepCorridorTraverseLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void stepCorridorBackOutLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void stepExitRestoreLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & wall_pts,
+    const rclcpp::Time & now_t,
+    TunnelStepOutput & out);
+
+  void watchdogCallback();
+
+  TunnelAssistConfig cfg_;
+  TunnelPerceptionCache perception_;
+
+  rclcpp::Clock::SharedPtr clock_;
+  rclcpp::Logger logger_{rclcpp::get_logger("TunnelAssistController")};
+
+  rclcpp_lifecycle::LifecyclePublisher<example_interfaces::msg::Float32>::SharedPtr cmd_spin_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::Vector3>::SharedPtr tunnel_align_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<example_interfaces::msg::Float32>::SharedPtr tunnel_axis_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::UInt8>::SharedPtr lifter_cmd_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr ahead_hint_pub_;
+
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
+
+  mutable std::mutex state_mtx_;
+  bool activated_ = false;
+  TunnelState state_ = TunnelState::OPEN_FIELD;
+  rclcpp::Time state_enter_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_compute_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time post_crossing_cooldown_until_{0, 0, RCL_ROS_TIME};
+
+  // Locked tunnel geometry
+  double locked_axis_rad_ = 0.0;
+  tunnel_align::Point2D doorway_center_odom_{0.0, 0.0};
+  tunnel_align::Point2D stage_pt_odom_{0.0, 0.0};
+  double locked_opening_width_m_ = 0.85;
+  bool doorway_mask_centered_ = false;
+  bool align_active_ = false;
+
+  // Detection & reversal debounce
+  int ahead_confirm_ticks_ = 0;
+  int reversal_ticks_ = 0;
+  bool plan_reversal_triggered_ = false;
+  bool has_locked_goal_ = false;
+  tunnel_align::Point2D locked_goal_odom_{0.0, 0.0};
+  int turn_away_ticks_ = 0;
+
+  // Traverse / lifter / stall / surge state
+  tunnel_align::Point2D traverse_start_odom_{0.0, 0.0};
+  rclcpp::Time cruise_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time centering_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time recenter_start_time_{0, 0, RCL_ROS_TIME};
+  bool entry_centered_ = false;
+  bool has_filtered_lat_ = false;
+  double filtered_lat_err_ = 0.0;
+  double corridor_open_dist_ = 0.0;
+  tunnel_align::Point2D last_traverse_odom_{0.0, 0.0};
+  bool has_last_traverse_odom_ = false;
+
+  BeamPhase beam_phase_ = BeamPhase::BEFORE_BEAM;
+  double last_beam_s_ = 0.0;
+  uint8_t target_lower_pos_ = 1U;
+  bool lifter_commanded_lower_ = false;
+  bool lifter_commanded_top_ = false;
+  rclcpp::Time lifter_cmd_time_{0, 0, RCL_ROS_TIME};
+  bool tried_middle_this_traverse_ = false;
+  bool middle_stalled_this_traverse_ = false;
+  int stall_unstick_count_ = 0;
+  bool stall_unstick_active_ = false;
+  tunnel_align::Point2D stall_unstick_odom_{0.0, 0.0};
+
+  // Progress / stall / ramp surge
+  double max_progress_s_ = 0.0;
+  rclcpp::Time last_progress_time_{0, 0, RCL_ROS_TIME};
+  int ramp_surge_state_ = 0;  // 0=normal, 1=pull-back, 2=forward charge
+  int ramp_surge_attempts_ = 0;
+  bool bottom_unstick_surge_ = false;
+  rclcpp::Time ramp_surge_start_time_{0, 0, RCL_ROS_TIME};
+
+  // Front obstacle gating
+  bool front_blocked_active_ = false;
+  rclcpp::Time front_blocked_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time front_clear_start_time_{0, 0, RCL_ROS_TIME};
+
+  // Back-out tracking
+  tunnel_align::Point2D back_out_start_odom_{0.0, 0.0};
+  double back_clear_dist_ = 0.0;
+  tunnel_align::Point2D last_back_odom_{0.0, 0.0};
+  bool has_last_back_odom_ = false;
+
+  // Watchdog idle raise timer
+  rclcpp::Time watchdog_raise_start_time_{0, 0, RCL_ROS_TIME};
+  bool watchdog_raising_top_ = false;
+
+  // Cached telemetry for RViz 3D HUD markers
+  double last_cmd_spin_ = 3.14;
+  tunnel_align::Point2D last_robot_odom_{0.0, 0.0};
+  bool has_last_robot_odom_ = false;
+};
+
+}  // namespace pb_omni_pid_pursuit_controller
+
+#endif  // PB_OMNI_PID_PURSUIT_CONTROLLER__TUNNEL_ASSIST_CONTROLLER_HPP_

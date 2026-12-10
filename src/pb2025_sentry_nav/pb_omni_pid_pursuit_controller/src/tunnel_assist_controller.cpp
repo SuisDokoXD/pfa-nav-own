@@ -1,0 +1,2058 @@
+// Copyright 2026 PFA Navigation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "pb_omni_pid_pursuit_controller/tunnel_assist_controller.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <utility>
+
+#include "nav2_util/node_utils.hpp"
+
+namespace pb_omni_pid_pursuit_controller
+{
+
+namespace
+{
+
+constexpr double kPi = 3.14159265358979323846;
+
+template<typename T>
+T declareAndGetParam(
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+  const std::string & full_name,
+  const T & default_val)
+{
+  nav2_util::declare_parameter_if_not_declared(node, full_name, rclcpp::ParameterValue(default_val));
+  T val = default_val;
+  node->get_parameter(full_name, val);
+  return val;
+}
+
+}  // namespace
+
+const char * tunnelStateName(TunnelState s)
+{
+  switch (s) {
+    case TunnelState::OPEN_FIELD: return "OPEN_FIELD";
+    case TunnelState::PRE_ALIGN_APPROACH: return "PRE_ALIGN_APPROACH";
+    case TunnelState::ENTRY_GATE: return "ENTRY_GATE";
+    case TunnelState::CORRIDOR_TRAVERSE: return "CORRIDOR_TRAVERSE";
+    case TunnelState::CORRIDOR_BACK_OUT: return "CORRIDOR_BACK_OUT";
+    case TunnelState::EXIT_RESTORE: return "EXIT_RESTORE";
+  }
+  return "UNKNOWN";
+}
+
+WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
+{
+  WatchdogSafetyAction act;
+  const bool lowered = in.enable_lifter_control && in.lifter_valid && (in.lifter_pos != 0);
+  const bool in_tunnel_state = (in.state != TunnelState::OPEN_FIELD);
+
+  if (!in_tunnel_state && !lowered && !in.align_active) {
+    // Normal open-field idle: nothing to guard unless squeezed into walls/beam externally.
+    if (in.overhead_low || in.spin_zone_blocked) {
+      act.hold_stop_spin = true;
+    }
+    return act;
+  }
+
+  // Never raise under an overhead beam, and never resume spin inside a tight gap.
+  if (in.overhead_low) {
+    act.hold_stop_spin = true;
+    act.keep_align_locked = in.align_active;
+    act.command_raise_top = false;
+    act.release_to_open_field = false;
+    return act;
+  }
+
+  if (lowered) {
+    act.hold_stop_spin = true;
+    act.keep_align_locked = in.align_active;
+    act.command_raise_top = true;
+    act.release_to_open_field = false;
+    return act;
+  }
+
+  if (in.enable_lifter_control && in.lifter_valid && !in.lifter_stationary) {
+    act.hold_stop_spin = true;
+    act.keep_align_locked = in.align_active;
+    return act;
+  }
+
+  if (in.spin_zone_blocked) {
+    act.hold_stop_spin = true;
+    act.keep_align_locked = in.align_active;
+    return act;
+  }
+
+  // Overhead is clear, lifter is stationary at TOP, and spin box is clear -> safe to restore!
+  act.release_to_open_field = true;
+  return act;
+}
+
+void TunnelAssistController::loadParameters(
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+  const std::string & prefix)
+{
+  auto p = [&](const std::string & k) { return prefix + "." + k; };
+
+  cfg_.enabled = declareAndGetParam(node, p("enabled"), false);
+  if (!cfg_.enabled) {
+    return;
+  }
+
+  // Perception topics & frames
+  cfg_.perception.wall_cloud_topic =
+    declareAndGetParam(node, p("wall_cloud_topic"), std::string("clearance_wall_cloud"));
+  cfg_.perception.wall_cloud_pre_filtered =
+    declareAndGetParam(node, p("wall_cloud_pre_filtered"), true);
+  cfg_.perception.low_clearance_map_topic =
+    declareAndGetParam(node, p("low_clearance_map_topic"), std::string("low_clearance_map"));
+  cfg_.perception.tunnel_mask_topic =
+    declareAndGetParam(node, p("tunnel_mask_topic"), std::string("tunnel_mask_map"));
+  cfg_.perception.lifter_state_topic =
+    declareAndGetParam(node, p("lifter_state_topic"), std::string("lifter_state"));
+  cfg_.perception.gimbal_state_topic =
+    declareAndGetParam(node, p("gimbal_state_topic"), std::string("gimbal_state"));
+  cfg_.perception.odom_topic =
+    declareAndGetParam(node, p("odom_topic"), std::string("odometry"));
+  cfg_.perception.lidar_odom_topic =
+    declareAndGetParam(node, p("lidar_odom_topic"), std::string("lidar_odometry"));
+  cfg_.perception.odom_frame =
+    declareAndGetParam(node, p("odom_frame"), std::string("odom"));
+  cfg_.perception.gimbal_frame =
+    declareAndGetParam(node, p("gimbal_frame"), std::string("gimbal_yaw"));
+  cfg_.perception.chassis_frame =
+    declareAndGetParam(node, p("chassis_frame"), std::string("base_footprint"));
+  cfg_.perception.wall_z_min_rel = declareAndGetParam(node, p("wall_z_min_rel"), 0.08);
+  cfg_.perception.wall_z_max_rel = declareAndGetParam(node, p("wall_z_max_rel"), 0.23);
+  cfg_.perception.wall_cloud_decay_sec = declareAndGetParam(node, p("wall_cloud_decay_sec"), 3.0);
+  cfg_.perception.front_obstacle_decay_sec =
+    declareAndGetParam(node, p("front_obstacle_decay_sec"), 0.5);
+  cfg_.perception.wall_voxel_size = declareAndGetParam(node, p("wall_voxel_size"), 0.02);
+  cfg_.perception.wall_self_filter_radius =
+    declareAndGetParam(node, p("wall_self_filter_radius"), 0.32);
+  cfg_.perception.wall_max_range = declareAndGetParam(node, p("wall_max_range"), 5.5);
+  cfg_.perception.lidar_z_offset_high = declareAndGetParam(node, p("lidar_z_offset_high"), 0.3003);
+  cfg_.perception.lidar_z_offset_low = declareAndGetParam(node, p("lidar_z_offset_low"), 0.2181);
+  cfg_.perception.imu_offset_filter_alpha =
+    declareAndGetParam(node, p("imu_offset_filter_alpha"), 0.2);
+
+  // Output topics
+  cfg_.cmd_spin_topic = declareAndGetParam(node, p("cmd_spin_topic"), std::string("cmd_spin"));
+  cfg_.tunnel_align_topic =
+    declareAndGetParam(node, p("tunnel_align_topic"), std::string("tunnel_align"));
+  cfg_.tunnel_axis_topic =
+    declareAndGetParam(node, p("tunnel_axis_topic"), std::string("tunnel_axis_odom_rad"));
+  cfg_.lifter_cmd_topic =
+    declareAndGetParam(node, p("lifter_cmd_topic"), std::string("lifter_cmd"));
+  cfg_.status_topic =
+    declareAndGetParam(node, p("status_topic"), std::string("tunnel_align_status"));
+  cfg_.marker_topic =
+    declareAndGetParam(node, p("marker_topic"), std::string("tunnel_align_markers"));
+  cfg_.tunnel_ahead_hint_topic =
+    declareAndGetParam(node, p("tunnel_ahead_hint_topic"), std::string("tunnel_ahead_hint"));
+
+  // Firmware alignment contract
+  const std::string mode_str =
+    declareAndGetParam(node, p("align_angle_mode"), std::string("relative_gimbal"));
+  cfg_.align_mode = (mode_str == "imu_world")
+    ? tunnel_align::AlignAngleMode::IMU_WORLD
+    : tunnel_align::AlignAngleMode::RELATIVE_GIMBAL;
+  cfg_.align_angle_sign = declareAndGetParam(node, p("align_angle_sign"), 1.0);
+  cfg_.chassis_symmetry_fold = declareAndGetParam(node, p("chassis_symmetry_fold"), 4);
+
+  // Lifter control
+  cfg_.enable_lifter_control = declareAndGetParam(node, p("enable_lifter_control"), true);
+  cfg_.perception.enable_lifter_control = cfg_.enable_lifter_control;
+  cfg_.lifter_lower_only_on_low_clearance =
+    declareAndGetParam(node, p("lifter_lower_only_on_low_clearance"), true);
+  cfg_.stop_for_mid_traverse_raise =
+    declareAndGetParam(node, p("stop_for_mid_traverse_raise"), true);
+  cfg_.conservative_lower_posture =
+    declareAndGetParam(node, p("conservative_lower_posture"), true);
+  cfg_.trigger_only_on_tunnel_mask =
+    declareAndGetParam(node, p("trigger_only_on_tunnel_mask"), true);
+  cfg_.lifter_timeout_sec = declareAndGetParam(node, p("lifter_timeout_sec"), 4.5);
+  cfg_.raise_clearance_radius_m = declareAndGetParam(node, p("raise_clearance_radius_m"), 0.32);
+
+  // Rolling pre-align & approach
+  cfg_.rolling_pre_align = declareAndGetParam(node, p("rolling_pre_align"), true);
+  cfg_.resume_spin_speed = declareAndGetParam(node, p("resume_spin_speed"), 3.14);
+  cfg_.align_timeout_sec = declareAndGetParam(node, p("align_timeout_sec"), 4.0);
+  cfg_.doorway_stage_dist_m = declareAndGetParam(node, p("doorway_stage_dist_m"), 0.65);
+  cfg_.approach_speed = declareAndGetParam(node, p("approach_speed"), 1.00);
+  cfg_.approach_kp = declareAndGetParam(node, p("approach_kp"), 2.8);
+  cfg_.approach_kd = declareAndGetParam(node, p("approach_kd"), 0.25);
+  cfg_.approach_max_decel = declareAndGetParam(node, p("approach_max_decel"), 1.6);
+  cfg_.approach_timeout_sec = declareAndGetParam(node, p("approach_timeout_sec"), 8.0);
+
+  // Centered corridor traversal
+  cfg_.traverse_speed = declareAndGetParam(node, p("traverse_speed"), 1.25);
+  cfg_.traverse_accel_time_sec = declareAndGetParam(node, p("traverse_accel_time_sec"), 0.25);
+  cfg_.lateral_kp = declareAndGetParam(node, p("lateral_kp"), 3.6);
+  cfg_.lateral_kd = declareAndGetParam(node, p("lateral_kd"), 0.30);
+  cfg_.lateral_max_decel = declareAndGetParam(node, p("lateral_max_decel"), 1.8);
+  cfg_.max_lateral_speed = declareAndGetParam(node, p("max_lateral_speed"), 0.60);
+  cfg_.min_entry_lateral_speed = declareAndGetParam(node, p("min_entry_lateral_speed"), 0.22);
+  cfg_.entry_centering_timeout_sec =
+    declareAndGetParam(node, p("entry_centering_timeout_sec"), 0.85);
+  cfg_.lateral_ema_alpha = declareAndGetParam(node, p("lateral_ema_alpha"), 0.55);
+  cfg_.lateral_deadband_m = declareAndGetParam(node, p("lateral_deadband_m"), 0.002);
+  cfg_.lateral_entry_tol_m = declareAndGetParam(node, p("lateral_entry_tol_m"), 0.028);
+  cfg_.lateral_cruise_slow_m = declareAndGetParam(node, p("lateral_cruise_slow_m"), 0.045);
+  cfg_.max_traverse_distance = declareAndGetParam(node, p("max_traverse_distance"), 6.5);
+  cfg_.exit_clear_distance = declareAndGetParam(node, p("exit_clear_distance"), 0.50);
+  cfg_.post_beam_exit_roi_max_x = declareAndGetParam(node, p("post_beam_exit_roi_max_x"), 1.05);
+
+  // Trigger & abort
+  cfg_.path_trigger.min_lookahead_m =
+    declareAndGetParam(node, p("auto_trigger_min_lookahead_m"), 0.25);
+  cfg_.path_trigger.max_lookahead_m =
+    declareAndGetParam(node, p("auto_trigger_max_lookahead_m"), 2.10);
+  cfg_.path_trigger.sample_step_m =
+    declareAndGetParam(node, p("auto_trigger_sample_step_m"), 0.08);
+  cfg_.path_trigger.min_remaining_after_trigger_m =
+    declareAndGetParam(node, p("auto_trigger_min_remaining_m"), 0.55);
+  cfg_.path_trigger.max_narrow_corridor_width_m =
+    declareAndGetParam(node, p("auto_trigger_max_width_m"), 0.86);
+  cfg_.path_trigger.min_low_clearance_hits =
+    declareAndGetParam(node, p("auto_trigger_min_lc_hits"), 2);
+  cfg_.auto_trigger_confirm_ticks =
+    declareAndGetParam(node, p("auto_trigger_confirm_ticks"), 4);
+  cfg_.plan_reversal_confirm_ticks =
+    declareAndGetParam(node, p("plan_reversal_confirm_ticks"), 4);
+  cfg_.post_crossing_cooldown_sec =
+    declareAndGetParam(node, p("post_crossing_cooldown_sec"), 1.2);
+  cfg_.blocked_abort_sec = declareAndGetParam(node, p("blocked_abort_sec"), 2.5);
+  cfg_.blocked_clear_resume_sec = declareAndGetParam(node, p("blocked_clear_resume_sec"), 0.40);
+  cfg_.back_out_speed = declareAndGetParam(node, p("back_out_speed"), 0.45);
+  cfg_.enable_blocked_back_out = declareAndGetParam(node, p("enable_blocked_back_out"), true);
+
+  // Corridor estimator params (matched to tunnel_align_params_new_sentry.yaml)
+  auto & e = cfg_.estimator;
+  e.roi_min_x = declareAndGetParam(node, p("roi_min_x"), -0.7);
+  e.roi_max_x = declareAndGetParam(node, p("roi_max_x"), 3.5);
+  e.min_half_width = declareAndGetParam(node, p("min_half_width"), 0.05);
+  e.max_half_width = declareAndGetParam(node, p("max_half_width"), 0.95);
+  e.min_corridor_width = declareAndGetParam(node, p("min_corridor_width"), 0.68);
+  e.max_corridor_width = declareAndGetParam(node, p("max_corridor_width"), 1.12);
+  e.slice_length = declareAndGetParam(node, p("slice_length"), 0.18);
+  e.wall_inlier_band = declareAndGetParam(node, p("wall_inlier_band"), 0.25);
+  e.min_slices_per_side = declareAndGetParam(node, p("min_slices_per_side"), 3);
+  e.max_heading_correction_deg = declareAndGetParam(node, p("max_heading_correction_deg"), 40.0);
+  e.min_elongation_ratio = declareAndGetParam(node, p("min_elongation_ratio"), 2.8);
+  e.min_wall_length = declareAndGetParam(node, p("min_wall_length"), 0.42);
+  e.min_bilateral_overlap = declareAndGetParam(node, p("min_bilateral_overlap"), 0.35);
+  e.max_side_rms = declareAndGetParam(node, p("max_side_rms"), 0.08);
+  e.max_side_angle_diff_deg = declareAndGetParam(node, p("max_side_angle_diff_deg"), 16.0);
+  e.interior_margin_m = declareAndGetParam(node, p("interior_margin_m"), 0.10);
+  e.max_interior_block_points = declareAndGetParam(node, p("max_interior_block_points"), 5);
+  e.front_obstacle_min_x = declareAndGetParam(node, p("front_obstacle_min_x"), 0.34);
+  e.front_obstacle_check_dist = declareAndGetParam(node, p("front_obstacle_check_dist"), 0.65);
+  e.front_obstacle_half_width = declareAndGetParam(node, p("front_obstacle_half_width"), 0.21);
+  e.front_obstacle_min_points = declareAndGetParam(node, p("front_obstacle_min_points"), 3);
+  e.spin_clear_half_length = declareAndGetParam(node, p("spin_clear_half_length"), 0.42);
+  e.spin_clear_half_width = declareAndGetParam(node, p("spin_clear_half_width"), 0.40);
+  e.spin_clear_min_points = declareAndGetParam(node, p("spin_clear_min_points"), 3);
+}
+
+void TunnelAssistController::configure(
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+  const std::string & plugin_name,
+  const std::shared_ptr<tf2_ros::Buffer> & tf_buffer)
+{
+  clock_ = node->get_clock();
+  logger_ = node->get_logger();
+
+  loadParameters(node, plugin_name + ".tunnel_assist");
+  if (!cfg_.enabled) {
+    RCLCPP_INFO(logger_, "TunnelAssistController disabled (%s.tunnel_assist.enabled=false).",
+                plugin_name.c_str());
+    return;
+  }
+
+  perception_.configure(node, tf_buffer, cfg_.perception);
+
+  cmd_spin_pub_ = node->create_publisher<example_interfaces::msg::Float32>(cfg_.cmd_spin_topic, 10);
+  tunnel_align_pub_ = node->create_publisher<geometry_msgs::msg::Vector3>(cfg_.tunnel_align_topic, 10);
+  tunnel_axis_pub_ = node->create_publisher<example_interfaces::msg::Float32>(cfg_.tunnel_axis_topic, 10);
+  lifter_cmd_pub_ = node->create_publisher<std_msgs::msg::UInt8>(cfg_.lifter_cmd_topic, 10);
+  status_pub_ = node->create_publisher<std_msgs::msg::String>(cfg_.status_topic, 10);
+  marker_pub_ = node->create_publisher<visualization_msgs::msg::MarkerArray>(cfg_.marker_topic, 10);
+  ahead_hint_pub_ =
+    node->create_publisher<geometry_msgs::msg::Vector3Stamped>(cfg_.tunnel_ahead_hint_topic, 10);
+
+  watchdog_timer_ = node->create_wall_timer(
+    std::chrono::milliseconds(50),
+    std::bind(&TunnelAssistController::watchdogCallback, this));
+
+  RCLCPP_INFO(
+    logger_,
+    "TunnelAssistController configured: rolling_pre_align=%s lifter=%s conservative_lower=%s "
+    "traverse_speed=%.2f m/s",
+    cfg_.rolling_pre_align ? "true" : "false",
+    cfg_.enable_lifter_control ? "true" : "false",
+    cfg_.conservative_lower_posture ? "true" : "false",
+    cfg_.traverse_speed);
+}
+
+void TunnelAssistController::activate()
+{
+  if (!cfg_.enabled) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (cmd_spin_pub_) cmd_spin_pub_->on_activate();
+  if (tunnel_align_pub_) tunnel_align_pub_->on_activate();
+  if (tunnel_axis_pub_) tunnel_axis_pub_->on_activate();
+  if (lifter_cmd_pub_) lifter_cmd_pub_->on_activate();
+  if (status_pub_) status_pub_->on_activate();
+  if (marker_pub_) marker_pub_->on_activate();
+  if (ahead_hint_pub_) ahead_hint_pub_->on_activate();
+  activated_ = true;
+  state_ = TunnelState::OPEN_FIELD;
+  state_enter_time_ = clock_->now();
+  last_compute_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
+  post_crossing_cooldown_until_ = rclcpp::Time(0, 0, clock_->get_clock_type());
+}
+
+void TunnelAssistController::deactivate()
+{
+  if (!cfg_.enabled) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  activated_ = false;
+  // Safety invariant: NEVER blindly command TOP raise or resume spin on deactivate!
+  if (cmd_spin_pub_) cmd_spin_pub_->on_deactivate();
+  if (tunnel_align_pub_) tunnel_align_pub_->on_deactivate();
+  if (tunnel_axis_pub_) tunnel_axis_pub_->on_deactivate();
+  if (lifter_cmd_pub_) lifter_cmd_pub_->on_deactivate();
+  if (status_pub_) status_pub_->on_deactivate();
+  if (marker_pub_) marker_pub_->on_deactivate();
+  if (ahead_hint_pub_) ahead_hint_pub_->on_deactivate();
+}
+
+void TunnelAssistController::cleanup()
+{
+  watchdog_timer_.reset();
+  cmd_spin_pub_.reset();
+  tunnel_align_pub_.reset();
+  tunnel_axis_pub_.reset();
+  lifter_cmd_pub_.reset();
+  status_pub_.reset();
+  marker_pub_.reset();
+  ahead_hint_pub_.reset();
+  perception_.reset();
+}
+
+bool TunnelAssistController::isTunnelActive() const
+{
+  if (!cfg_.enabled) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return state_ != TunnelState::OPEN_FIELD;
+}
+
+TunnelState TunnelAssistController::currentState() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return state_;
+}
+
+void TunnelAssistController::publishCmdSpin(double spin_rad_s)
+{
+  last_cmd_spin_ = spin_rad_s;
+  if (cmd_spin_pub_ && cmd_spin_pub_->is_activated()) {
+    example_interfaces::msg::Float32 msg;
+    msg.data = static_cast<float>(spin_rad_s);
+    cmd_spin_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishTunnelAlign(bool active, double angle_deg)
+{
+  align_active_ = active;
+  if (tunnel_align_pub_ && tunnel_align_pub_->is_activated()) {
+    geometry_msgs::msg::Vector3 msg;
+    msg.x = active ? angle_deg : 0.0;
+    msg.y = active ? 1.0 : 0.0;
+    msg.z = 0.0;
+    tunnel_align_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishTunnelAxis(double axis_odom_rad)
+{
+  if (tunnel_axis_pub_ && tunnel_axis_pub_->is_activated()) {
+    example_interfaces::msg::Float32 msg;
+    msg.data = static_cast<float>(tunnel_align::normalizeAngleRad(axis_odom_rad));
+    tunnel_axis_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishLifterCmd(uint8_t pos_cmd)
+{
+  if (lifter_cmd_pub_ && lifter_cmd_pub_->is_activated()) {
+    std_msgs::msg::UInt8 msg;
+    msg.data = pos_cmd;
+    lifter_cmd_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishAheadHint(bool active, double heading_odom_rad, double dist_m)
+{
+  if (ahead_hint_pub_ && ahead_hint_pub_->is_activated()) {
+    geometry_msgs::msg::Vector3Stamped msg;
+    msg.header.stamp = clock_->now();
+    msg.header.frame_id = cfg_.perception.odom_frame;
+    msg.vector.x = active ? heading_odom_rad : 0.0;
+    msg.vector.y = active ? dist_m : 0.0;
+    msg.vector.z = active ? 1.0 : 0.0;
+    ahead_hint_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishStatus(const std::string & extra)
+{
+  if (status_pub_ && status_pub_->is_activated()) {
+    std_msgs::msg::String msg;
+    msg.data = std::string(tunnelStateName(state_)) + (extra.empty() ? "" : (" " + extra));
+    status_pub_->publish(msg);
+  }
+}
+
+void TunnelAssistController::publishDiagnosticsHud(double cmd_vx_odom, double cmd_vy_odom)
+{
+  if (!cfg_.enabled || !marker_pub_ || !marker_pub_->is_activated()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (!has_last_robot_odom_) {
+    return;
+  }
+  publishMarkersLocked(last_robot_odom_, cmd_vx_odom, cmd_vy_odom);
+}
+
+void TunnelAssistController::publishMarkersLocked(
+  const tunnel_align::Point2D & robot_odom, double cmd_vx_odom, double cmd_vy_odom)
+{
+  if (!marker_pub_ || !marker_pub_->is_activated()) {
+    return;
+  }
+  // Use zero stamp so RViz resolves odom -> map with the latest available TF instead of
+  // failing future-extrapolation whenever 20 Hz HUD ticks outpace 5 Hz small_gicp map->odom TF.
+  const builtin_interfaces::msg::Time stamp;
+  const std::string & frame = cfg_.perception.odom_frame;
+  const bool in_tunnel = (state_ != TunnelState::OPEN_FIELD);
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const char * lift_str = (!lifter.valid) ? "?" : (lifter.pos == 0 ? "TOP" : (lifter.pos == 1 ? "BOT" : "MID"));
+
+  visualization_msgs::msg::MarkerArray ma;
+  ma.markers.reserve(6);
+
+  // ID 0: Locked tunnel heading axis arrow
+  {
+    visualization_msgs::msg::Marker m;
+    m.header.stamp = stamp;
+    m.header.frame_id = frame;
+    m.ns = "tunnel_assist";
+    m.id = 0;
+    m.type = visualization_msgs::msg::Marker::ARROW;
+    m.action = in_tunnel ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+    m.pose.position.x = robot_odom.x;
+    m.pose.position.y = robot_odom.y;
+    m.pose.position.z = 0.25;
+    m.pose.orientation.z = std::sin(0.5 * locked_axis_rad_);
+    m.pose.orientation.w = std::cos(0.5 * locked_axis_rad_);
+    m.scale.x = 1.05;
+    m.scale.y = 0.07;
+    m.scale.z = 0.07;
+    m.color.r = (state_ == TunnelState::CORRIDOR_BACK_OUT) ? 1.0f : 0.1f;
+    m.color.g = (state_ == TunnelState::CORRIDOR_TRAVERSE) ? 1.0f : 0.75f;
+    m.color.b = 0.2f;
+    m.color.a = 0.9f;
+    ma.markers.push_back(std::move(m));
+  }
+
+  // ID 1: Floating 3D status HUD above robot
+  {
+    visualization_msgs::msg::Marker txt;
+    txt.header.stamp = stamp;
+    txt.header.frame_id = frame;
+    txt.ns = "tunnel_assist";
+    txt.id = 1;
+    txt.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+    txt.action = visualization_msgs::msg::Marker::ADD;
+    txt.pose.position.x = robot_odom.x;
+    txt.pose.position.y = robot_odom.y;
+    txt.pose.position.z = 0.75;
+    txt.pose.orientation.w = 1.0;
+    txt.scale.z = 0.20;
+    const double cmd_spd = std::hypot(cmd_vx_odom, cmd_vy_odom);
+    char label[160];
+    if (!in_tunnel) {
+      std::snprintf(
+        label, sizeof(label), "OPEN | %s | v=%.2f | spin=%.1f",
+        lift_str, cmd_spd, last_cmd_spin_);
+      txt.color.r = 0.85f;
+      txt.color.g = 1.0f;
+      txt.color.b = 0.85f;
+    } else {
+      std::snprintf(
+        label, sizeof(label), "%s | %s | lat=%+.1fcm | ax=%.0fdeg | v=%.2f%s",
+        tunnelStateName(state_), lift_str, filtered_lat_err_ * 100.0,
+        locked_axis_rad_ * 180.0 / kPi, cmd_spd,
+        front_blocked_active_ ? " | BLK!" : "");
+      if (front_blocked_active_ || state_ == TunnelState::CORRIDOR_BACK_OUT) {
+        txt.color.r = 1.0f;
+        txt.color.g = 0.30f;
+        txt.color.b = 0.25f;
+      } else if (state_ == TunnelState::CORRIDOR_TRAVERSE) {
+        txt.color.r = 0.2f;
+        txt.color.g = 1.0f;
+        txt.color.b = 0.9f;
+      } else {
+        txt.color.r = 1.0f;
+        txt.color.g = 0.90f;
+        txt.color.b = 0.25f;
+      }
+    }
+    txt.color.a = 0.95f;
+    txt.text = label;
+    ma.markers.push_back(std::move(txt));
+  }
+
+  // ID 2: Locked doorway center anchor (green sphere)
+  {
+    visualization_msgs::msg::Marker dw;
+    dw.header.stamp = stamp;
+    dw.header.frame_id = frame;
+    dw.ns = "tunnel_assist";
+    dw.id = 2;
+    dw.type = visualization_msgs::msg::Marker::SPHERE;
+    dw.action = in_tunnel ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+    dw.pose.position.x = doorway_center_odom_.x;
+    dw.pose.position.y = doorway_center_odom_.y;
+    dw.pose.position.z = 0.16;
+    dw.pose.orientation.w = 1.0;
+    dw.scale.x = dw.scale.y = dw.scale.z = 0.18;
+    dw.color.r = 0.1f;
+    dw.color.g = 1.0f;
+    dw.color.b = 0.3f;
+    dw.color.a = 0.85f;
+    ma.markers.push_back(std::move(dw));
+  }
+
+  // ID 3: Doorway staging point (yellow sphere, during approach & gate)
+  {
+    const bool show_stage =
+      (state_ == TunnelState::PRE_ALIGN_APPROACH || state_ == TunnelState::ENTRY_GATE);
+    visualization_msgs::msg::Marker st;
+    st.header.stamp = stamp;
+    st.header.frame_id = frame;
+    st.ns = "tunnel_assist";
+    st.id = 3;
+    st.type = visualization_msgs::msg::Marker::SPHERE;
+    st.action = show_stage ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+    st.pose.position.x = stage_pt_odom_.x;
+    st.pose.position.y = stage_pt_odom_.y;
+    st.pose.position.z = 0.16;
+    st.pose.orientation.w = 1.0;
+    st.scale.x = st.scale.y = st.scale.z = 0.16;
+    st.color.r = 1.0f;
+    st.color.g = 0.85f;
+    st.color.b = 0.1f;
+    st.color.a = 0.85f;
+    ma.markers.push_back(std::move(st));
+  }
+
+  // ID 4: Live 3D front obstacle detection box along locked tunnel axis
+  {
+    visualization_msgs::msg::Marker box;
+    box.header.stamp = stamp;
+    box.header.frame_id = frame;
+    box.ns = "tunnel_assist";
+    box.id = 4;
+    box.type = visualization_msgs::msg::Marker::CUBE;
+    box.action = in_tunnel ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+    const double len = std::max(0.05, cfg_.estimator.front_obstacle_check_dist - cfg_.estimator.front_obstacle_min_x);
+    const double mid = 0.5 * (cfg_.estimator.front_obstacle_min_x + cfg_.estimator.front_obstacle_check_dist);
+    box.pose.position.x = robot_odom.x + mid * std::cos(locked_axis_rad_);
+    box.pose.position.y = robot_odom.y + mid * std::sin(locked_axis_rad_);
+    box.pose.position.z = 0.15;
+    box.pose.orientation.z = std::sin(0.5 * locked_axis_rad_);
+    box.pose.orientation.w = std::cos(0.5 * locked_axis_rad_);
+    box.scale.x = len;
+    box.scale.y = 2.0 * cfg_.estimator.front_obstacle_half_width;
+    box.scale.z = 0.22;
+    if (front_blocked_active_) {
+      box.color.r = 1.0f;
+      box.color.g = 0.15f;
+      box.color.b = 0.15f;
+      box.color.a = 0.45f;
+    } else {
+      box.color.r = 0.15f;
+      box.color.g = 0.85f;
+      box.color.b = 1.0f;
+      box.color.a = 0.20f;
+    }
+    ma.markers.push_back(std::move(box));
+  }
+
+  // ID 5: Commanded velocity vector arrow (both OPEN_FIELD and tunnel modes)
+  {
+    const double spd = std::hypot(cmd_vx_odom, cmd_vy_odom);
+    visualization_msgs::msg::Marker vel;
+    vel.header.stamp = stamp;
+    vel.header.frame_id = frame;
+    vel.ns = "tunnel_assist";
+    vel.id = 5;
+    vel.type = visualization_msgs::msg::Marker::ARROW;
+    vel.action = (spd > 0.05) ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+    const double v_ang = std::atan2(cmd_vy_odom, cmd_vx_odom);
+    vel.pose.position.x = robot_odom.x;
+    vel.pose.position.y = robot_odom.y;
+    vel.pose.position.z = 0.34;
+    vel.pose.orientation.z = std::sin(0.5 * v_ang);
+    vel.pose.orientation.w = std::cos(0.5 * v_ang);
+    vel.scale.x = std::clamp(spd * 0.65, 0.15, 1.6);
+    vel.scale.y = 0.06;
+    vel.scale.z = 0.06;
+    vel.color.r = 0.15f;
+    vel.color.g = 1.0f;
+    vel.color.b = 0.35f;
+    vel.color.a = 0.90f;
+    ma.markers.push_back(std::move(vel));
+  }
+
+  marker_pub_->publish(ma);
+}
+
+void TunnelAssistController::setStateLocked(
+  TunnelState next, const rclcpp::Time & now_t, const std::string & reason)
+{
+  if (state_ == next) {
+    return;
+  }
+  RCLCPP_INFO(
+    logger_,
+    "TunnelAssistController: %s -> %s (%s)",
+    tunnelStateName(state_), tunnelStateName(next), reason.c_str());
+  state_ = next;
+  state_enter_time_ = now_t;
+
+  if (next == TunnelState::OPEN_FIELD) {
+    ahead_confirm_ticks_ = 0;
+    reversal_ticks_ = 0;
+    plan_reversal_triggered_ = false;
+    has_locked_goal_ = false;
+    turn_away_ticks_ = 0;
+    entry_centered_ = false;
+    has_filtered_lat_ = false;
+    filtered_lat_err_ = 0.0;
+    corridor_open_dist_ = 0.0;
+    has_last_traverse_odom_ = false;
+    beam_phase_ = BeamPhase::BEFORE_BEAM;
+    lifter_commanded_lower_ = false;
+    lifter_commanded_top_ = false;
+    tried_middle_this_traverse_ = false;
+    middle_stalled_this_traverse_ = false;
+    stall_unstick_count_ = 0;
+    stall_unstick_active_ = false;
+    ramp_surge_state_ = 0;
+    ramp_surge_attempts_ = 0;
+    bottom_unstick_surge_ = false;
+    front_blocked_active_ = false;
+    watchdog_raising_top_ = false;
+  } else if (next == TunnelState::ENTRY_GATE) {
+    front_blocked_active_ = false;
+    lifter_commanded_lower_ = false;
+    centering_start_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
+    reversal_ticks_ = 0;
+    plan_reversal_triggered_ = false;
+  } else if (next == TunnelState::CORRIDOR_TRAVERSE) {
+    cruise_start_time_ = now_t;
+    last_progress_time_ = now_t;
+    recenter_start_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
+    max_progress_s_ = 0.0;
+    corridor_open_dist_ = 0.0;
+    has_last_traverse_odom_ = false;
+    front_blocked_active_ = false;
+    ramp_surge_state_ = 0;
+    ramp_surge_attempts_ = 0;
+    bottom_unstick_surge_ = false;
+    lifter_commanded_top_ = false;
+    reversal_ticks_ = 0;
+    plan_reversal_triggered_ = false;
+  } else if (next == TunnelState::CORRIDOR_BACK_OUT) {
+    back_clear_dist_ = 0.0;
+    has_last_back_odom_ = false;
+    ramp_surge_state_ = 0;
+    bottom_unstick_surge_ = false;
+    front_blocked_active_ = false;
+    plan_reversal_triggered_ = false;
+    reversal_ticks_ = 0;
+  } else if (next == TunnelState::EXIT_RESTORE) {
+    lifter_commanded_top_ = false;
+    front_blocked_active_ = false;
+    ramp_surge_state_ = 0;
+  }
+}
+
+double TunnelAssistController::computeAlignAngleDegLocked(const RobotPoseOdom & pose) const
+{
+  // Note: updateAndGetImuOffset is called via mutable perception_ in step; use 0.0 fallback for RELATIVE_GIMBAL.
+  const double imu_offset = (cfg_.align_mode == tunnel_align::AlignAngleMode::IMU_WORLD)
+    ? const_cast<TunnelPerceptionCache &>(perception_).updateAndGetImuOffset(pose.gimbal_yaw_rad)
+    : 0.0;
+  return tunnel_align::computeTunnelAlignAngleDeg(
+    cfg_.align_mode, locked_axis_rad_, pose.gimbal_yaw_rad, pose.chassis_yaw_rad,
+    imu_offset, cfg_.chassis_symmetry_fold, cfg_.align_angle_sign);
+}
+
+uint8_t TunnelAssistController::chooseLowerPostureLocked(
+  const tunnel_align::Point2D & robot_odom, double heading_rad,
+  int * out_medium_low, int * out_ultra_low) const
+{
+  int ultra_low = 0;
+  int medium_low = 0;
+  const bool has_live_lc = perception_.hasFreshLiveLowClearance(3.0);
+  if (has_live_lc) {
+    perception_.inspectLiveClearanceTier(
+      robot_odom, heading_rad, -0.20, 1.15, 0.24, ultra_low, medium_low);
+  }
+  if (out_medium_low) *out_medium_low = medium_low;
+  if (out_ultra_low) *out_ultra_low = ultra_low;
+
+  tunnel_align::LowerPostureInputs in;
+  in.conservative_bottom_first = cfg_.conservative_lower_posture;
+  in.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+  in.tried_middle_this_traverse = tried_middle_this_traverse_;
+  in.has_live_lc = has_live_lc;
+  in.using_static_tunnel_mask = perception_.usingStaticTunnelMask();
+  in.has_lidar_odom = perception_.hasLidarOdom();
+  in.robot_tilt_rad = perception_.getRobotTiltRad();
+  in.medium_low = medium_low;
+  in.ultra_low = ultra_low;
+  in.stall_unstick_count = stall_unstick_count_;
+  return tunnel_align::selectLoweredLifterPosture(in);
+}
+
+bool TunnelAssistController::refineDoorwayWithMaskOrWallsLocked(
+  tunnel_align::DoorwayEstimate & dw,
+  const std::vector<tunnel_align::Point2D> & wall_pts) const
+{
+  if (!dw.valid) {
+    return false;
+  }
+  std::vector<tunnel_align::Point2D> mask_pts;
+  double mask_res = 0.0;
+  perception_.extractMaskComponentNearOdom(dw.center_odom, mask_pts, mask_res);
+  return tunnel_align::refineDoorwayWithMaskPointsAndJambs(dw, mask_pts, mask_res, wall_pts, 42.0);
+}
+
+void TunnelAssistController::onNewGlobalPlan(const nav_msgs::msg::Path & path)
+{
+  if (!cfg_.enabled) {
+    return;
+  }
+  std::vector<tunnel_align::Point2D> path_odom;
+  if (!perception_.transformPathToOdom(path, path_odom)) {
+    return;
+  }
+  const RobotPoseOdom pose = perception_.lookupRobotPoseOdom();
+  if (!pose.valid) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (state_ == TunnelState::ENTRY_GATE || state_ == TunnelState::CORRIDOR_TRAVERSE) {
+    const auto rev = tunnel_align::evaluatePlanReversal(
+      path_odom, pose.pos, locked_axis_rad_, locked_goal_odom_, has_locked_goal_,
+      reversal_ticks_, cfg_.plan_reversal_confirm_ticks, 0.50, -0.35);
+    reversal_ticks_ = rev.reversal_ticks;
+    if (rev.goal_changed) {
+      locked_goal_odom_ = rev.goal_odom;
+      has_locked_goal_ = true;
+    } else if (!has_locked_goal_) {
+      locked_goal_odom_ = rev.goal_odom;
+      has_locked_goal_ = true;
+    }
+    if (rev.reversed) {
+      plan_reversal_triggered_ = true;
+      RCLCPP_INFO(
+        logger_,
+        "TunnelAssistController: mid-tunnel plan reversal confirmed (goal_changed=%s dot=%.2f ticks=%d)",
+        rev.goal_changed ? "true" : "false", rev.alignment_dot, rev.reversal_ticks);
+    }
+  } else if (state_ == TunnelState::PRE_ALIGN_APPROACH) {
+    const auto rev = tunnel_align::evaluatePlanReversal(
+      path_odom, pose.pos, locked_axis_rad_, locked_goal_odom_, has_locked_goal_,
+      turn_away_ticks_, cfg_.plan_reversal_confirm_ticks, 0.50, -0.25);
+    turn_away_ticks_ = rev.reversal_ticks;
+    if (rev.reversed) {
+      plan_reversal_triggered_ = true;
+    }
+    if (rev.goal_changed) {
+      locked_goal_odom_ = rev.goal_odom;
+      has_locked_goal_ = true;
+    }
+  }
+}
+
+TunnelStepOutput TunnelAssistController::step(
+  const nav_msgs::msg::Path & active_plan,
+  const geometry_msgs::msg::PoseStamped & /*robot_pose*/,
+  const geometry_msgs::msg::Twist & /*robot_velocity*/)
+{
+  TunnelStepOutput out;
+  if (!cfg_.enabled) {
+    return out;
+  }
+
+  perception_.refreshMaskTransform();
+  const RobotPoseOdom pose = perception_.lookupRobotPoseOdom();
+  if (!pose.valid) {
+    return out;
+  }
+
+  std::vector<tunnel_align::Point2D> wall_pts;
+  std::vector<tunnel_align::Point2D> live_pts;
+  perception_.getWallPoints(wall_pts, live_pts);
+
+  std::vector<tunnel_align::Point2D> path_odom;
+  perception_.transformPathToOdom(active_plan, path_odom);
+
+  const rclcpp::Time now_t = clock_->now();
+
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  last_compute_time_ = now_t;
+  last_robot_odom_ = pose.pos;
+  has_last_robot_odom_ = true;
+  watchdog_raising_top_ = false;
+
+  switch (state_) {
+    case TunnelState::OPEN_FIELD:
+      stepOpenFieldLocked(pose, path_odom, wall_pts, live_pts, now_t, out);
+      break;
+    case TunnelState::PRE_ALIGN_APPROACH:
+      stepPreAlignApproachLocked(pose, path_odom, wall_pts, live_pts, now_t, out);
+      break;
+    case TunnelState::ENTRY_GATE:
+      stepEntryGateLocked(pose, wall_pts, live_pts, now_t, out);
+      break;
+    case TunnelState::CORRIDOR_TRAVERSE:
+      stepCorridorTraverseLocked(pose, wall_pts, live_pts, now_t, out);
+      break;
+    case TunnelState::CORRIDOR_BACK_OUT:
+      stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+      break;
+    case TunnelState::EXIT_RESTORE:
+      stepExitRestoreLocked(pose, wall_pts, now_t, out);
+      break;
+  }
+
+  out.state = state_;
+  if (out.override_velocity) {
+    publishMarkersLocked(pose.pos, out.vx_odom, out.vy_odom);
+  }
+  return out;
+}
+
+void TunnelAssistController::stepOpenFieldLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & path_odom,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const std::vector<tunnel_align::Point2D> & live_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  out.override_velocity = false;
+  out.bypass_local_costmap_collision = false;
+
+  // Respect post-crossing cooldown so we don't immediately re-trigger on the tunnel we just exited.
+  if (post_crossing_cooldown_until_.nanoseconds() > 0 && now_t < post_crossing_cooldown_until_) {
+    ahead_confirm_ticks_ = 0;
+    publishAheadHint(false, 0.0, 0.0);
+    return;
+  }
+
+  if (path_odom.size() < 2) {
+    ahead_confirm_ticks_ = 0;
+    publishAheadHint(false, 0.0, 0.0);
+    return;
+  }
+
+  const bool lc_fresh = perception_.hasActiveLowClearanceSource(2.0);
+  std::function<bool(const tunnel_align::Point2D &)> lc_query;
+  if (lc_fresh) {
+    lc_query = [this](const tunnel_align::Point2D & pt) {
+      return perception_.queryLowClearanceOdom(pt);
+    };
+  }
+
+  tunnel_align::PathTriggerParams trig_cfg = cfg_.path_trigger;
+  const double straight_max_look = std::max(trig_cfg.max_lookahead_m, 2.50);
+  trig_cfg.max_lookahead_m = straight_max_look;
+  if (perception_.usingStaticTunnelMask() && cfg_.trigger_only_on_tunnel_mask) {
+    trig_cfg.trigger_by_narrow_walls = false;
+    trig_cfg.min_low_clearance_hits = std::min(2, std::max(1, trig_cfg.min_low_clearance_hits));
+  }
+
+  const tunnel_align::PathTunnelTrigger trig = tunnel_align::detectTunnelAlongPath(
+    path_odom, pose.pos, wall_pts, cfg_.estimator, trig_cfg, lc_query);
+
+  if (!trig.triggered) {
+    ahead_confirm_ticks_ = 0;
+    publishAheadHint(false, 0.0, 0.0);
+    return;
+  }
+
+  tunnel_align::DoorwayEstimate chk_dw;
+  chk_dw.valid = true;
+  chk_dw.center_odom = trig.trigger_point_odom;
+  chk_dw.axis_heading_rad = trig.tunnel_heading_rad;
+  chk_dw.opening_width_m = (trig.corridor_width_m > 0.1) ? trig.corridor_width_m : 0.85;
+  const bool mask_centered = refineDoorwayWithMaskOrWallsLocked(chk_dw, wall_pts);
+
+  double chk_heading = trig.tunnel_heading_rad;
+  tunnel_align::Point2D chk_center = trig.trigger_point_odom;
+  if (std::abs(tunnel_align::normalizeAngleRad(chk_dw.axis_heading_rad - chk_heading)) <=
+      42.0 * kPi / 180.0)
+  {
+    chk_heading = chk_dw.axis_heading_rad;
+    chk_center = chk_dw.center_odom;
+  }
+
+  const double ch = std::cos(chk_heading);
+  const double sh = std::sin(chk_heading);
+  const tunnel_align::Point2D stage_pt{
+    chk_center.x - cfg_.doorway_stage_dist_m * ch,
+    chk_center.y - cfg_.doorway_stage_dist_m * sh};
+  const double stage_dv = std::abs(
+    -(stage_pt.x - pose.pos.x) * sh + (stage_pt.y - pose.pos.y) * ch);
+
+  const bool geom_ok =
+    tunnel_align::isTunnelTriggerGeometryValid(
+      trig.dist_along_path_m, stage_dv, cfg_.path_trigger.max_lookahead_m,
+      straight_max_look, 0.40) &&
+    tunnel_align::hasClearSegmentOdom(pose.pos, stage_pt, wall_pts);
+
+  if (!geom_ok) {
+    ahead_confirm_ticks_ = 0;
+    publishAheadHint(false, 0.0, 0.0);
+    return;
+  }
+
+  ahead_confirm_ticks_++;
+  publishAheadHint(true, chk_heading, trig.dist_along_path_m);
+  if (ahead_confirm_ticks_ < std::max(1, cfg_.auto_trigger_confirm_ticks)) {
+    return;
+  }
+
+  // Confirmed tunnel ahead -> engage Rolling Pre-Align inside controller!
+  locked_axis_rad_ = chk_heading;
+  doorway_center_odom_ = chk_center;
+  stage_pt_odom_ = stage_pt;
+  locked_opening_width_m_ = chk_dw.opening_width_m;
+  doorway_mask_centered_ = mask_centered;
+  locked_goal_odom_ = path_odom.back();
+  has_locked_goal_ = true;
+  turn_away_ticks_ = 0;
+  reversal_ticks_ = 0;
+  plan_reversal_triggered_ = false;
+  beam_phase_ = BeamPhase::BEFORE_BEAM;
+
+  publishCmdSpin(0.0);
+  publishTunnelAxis(locked_axis_rad_);
+  publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+
+  char buf[160];
+  std::snprintf(
+    buf, sizeof(buf), "axis=%.1fdeg dist=%.2fm dv=%.2fm mask_centered=%d",
+    locked_axis_rad_ * 180.0 / kPi, trig.dist_along_path_m, stage_dv,
+    doorway_mask_centered_ ? 1 : 0);
+  setStateLocked(TunnelState::PRE_ALIGN_APPROACH, now_t, buf);
+  publishStatus(buf);
+
+  // Immediately run PRE_ALIGN_APPROACH on this same tick for zero-latency transition.
+  stepPreAlignApproachLocked(pose, path_odom, wall_pts, live_pts, now_t, out);
+}
+
+void TunnelAssistController::stepPreAlignApproachLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & path_odom,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const std::vector<tunnel_align::Point2D> & live_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  const double elapsed = (now_t - state_enter_time_).seconds();
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool overhead_at_robot =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+
+  // Check if user redirected path away before entering the tunnel.
+  const tunnel_align::TunnelEstimate spin_chk =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+  if (plan_reversal_triggered_ && !overhead_at_robot && !spin_chk.spin_zone_blocked) {
+    setStateLocked(TunnelState::EXIT_RESTORE, now_t, "plan redirected away before entry");
+    stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    return;
+  }
+
+  // Refine axis gently from bilateral walls when seen (capped at 3.5 deg with static mask to
+  // reject oblique ramp-mouth bevels, matching eb37873!).
+  if (spin_chk.valid) {
+    const double max_shift_deg =
+      (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 3.5 : 8.0;
+    const double d_ang =
+      tunnel_align::normalizeAngleRad(spin_chk.axis_heading_rad - locked_axis_rad_);
+    if (std::abs(d_ang) * 180.0 / kPi <= max_shift_deg) {
+      locked_axis_rad_ = tunnel_align::normalizeAngleRad(locked_axis_rad_ + 0.35 * d_ang);
+    }
+  }
+
+  // Always command stop-spin + chassis/gimbal alignment in parallel with omni approach!
+  publishCmdSpin(0.0);
+  publishTunnelAxis(locked_axis_rad_);
+  publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  publishAheadHint(true, locked_axis_rad_, 0.5);
+
+  const double c_ax = std::cos(locked_axis_rad_);
+  const double s_ax = std::sin(locked_axis_rad_);
+  stage_pt_odom_ = {
+    doorway_center_odom_.x - cfg_.doorway_stage_dist_m * c_ax,
+    doorway_center_odom_.y - cfg_.doorway_stage_dist_m * s_ax};
+
+  const double dx_stage = stage_pt_odom_.x - pose.pos.x;
+  const double dy_stage = stage_pt_odom_.y - pose.pos.y;
+  const double du = dx_stage * c_ax + dy_stage * s_ax;       // forward distance to stage point
+  const double dv = -dx_stage * s_ax + dy_stage * c_ax;      // lateral error to centerline
+  const double v_along = pose.vx_odom * c_ax + pose.vy_odom * s_ax;
+  const double v_lat = -pose.vx_odom * s_ax + pose.vy_odom * c_ax;
+
+  const bool yaw_ok = !lifter.valid || lifter.yaw_aligned;
+  const bool front_blocked =
+    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+
+  // Check if we can proactively start lowering while rolling straight into the mouth.
+  const bool beam_near =
+    cfg_.enable_lifter_control &&
+    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 0.95, 0.24, 1);
+  if (beam_near && yaw_ok && std::abs(dv) <= 0.10 && du <= 0.25 &&
+      lifter.valid && lifter.pos == 0 && !lifter_commanded_lower_)
+  {
+    target_lower_pos_ = chooseLowerPostureLocked(pose.pos, locked_axis_rad_);
+    publishLifterCmd(target_lower_pos_);
+    lifter_commanded_lower_ = true;
+    lifter_cmd_time_ = now_t;
+    RCLCPP_INFO(
+      logger_, "PRE_ALIGN_APPROACH: pre-lowering chassis to pos=%u while rolling to mouth (du=%.2f dv=%.2f)",
+      target_lower_pos_, du, dv);
+  }
+
+  // Already inside/past staging point OR well-centered straight approach ready to enter gate:
+  const bool already_at_stage = (du <= 0.12 && std::abs(dv) <= 0.08);
+  const bool rolling_passthrough =
+    cfg_.rolling_pre_align && yaw_ok && !front_blocked &&
+    (du <= 0.35 && std::abs(dv) <= 0.08);
+  const bool already_in_corridor =
+    spin_chk.valid && (std::abs(spin_chk.lateral_offset_m) <= 0.12) && (du <= 0.22);
+
+  if (already_at_stage || rolling_passthrough || already_in_corridor ||
+      elapsed >= cfg_.approach_timeout_sec)
+  {
+    setStateLocked(TunnelState::ENTRY_GATE, now_t,
+                   rolling_passthrough ? "rolling pre-align ready" : "reached doorway staging");
+    stepEntryGateLocked(pose, wall_pts, live_pts, now_t, out);
+    return;
+  }
+
+  // Compute omni approach velocity toward centerline staging point
+  double v_u = tunnel_align::computeSqrtDampedVelocity1D(
+    du, v_along, cfg_.approach_kp, cfg_.approach_kd, cfg_.approach_max_decel, cfg_.approach_speed);
+  double v_v = tunnel_align::computeSqrtDampedVelocity1D(
+    dv, v_lat, cfg_.approach_kp, cfg_.approach_kd, cfg_.approach_max_decel, cfg_.approach_speed);
+
+  // Rolling pre-align: if laterally well-centered & yaw aligned & clear & not lowering, keep
+  // smooth forward glide speed right into the mouth without braking to zero at stage_pt!
+  if (cfg_.rolling_pre_align && yaw_ok && !front_blocked && std::abs(dv) <= 0.10 &&
+      du > 0.0 && (!beam_near || (lifter.valid && lifter.pos == target_lower_pos_ && lifter.stationary)))
+  {
+    v_u = std::max(v_u, 0.72 * cfg_.approach_speed);
+  }
+
+  // On 90-deg turns (large |dv| > 0.22 m), prioritize lateral alignment before advancing past mouth
+  if (std::abs(dv) > 0.22 && du < 0.35 && v_u > 0.0) {
+    v_u *= 0.25;
+  }
+
+  // Gravity-compensated uphill feedforward on ramp approaches
+  const double climb_sin = perception_.computeClimbSin(locked_axis_rad_);
+  if (climb_sin > 0.04 && du > 0.10 && !front_blocked) {
+    v_u = std::max(v_u, std::clamp(0.45 + 2.5 * climb_sin, 0.45, 1.25));
+  }
+
+  // Hard safety gate: never advance forward into an active obstacle or while mid-lift!
+  if (front_blocked && v_u > 0.0) {
+    v_u = 0.0;
+  }
+  if (cfg_.enable_lifter_control && lifter.valid && !lifter.stationary && v_u > 0.0) {
+    v_u = 0.0;
+  }
+
+  // Clamp combined speed
+  const double spd = std::hypot(v_u, v_v);
+  const double cap = std::max(cfg_.approach_speed, 1.25);
+  if (spd > cap && spd > 1e-6) {
+    v_u *= cap / spd;
+    v_v *= cap / spd;
+  }
+
+  out.override_velocity = true;
+  // Bypass local_costmap inscribed check once close to mouth (aligned / stopping spin) since
+  // live 3D isFrontPathBlocked + wall centerline protect the robot cleanly.
+  out.bypass_local_costmap_collision = true;
+  out.vx_odom = v_u * c_ax - v_v * s_ax;
+  out.vy_odom = v_u * s_ax + v_v * c_ax;
+  publishStatus("approaching");
+  (void)path_odom;
+}
+
+void TunnelAssistController::stepEntryGateLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const std::vector<tunnel_align::Point2D> & live_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  const double elapsed = (now_t - state_enter_time_).seconds();
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool overhead_at_robot =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+
+  // Mid-gate dynamic goal reversal
+  const tunnel_align::TunnelEstimate est =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+  if (plan_reversal_triggered_) {
+    if (overhead_at_robot || est.spin_zone_blocked) {
+      back_out_start_odom_ = pose.pos;
+      setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "plan reversed at entry gate");
+      stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+    } else {
+      setStateLocked(TunnelState::EXIT_RESTORE, now_t, "plan reversed before entry");
+      stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    }
+    return;
+  }
+
+  // Refine axis gently from bilateral walls if visible (3.5 deg cap with mask)
+  if (est.valid) {
+    const double max_shift_deg =
+      (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 3.5 : 8.0;
+    const double d_ang =
+      tunnel_align::normalizeAngleRad(est.axis_heading_rad - locked_axis_rad_);
+    if (std::abs(d_ang) * 180.0 / kPi <= max_shift_deg) {
+      locked_axis_rad_ = tunnel_align::normalizeAngleRad(locked_axis_rad_ + 0.35 * d_ang);
+    }
+  }
+
+  publishCmdSpin(0.0);
+  publishTunnelAxis(locked_axis_rad_);
+  publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  publishAheadHint(true, locked_axis_rad_, 0.3);
+
+  // 1. Yaw alignment gate (must finish at TOP so gimbal forward-locks cleanly before lowering!)
+  const bool yaw_ok = !lifter.valid || lifter.yaw_aligned || (elapsed >= cfg_.align_timeout_sec);
+
+  // 2. Lifter lowering gate (only lower AFTER yaw_ok so gimbal forward-lock finishes at TOP!)
+  const bool need_lower =
+    cfg_.enable_lifter_control &&
+    (!cfg_.lifter_lower_only_on_low_clearance ||
+     overhead_at_robot ||
+     perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 0.95, 0.24, 1));
+
+  bool lifter_ok = true;
+  if (need_lower && lifter.valid) {
+    if (!yaw_ok) {
+      lifter_ok = false;
+    } else {
+      if (!lifter_commanded_lower_) {
+        target_lower_pos_ = chooseLowerPostureLocked(pose.pos, locked_axis_rad_);
+        if (lifter.pos != static_cast<int>(target_lower_pos_)) {
+          publishLifterCmd(target_lower_pos_);
+          lifter_cmd_time_ = now_t;
+          RCLCPP_INFO(
+            logger_, "ENTRY_GATE: lowering chassis to pos=%u (current=%d)",
+            target_lower_pos_, lifter.pos);
+        }
+        lifter_commanded_lower_ = true;
+      }
+      const double lift_elapsed = (lifter_cmd_time_.nanoseconds() > 0)
+        ? (now_t - lifter_cmd_time_).seconds() : elapsed;
+      lifter_ok =
+        (lifter.pos == static_cast<int>(target_lower_pos_) && lifter.stationary) ||
+        (lift_elapsed >= cfg_.lifter_timeout_sec);
+    }
+  } else if (cfg_.enable_lifter_control && lifter.valid && !lifter.stationary) {
+    lifter_ok = false;
+  }
+
+  // 3. Lateral centering gate (start centering timeout ONLY after yaw_ok && lifter_ok!)
+  // Trust bilateral wall fit only when it forms a genuine tight tunnel corridor (width <= 0.92 m,
+  // overlap >= 0.45 m); otherwise trust the exact mask-centered doorway_center_odom_ so outer
+  // retaining walls before the mouth never pull the robot off centerline.
+  const double c_ax = std::cos(locked_axis_rad_);
+  const double s_ax = std::sin(locked_axis_rad_);
+  const double v_lat_meas = -pose.vx_odom * s_ax + pose.vy_odom * c_ax;
+
+  const bool tight_bilateral_fit =
+    est.valid && (est.corridor_width_m <= 0.92) && (est.bilateral_overlap_m >= 0.45);
+  double lat_err = 0.0;
+  bool has_lat = false;
+  if (tight_bilateral_fit && !doorway_mask_centered_) {
+    lat_err = est.lateral_offset_m;
+    has_lat = true;
+  } else if (tight_bilateral_fit && doorway_mask_centered_) {
+    // Compare tight bilateral walls vs mask centerline; reject wall fits shifted > 8 cm by bevels
+    const double dx = pose.pos.x - doorway_center_odom_.x;
+    const double dy = pose.pos.y - doorway_center_odom_.y;
+    const double mask_lat = -dx * s_ax + dy * c_ax;
+    lat_err = (std::abs(est.lateral_offset_m - mask_lat) <= 0.08)
+      ? est.lateral_offset_m : mask_lat;
+    has_lat = true;
+  } else {
+    // Use lateral offset to doorway centerline when bilateral inner walls are not yet tight
+    const double dx = pose.pos.x - doorway_center_odom_.x;
+    const double dy = pose.pos.y - doorway_center_odom_.y;
+    lat_err = -dx * s_ax + dy * c_ax;
+    has_lat = true;
+  }
+
+  if (has_lat) {
+    filtered_lat_err_ = has_filtered_lat_
+      ? (cfg_.lateral_ema_alpha * lat_err + (1.0 - cfg_.lateral_ema_alpha) * filtered_lat_err_)
+      : lat_err;
+    has_filtered_lat_ = true;
+  }
+
+  double centering_elapsed = 0.0;
+  if (yaw_ok && lifter_ok) {
+    if (centering_start_time_.nanoseconds() == 0) {
+      centering_start_time_ = now_t;
+    }
+    centering_elapsed = (now_t - centering_start_time_).seconds();
+  }
+
+  const bool center_ok =
+    !has_lat ||
+    (std::abs(filtered_lat_err_) <= cfg_.lateral_entry_tol_m) ||
+    (yaw_ok && lifter_ok && centering_elapsed >= cfg_.entry_centering_timeout_sec);
+
+  // 4. Live 3D front obstacle gate
+  const bool front_blocked =
+    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+  if (front_blocked) {
+    if (!front_blocked_active_) {
+      front_blocked_active_ = true;
+      front_blocked_start_time_ = now_t;
+      RCLCPP_WARN(logger_, "ENTRY_GATE: front obstacle detected inside tunnel mouth -> holding!");
+    }
+    const double blk_sec = (now_t - front_blocked_start_time_).seconds();
+    if (cfg_.enable_blocked_back_out && blk_sec >= cfg_.blocked_abort_sec) {
+      if (overhead_at_robot || est.spin_zone_blocked) {
+        back_out_start_odom_ = pose.pos;
+        setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "entry blocked timeout");
+        stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+      } else {
+        setStateLocked(TunnelState::EXIT_RESTORE, now_t, "entry blocked timeout outside");
+        stepExitRestoreLocked(pose, wall_pts, now_t, out);
+      }
+      return;
+    }
+  } else {
+    front_blocked_active_ = false;
+  }
+
+  // All gates satisfied -> enter CORRIDOR_TRAVERSE immediately on this tick!
+  if (yaw_ok && lifter_ok && center_ok && !front_blocked) {
+    traverse_start_odom_ = pose.pos;
+    entry_centered_ = true;
+    setStateLocked(TunnelState::CORRIDOR_TRAVERSE, now_t, "entry gate clear");
+    stepCorridorTraverseLocked(pose, wall_pts, live_pts, now_t, out);
+    return;
+  }
+
+  // While waiting at ENTRY_GATE: strictly v_fwd = 0, apply pure lateral centering once yaw_ok
+  // (or hold full zero while lifter is moving / yaw is actively aligning).
+  double vx = 0.0;
+  double vy = 0.0;
+  if (yaw_ok && lifter_ok && !center_ok && has_lat &&
+      std::abs(filtered_lat_err_) > cfg_.lateral_deadband_m)
+  {
+    auto vel = tunnel_align::computeCenteredTraverseVelocity(
+      locked_axis_rad_, filtered_lat_err_, 0.0, cfg_.lateral_kp, cfg_.max_lateral_speed,
+      cfg_.lateral_kd, v_lat_meas, cfg_.lateral_max_decel);
+    // Gentle breakaway floor for precise +-2.8 cm mouth centering
+    const double v_lat_cmd = -vel.vx * s_ax + vel.vy * c_ax;
+    const double boosted = tunnel_align::applyBreakawayFloor1D(
+      -filtered_lat_err_, v_lat_cmd, v_lat_meas, cfg_.min_entry_lateral_speed,
+      cfg_.lateral_deadband_m, 0.08);
+    vx = -boosted * s_ax;
+    vy = boosted * c_ax;
+  }
+
+  out.override_velocity = true;
+  out.bypass_local_costmap_collision = true;
+  out.vx_odom = vx;
+  out.vy_odom = vy;
+  publishStatus(
+    std::string("gate yaw=") + (yaw_ok ? "1" : "0") +
+    " lift=" + (lifter_ok ? "1" : "0") +
+    " ctr=" + (center_ok ? "1" : "0") +
+    " blk=" + (front_blocked ? "1" : "0"));
+}
+
+void TunnelAssistController::stepCorridorTraverseLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const std::vector<tunnel_align::Point2D> & live_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const double c_ax = std::cos(locked_axis_rad_);
+  const double s_ax = std::sin(locked_axis_rad_);
+
+  // Always maintain stop-spin + locked alignment while traversing!
+  publishCmdSpin(0.0);
+  publishTunnelAxis(locked_axis_rad_);
+  publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  publishAheadHint(true, locked_axis_rad_, 0.2);
+
+  // Mid-tunnel dynamic goal change / confirmed plan reversal -> smooth centered BACK_OUT!
+  if (plan_reversal_triggered_) {
+    back_out_start_odom_ = pose.pos;
+    setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "dynamic replan reversal");
+    stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+    return;
+  }
+
+  // Track forward distance traveled along locked tunnel axis
+  const double traveled =
+    (pose.pos.x - traverse_start_odom_.x) * c_ax +
+    (pose.pos.y - traverse_start_odom_.y) * s_ax;
+  const double past_mouth_s =
+    (pose.pos.x - doorway_center_odom_.x) * c_ax +
+    (pose.pos.y - doorway_center_odom_.y) * s_ax;
+
+  if (traveled > max_progress_s_ + 0.04) {
+    max_progress_s_ = traveled;
+    last_progress_time_ = now_t;
+  }
+  const double stall_sec = (now_t - last_progress_time_).seconds();
+
+  // Beam phase tracking: BEFORE_BEAM -> UNDER_BEAM -> PAST_BEAM
+  const bool overhead_now =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const bool beam_immediately_ahead =
+    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.45, 0.24, 1);
+
+  if (overhead_now || perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1)) {
+    beam_phase_ = BeamPhase::UNDER_BEAM;
+    last_beam_s_ = traveled;
+  } else if (beam_phase_ == BeamPhase::UNDER_BEAM && !beam_immediately_ahead &&
+             (traveled - last_beam_s_) >= 0.20)
+  {
+    beam_phase_ = BeamPhase::PAST_BEAM;
+  }
+
+  // Evaluate corridor walls strictly along locked_axis_rad_ (restrict ROI after clearing beam
+  // so distant highland walls 1.5-3.5 m ahead never prevent tunnel exit!).
+  tunnel_align::TunnelEstimatorParams trav_est = cfg_.estimator;
+  if (beam_phase_ == BeamPhase::PAST_BEAM) {
+    trav_est.roi_max_x = std::min(trav_est.roi_max_x, cfg_.post_beam_exit_roi_max_x);
+  }
+  const tunnel_align::TunnelEstimate est =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, trav_est);
+
+  // Single-wall exit clearance check (prevents spinning near a retaining wall on asymmetric exits)
+  const auto single_wall_exit =
+    tunnel_align::evaluateSingleWallExitClearance(wall_pts, pose.pos, locked_axis_rad_, 0.40, 0.48);
+
+  // Update corridor_open_dist_ ONLY once past beam (or confirmed no beam in [-0.25, +1.35] m & past mouth)
+  const bool beam_still_ahead =
+    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 1.35, 0.24, 1);
+  const bool eligible_for_exit =
+    !overhead_now && !beam_immediately_ahead &&
+    (beam_phase_ == BeamPhase::PAST_BEAM || (!beam_still_ahead && past_mouth_s >= 0.35));
+
+  if (has_last_traverse_odom_) {
+    const double step_d = std::hypot(
+      pose.pos.x - last_traverse_odom_.x, pose.pos.y - last_traverse_odom_.y);
+    if (eligible_for_exit && !est.valid && !single_wall_exit.single_wall_too_close) {
+      corridor_open_dist_ += step_d;
+    } else if (est.valid || overhead_now) {
+      corridor_open_dist_ = 0.0;
+    }
+  }
+  last_traverse_odom_ = pose.pos;
+  has_last_traverse_odom_ = true;
+
+  // Check tunnel exit completion -> EXIT_RESTORE
+  const bool exited_corridor =
+    eligible_for_exit &&
+    ((corridor_open_dist_ >= cfg_.exit_clear_distance && !est.spin_zone_blocked) ||
+     (traveled >= cfg_.max_traverse_distance));
+  if (exited_corridor) {
+    setStateLocked(TunnelState::EXIT_RESTORE, now_t, "corridor exited cleanly");
+    stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    return;
+  }
+
+  // Compute lateral centering signal (fall back to mask centerline while still entering mouth)
+  double raw_lat_err = 0.0;
+  bool has_lat_signal = false;
+  if (est.valid && (past_mouth_s >= -0.10 || est.corridor_width_m <= 0.92)) {
+    raw_lat_err = est.lateral_offset_m;
+    has_lat_signal = true;
+  } else if (past_mouth_s < 0.20) {
+    const double dx = pose.pos.x - doorway_center_odom_.x;
+    const double dy = pose.pos.y - doorway_center_odom_.y;
+    raw_lat_err = -dx * s_ax + dy * c_ax;
+    has_lat_signal = true;
+  } else if (single_wall_exit.single_wall_too_close) {
+    raw_lat_err = single_wall_exit.push_lat_err_m;
+    has_lat_signal = true;
+  }
+  if (has_lat_signal) {
+    filtered_lat_err_ = has_filtered_lat_
+      ? (cfg_.lateral_ema_alpha * raw_lat_err + (1.0 - cfg_.lateral_ema_alpha) * filtered_lat_err_)
+      : raw_lat_err;
+    has_filtered_lat_ = true;
+  }
+
+  const double v_lat_meas = -pose.vx_odom * s_ax + pose.vy_odom * c_ax;
+  const double climb_sin = perception_.computeClimbSin(locked_axis_rad_);
+  const double robot_tilt_rad = perception_.getRobotTiltRad();
+  const bool on_ramp_now = perception_.hasLidarOdom() && (robot_tilt_rad >= 3.5 * kPi / 180.0);
+
+  // Release temporary ramp-crest unstick window once moved >= 0.25 m
+  if (stall_unstick_active_ &&
+      std::hypot(pose.pos.x - stall_unstick_odom_.x, pose.pos.y - stall_unstick_odom_.y) >= 0.25)
+  {
+    stall_unstick_active_ = false;
+  }
+
+  // --- Lifter mid-traverse management (100% preserving eb37873 safety invariants) ---
+  if (cfg_.enable_lifter_control && lifter.valid) {
+    // 1. Mid-stroke pause: hold forward velocity at 0 while 4-bar lifter is actively moving
+    if (!lifter.stationary) {
+      last_progress_time_ = now_t;  // Do not count lift stroke time as stall!
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("lifter_moving");
+      return;
+    }
+
+    // 2. Pre-beam lowering if still at TOP while approaching a low beam inside the corridor
+    const double lower_lookahead_m = stall_unstick_active_ ? 0.40 : (on_ramp_now ? 0.44 : 0.62);
+    const bool beam_entering =
+      overhead_now ||
+      perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, lower_lookahead_m, 0.24, 1);
+    if (lifter.pos == 0 && beam_phase_ != BeamPhase::PAST_BEAM && beam_entering) {
+      target_lower_pos_ = chooseLowerPostureLocked(pose.pos, locked_axis_rad_);
+      publishLifterCmd(target_lower_pos_);
+      lifter_cmd_time_ = now_t;
+      last_progress_time_ = now_t;
+      RCLCPP_INFO(
+        logger_, "CORRIDOR_TRAVERSE: beam entering within %.2fm -> lowering TOP -> pos=%u",
+        lower_lookahead_m, target_lower_pos_);
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("mid_traverse_lower");
+      return;
+    }
+
+    // 3. Proactive BOTTOM -> MIDDLE ramp-crest lift (eb37873 invariant)
+    if (lifter.pos == 1 && !tried_middle_this_traverse_ && !middle_stalled_this_traverse_ &&
+        ((climb_sin >= 0.08) || (cfg_.conservative_lower_posture && climb_sin <= -0.10)))
+    {
+      int ahead_ultra = 0, ahead_med = 0, roof_ultra = 0, roof_med = 0;
+      perception_.inspectLiveClearanceTier(pose.pos, locked_axis_rad_, 0.15, 1.05, 0.24, ahead_ultra, ahead_med);
+      perception_.inspectLiveClearanceTier(pose.pos, locked_axis_rad_, -0.25, 0.25, 0.24, roof_ultra, roof_med);
+      tunnel_align::ProactiveMiddleInputs pin;
+      pin.allow_downhill_crest_lift = cfg_.conservative_lower_posture;
+      pin.has_live_lc = perception_.hasFreshLiveLowClearance(3.0);
+      pin.tried_middle_this_traverse = tried_middle_this_traverse_;
+      pin.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+      pin.climb_sin = climb_sin;
+      pin.ahead_med = ahead_med;
+      pin.ahead_ultra = ahead_ultra;
+      pin.roof_med = roof_med;
+      pin.roof_ultra = roof_ultra;
+      if (tunnel_align::shouldProactivelyLiftBottomToMiddle(pin)) {
+        tried_middle_this_traverse_ = true;
+        target_lower_pos_ = 2U;
+        publishLifterCmd(2U);
+        lifter_cmd_time_ = now_t;
+        last_progress_time_ = now_t;
+        RCLCPP_INFO(
+          logger_, "CORRIDOR_TRAVERSE: proactive BOTTOM -> MIDDLE on ramp (climb=%.1fdeg)",
+          std::asin(std::clamp(climb_sin, -1.0, 1.0)) * 180.0 / kPi);
+        out.override_velocity = true;
+        out.bypass_local_costmap_collision = true;
+        out.vx_odom = 0.0;
+        out.vy_odom = 0.0;
+        publishStatus("proactive_middle");
+        return;
+      }
+    }
+
+    // 4. Mid-traverse raise back to TOP once strictly PAST_BEAM (before steep exit ramps)
+    if (lifter.pos != 0 && beam_phase_ == BeamPhase::PAST_BEAM &&
+        !overhead_now && !beam_immediately_ahead && !lifter_commanded_top_)
+    {
+      publishLifterCmd(0U);
+      lifter_commanded_top_ = true;
+      lifter_cmd_time_ = now_t;
+      last_progress_time_ = now_t;
+      RCLCPP_INFO(
+        logger_, "CORRIDOR_TRAVERSE: cleared low beam (traveled=%.2fm) -> raising chassis to TOP",
+        traveled);
+      if (cfg_.stop_for_mid_traverse_raise) {
+        out.override_velocity = true;
+        out.bypass_local_costmap_collision = true;
+        out.vx_odom = 0.0;
+        out.vy_odom = 0.0;
+        publishStatus("mid_traverse_raise");
+        return;
+      }
+    }
+    if (lifter_commanded_top_ && lifter.pos != 0 && cfg_.stop_for_mid_traverse_raise &&
+        (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec)
+    {
+      last_progress_time_ = now_t;
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("mid_traverse_raise_wait");
+      return;
+    }
+  }
+
+  // --- Live 3D front obstacle safety gate ---
+  const bool front_blocked =
+    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+  if (front_blocked) {
+    if (!front_blocked_active_) {
+      front_blocked_active_ = true;
+      front_blocked_start_time_ = now_t;
+      RCLCPP_WARN(logger_, "CORRIDOR_TRAVERSE: front obstacle detected -> holding in corridor!");
+    }
+    front_clear_start_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
+    last_progress_time_ = now_t;  // Obstruction wait is tracked by front_blocked_start_time_
+    const double blk_sec = (now_t - front_blocked_start_time_).seconds();
+    if (cfg_.enable_blocked_back_out && blk_sec >= cfg_.blocked_abort_sec) {
+      back_out_start_odom_ = pose.pos;
+      setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "corridor front blocked timeout");
+      stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+      return;
+    }
+    out.override_velocity = true;
+    out.bypass_local_costmap_collision = true;
+    out.vx_odom = 0.0;
+    out.vy_odom = 0.0;
+    publishStatus("hold_blocked");
+    return;
+  } else if (front_blocked_active_) {
+    if (front_clear_start_time_.nanoseconds() == 0) {
+      front_clear_start_time_ = now_t;
+    }
+    if ((now_t - front_clear_start_time_).seconds() < cfg_.blocked_clear_resume_sec) {
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("blocked_clearing");
+      return;
+    }
+    front_blocked_active_ = false;
+    last_progress_time_ = now_t;
+  }
+
+  // --- Stall recovery ladder (exact eb37873 logic) ---
+  if (cfg_.enable_lifter_control && lifter.valid && ramp_surge_state_ == 0) {
+    // A. Uphill lip run-up surge at MIDDLE/TOP when stalled >= 1.0 s on uphill >= 3.2 deg
+    if (stall_sec >= 1.0 && (lifter.pos == 2 || lifter.pos == 0) &&
+        climb_sin >= 0.055 && ramp_surge_attempts_ < 2)
+    {
+      ramp_surge_attempts_++;
+      ramp_surge_state_ = 1;
+      bottom_unstick_surge_ = false;
+      ramp_surge_start_time_ = now_t;
+      last_progress_time_ = now_t;
+      RCLCPP_WARN(
+        logger_, "CORRIDOR_TRAVERSE stalled %.1fs uphill (pos=%d climb=%.1fdeg) -> uphill surge #%d!",
+        stall_sec, lifter.pos, std::asin(std::clamp(climb_sin, -1.0, 1.0)) * 180.0 / kPi,
+        ramp_surge_attempts_);
+    } else if (stall_sec >= 1.0 && lifter.pos == 1) {
+      const bool roof_too_close =
+        overhead_now ||
+        perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 0.48, 0.24, 1);
+      if (!roof_too_close && stall_unstick_count_ < 3) {
+        // Clear overhead -> raise temporarily to TOP to clear ramp crest
+        stall_unstick_count_++;
+        stall_unstick_active_ = true;
+        stall_unstick_odom_ = pose.pos;
+        publishLifterCmd(0U);
+        lifter_cmd_time_ = now_t;
+        last_progress_time_ = now_t;
+        RCLCPP_WARN(
+          logger_, "CORRIDOR_TRAVERSE stalled %.1fs at BOTTOM with clear roof (unstick #%d) -> TOP!",
+          stall_sec, stall_unstick_count_);
+        out.override_velocity = true;
+        out.bypass_local_costmap_collision = true;
+        out.vx_odom = 0.0;
+        out.vy_odom = 0.0;
+        publishStatus("unstick_top");
+        return;
+      }
+
+      // Check verified ramp/crest BOTTOM -> MIDDLE lift (exact supervisor sampling boxes)
+      int roof_ultra = 0, roof_med = 0, ahead_ultra = 0, ahead_med = 0;
+      perception_.inspectLiveClearanceTier(pose.pos, locked_axis_rad_, -0.24, 0.24, 0.22, roof_ultra, roof_med);
+      perception_.inspectLiveClearanceTier(pose.pos, locked_axis_rad_, -0.25, 0.85, 0.24, ahead_ultra, ahead_med);
+      tunnel_align::UnstickMiddleInputs uin;
+      uin.has_lidar_odom = perception_.hasLidarOdom();
+      uin.has_live_lc = perception_.hasFreshLiveLowClearance(3.0);
+      uin.tried_middle_this_traverse = tried_middle_this_traverse_;
+      uin.middle_stalled_this_traverse = middle_stalled_this_traverse_;
+      uin.robot_tilt_rad = robot_tilt_rad;
+      uin.roof_med = roof_med;
+      uin.roof_ultra = roof_ultra;
+      uin.ahead_med = ahead_med;
+      uin.ahead_ultra = ahead_ultra;
+      if (tunnel_align::shouldUnstickLiftBottomToMiddle(uin)) {
+        tried_middle_this_traverse_ = true;
+        target_lower_pos_ = 2U;
+        publishLifterCmd(2U);
+        lifter_cmd_time_ = now_t;
+        last_progress_time_ = now_t;
+        RCLCPP_WARN(
+          logger_,
+          "CORRIDOR_TRAVERSE stalled %.1fs at BOTTOM (tilt=%.1fdeg roof_m=%d roof_u=%d ahead_m=%d ahead_u=%d) -> MIDDLE!",
+          stall_sec, robot_tilt_rad * 180.0 / kPi, roof_med, roof_ultra, ahead_med, ahead_ultra);
+        out.override_velocity = true;
+        out.bypass_local_costmap_collision = true;
+        out.vx_odom = 0.0;
+        out.vy_odom = 0.0;
+        publishStatus("unstick_middle");
+        return;
+      }
+
+      // Ultra-low tunnel 1-shot centered pull-back & re-center / surge
+      if (stall_sec >= 1.2 && ramp_surge_attempts_ < 1) {
+        ramp_surge_attempts_++;
+        ramp_surge_state_ = 1;
+        bottom_unstick_surge_ = true;
+        ramp_surge_start_time_ = now_t;
+        last_progress_time_ = now_t;
+        RCLCPP_WARN(
+          logger_,
+          "CORRIDOR_TRAVERSE snagged %.1fs at BOTTOM (tilt=%.1fdeg lat=%.3fm roof_m=%d roof_u=%d) -> micro-surge!",
+          stall_sec, robot_tilt_rad * 180.0 / kPi, filtered_lat_err_, roof_med, roof_ultra);
+      }
+    } else if (stall_sec >= 1.3 && lifter.pos == 2) {
+      // Stalled at MIDDLE under low roof -> drop back to BOTTOM
+      middle_stalled_this_traverse_ = true;
+      target_lower_pos_ = 1U;
+      publishLifterCmd(1U);
+      lifter_cmd_time_ = now_t;
+      last_progress_time_ = now_t;
+      RCLCPP_WARN(logger_, "CORRIDOR_TRAVERSE stalled %.1fs at MIDDLE -> dropping to BOTTOM!", stall_sec);
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("middle_fallback_bottom");
+      return;
+    }
+
+    // 4.0 s unrecoverable stall watchdog -> cleanly back out instead of sitting wedged forever
+    if (stall_sec >= 4.0 && cfg_.enable_blocked_back_out) {
+      if (!overhead_now && !beam_immediately_ahead && !est.spin_zone_blocked && traveled >= 1.5) {
+        setStateLocked(TunnelState::EXIT_RESTORE, now_t, "stall watchdog cleared tunnel");
+        stepExitRestoreLocked(pose, wall_pts, now_t, out);
+      } else {
+        back_out_start_odom_ = pose.pos;
+        setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "traverse 4.0s stall watchdog");
+        stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+      }
+      return;
+    }
+  }
+
+  // --- Forward speed profile (cruise + uphill feedforward + ramp surge + post-pullback recenter) ---
+  const bool climbing_uphill = (climb_sin >= 0.04);
+  double fwd_speed = 0.0;
+
+  if (!entry_centered_) {
+    // Re-centering pause after flat-ground snag pull-back: center within +-2.8 cm (max 0.85 s)
+    if (recenter_start_time_.nanoseconds() == 0) {
+      recenter_start_time_ = now_t;
+    }
+    const double rec_dt = (now_t - recenter_start_time_).seconds();
+    if (!has_lat_signal || std::abs(filtered_lat_err_) <= cfg_.lateral_entry_tol_m ||
+        rec_dt >= cfg_.entry_centering_timeout_sec)
+    {
+      entry_centered_ = true;
+      cruise_start_time_ = now_t;
+      last_progress_time_ = now_t;
+    } else {
+      last_progress_time_ = now_t;
+      fwd_speed = 0.0;
+    }
+  }
+
+  if (entry_centered_) {
+    const double ramp_t = std::max(cfg_.traverse_accel_time_sec, 0.05);
+    const double ramp = (climbing_uphill || ramp_surge_state_ != 0)
+      ? 1.0
+      : std::clamp((now_t - cruise_start_time_).seconds() / ramp_t, 0.45, 1.0);
+    fwd_speed = cfg_.traverse_speed * ramp;
+
+    if (has_lat_signal && std::abs(filtered_lat_err_) > cfg_.lateral_cruise_slow_m &&
+        !climbing_uphill && ramp_surge_state_ == 0)
+    {
+      const double ratio = std::clamp(
+        1.0 - (std::abs(filtered_lat_err_) - cfg_.lateral_cruise_slow_m) / 0.12, 0.55, 1.0);
+      fwd_speed *= ratio;
+    }
+
+    fwd_speed = tunnel_align::computeUphillFeedforwardSpeed(fwd_speed, climb_sin, 2.30, 4.8, 0.04);
+
+    if (ramp_surge_state_ == 1) {
+      const double surge_dt = (now_t - ramp_surge_start_time_).seconds();
+      const double pull_dur = bottom_unstick_surge_ ? 0.35 : 0.55;
+      const double pull_spd = bottom_unstick_surge_ ? -0.55 : -0.95;
+      const bool rear_blocked = tunnel_align::isFrontPathBlocked(
+        live_pts, pose.pos, tunnel_align::normalizeAngleRad(locked_axis_rad_ + kPi), cfg_.estimator);
+      if (surge_dt >= pull_dur || rear_blocked) {
+        if (bottom_unstick_surge_ && !climbing_uphill && has_lat_signal &&
+            std::abs(filtered_lat_err_) > 0.035)
+        {
+          // Flat-ground doorway snag with lateral error: re-center cleanly before advancing!
+          ramp_surge_state_ = 0;
+          bottom_unstick_surge_ = false;
+          entry_centered_ = false;
+          recenter_start_time_ = now_t;
+          last_progress_time_ = now_t;
+          fwd_speed = 0.0;
+          RCLCPP_INFO(
+            logger_,
+            "CORRIDOR_TRAVERSE BOTTOM-unstick pull-back complete (lat=%.3fm) -> re-centering!",
+            filtered_lat_err_);
+        } else {
+          ramp_surge_state_ = 2;
+          ramp_surge_start_time_ = now_t;
+          last_progress_time_ = now_t;
+        }
+      } else {
+        fwd_speed = pull_spd;
+      }
+    } else if (ramp_surge_state_ == 2) {
+      const double surge_dt = (now_t - ramp_surge_start_time_).seconds();
+      const double charge_dur = bottom_unstick_surge_ ? 0.90 : 1.50;
+      const double charge_spd = bottom_unstick_surge_ ? 1.45 : 2.35;
+      if (surge_dt >= charge_dur ||
+          (!bottom_unstick_surge_ && surge_dt >= 0.60 && climb_sin < 0.025))
+      {
+        ramp_surge_state_ = 0;
+        bottom_unstick_surge_ = false;
+        last_progress_time_ = now_t;
+      } else {
+        fwd_speed = charge_spd;
+      }
+    }
+  }
+
+  const double lat_input =
+    (has_lat_signal && std::abs(filtered_lat_err_) > cfg_.lateral_deadband_m)
+    ? filtered_lat_err_ : 0.0;
+  const auto vel_odom = tunnel_align::computeCenteredTraverseVelocity(
+    locked_axis_rad_, lat_input, fwd_speed, cfg_.lateral_kp, cfg_.max_lateral_speed,
+    cfg_.lateral_kd, v_lat_meas, cfg_.lateral_max_decel);
+
+  out.override_velocity = true;
+  out.bypass_local_costmap_collision = true;
+  out.vx_odom = vel_odom.vx;
+  out.vy_odom = vel_odom.vy;
+  publishStatus("traversing");
+}
+
+void TunnelAssistController::stepCorridorBackOutLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const std::vector<tunnel_align::Point2D> & live_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  const double c_ax = std::cos(locked_axis_rad_);
+  const double s_ax = std::sin(locked_axis_rad_);
+  const double back_heading = tunnel_align::normalizeAngleRad(locked_axis_rad_ + kPi);
+
+  // Maintain stop-spin + locked alignment + safe lowered lifter while backing out!
+  publishCmdSpin(0.0);
+  publishTunnelAxis(locked_axis_rad_);
+  publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  publishAheadHint(true, locked_axis_rad_, 0.2);
+
+  const bool overhead_now =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const tunnel_align::TunnelEstimate est =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+
+  if (has_last_back_odom_) {
+    const double step_d = std::hypot(pose.pos.x - last_back_odom_.x, pose.pos.y - last_back_odom_.y);
+    if (!overhead_now && !est.spin_zone_blocked && !est.valid) {
+      back_clear_dist_ += step_d;
+    } else if (overhead_now || est.spin_zone_blocked) {
+      back_clear_dist_ = 0.0;
+    }
+  }
+  last_back_odom_ = pose.pos;
+  has_last_back_odom_ = true;
+
+  const double back_traveled = std::hypot(
+    pose.pos.x - back_out_start_odom_.x, pose.pos.y - back_out_start_odom_.y);
+  if (!overhead_now && !est.spin_zone_blocked &&
+      (back_clear_dist_ >= 0.35 || back_traveled >= 3.5))
+  {
+    setStateLocked(TunnelState::EXIT_RESTORE, now_t, "backed out clear of tunnel");
+    stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    return;
+  }
+
+  // Check rear obstacle safety
+  const bool rear_blocked =
+    tunnel_align::isFrontPathBlocked(live_pts, pose.pos, back_heading, cfg_.estimator);
+  if (rear_blocked) {
+    out.override_velocity = true;
+    out.bypass_local_costmap_collision = true;
+    out.vx_odom = 0.0;
+    out.vy_odom = 0.0;
+    publishStatus("back_out_rear_blocked");
+    return;
+  }
+
+  // Uphill reverse feedforward so backing up a ramp never stalls
+  const double back_climb_sin = perception_.computeClimbSin(back_heading);
+  double eff_back_speed = cfg_.back_out_speed;
+  if (back_climb_sin >= 0.03) {
+    eff_back_speed = std::max(
+      eff_back_speed, std::clamp(cfg_.back_out_speed + 5.5 * back_climb_sin, 0.90, 1.85));
+  }
+
+  const double v_lat_meas = -pose.vx_odom * s_ax + pose.vy_odom * c_ax;
+  const double lat_err = est.valid ? est.lateral_offset_m : 0.0;
+  const auto vel_odom = tunnel_align::computeCenteredTraverseVelocity(
+    locked_axis_rad_, lat_err, -eff_back_speed, cfg_.lateral_kp, cfg_.max_lateral_speed,
+    cfg_.lateral_kd, v_lat_meas, cfg_.lateral_max_decel);
+
+  out.override_velocity = true;
+  out.bypass_local_costmap_collision = true;
+  out.vx_odom = vel_odom.vx;
+  out.vy_odom = vel_odom.vy;
+  publishStatus("backing_out");
+}
+
+void TunnelAssistController::stepExitRestoreLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const rclcpp::Time & now_t,
+  TunnelStepOutput & out)
+{
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool overhead_now =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const tunnel_align::TunnelEstimate est =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+
+  // Never raise under an overhead beam!
+  if (overhead_now) {
+    publishCmdSpin(0.0);
+    publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+    // Inch slowly forward out from under the beam if we somehow entered EXIT_RESTORE early
+    out.override_velocity = true;
+    out.bypass_local_costmap_collision = true;
+    out.vx_odom = 0.35 * std::cos(locked_axis_rad_);
+    out.vy_odom = 0.35 * std::sin(locked_axis_rad_);
+    publishStatus("exit_clearing_beam");
+    return;
+  }
+
+  // Raise lifter back to TOP before releasing spin
+  if (cfg_.enable_lifter_control && lifter.valid && lifter.pos != 0) {
+    if (!lifter_commanded_top_) {
+      publishLifterCmd(0U);
+      lifter_commanded_top_ = true;
+      lifter_cmd_time_ = now_t;
+      RCLCPP_INFO(logger_, "EXIT_RESTORE: raising chassis to TOP (from pos=%d)", lifter.pos);
+    }
+    if ((now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec) {
+      publishCmdSpin(0.0);
+      publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("exit_raising_top");
+      return;
+    }
+  } else if (cfg_.enable_lifter_control && lifter.valid && !lifter.stationary &&
+             (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec)
+  {
+    publishCmdSpin(0.0);
+    publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+    out.override_velocity = true;
+    out.bypass_local_costmap_collision = true;
+    out.vx_odom = 0.0;
+    out.vy_odom = 0.0;
+    publishStatus("exit_lifter_settling");
+    return;
+  }
+
+  // If spin box is still blocked by a close flanking wall, hand translation back to Pure Pursuit
+  // while keeping cmd_spin = 0 until the robot moves clear (NEVER spin inside a tight gap!).
+  if (est.spin_zone_blocked) {
+    publishCmdSpin(0.0);
+    publishTunnelAlign(false, 0.0);
+    publishAheadHint(false, 0.0, 0.0);
+    out.override_velocity = false;
+    out.bypass_local_costmap_collision = false;
+    publishStatus("exit_wait_spin_clear");
+    return;
+  }
+
+  // Fully clear -> restore spinning open-field pursuit!
+  publishTunnelAlign(false, 0.0);
+  publishCmdSpin(cfg_.resume_spin_speed);
+  publishAheadHint(false, 0.0, 0.0);
+  post_crossing_cooldown_until_ =
+    now_t + rclcpp::Duration::from_seconds(cfg_.post_crossing_cooldown_sec);
+  setStateLocked(TunnelState::OPEN_FIELD, now_t, "tunnel complete, spin restored");
+  publishStatus("open_field");
+  out.override_velocity = false;
+  out.bypass_local_costmap_collision = false;
+}
+
+void TunnelAssistController::watchdogCallback()
+{
+  if (!cfg_.enabled) {
+    return;
+  }
+
+  rclcpp::Time now_t;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!activated_ || !clock_) {
+      return;
+    }
+    now_t = clock_->now();
+    // If computeVelocityCommands() ran recently (< 0.25 s), FollowPath owns control.
+    if (last_compute_time_.nanoseconds() > 0 && (now_t - last_compute_time_).seconds() < 0.25) {
+      return;
+    }
+  }
+
+  // FollowPath is idle / finished / canceled: enforce under-beam & tight-gap safety!
+  perception_.refreshMaskTransform();
+  const RobotPoseOdom pose = perception_.lookupRobotPoseOdom();
+  if (!pose.valid) {
+    return;
+  }
+  std::vector<tunnel_align::Point2D> wall_pts;
+  std::vector<tunnel_align::Point2D> live_pts;
+  perception_.getWallPoints(wall_pts, live_pts);
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool overhead_low =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  const tunnel_align::TunnelEstimate est =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
+
+  WatchdogSafetyInputs win;
+  win.state = state_;
+  win.lifter_valid = lifter.valid;
+  win.lifter_pos = lifter.pos;
+  win.lifter_stationary = lifter.stationary;
+  win.enable_lifter_control = cfg_.enable_lifter_control;
+  win.overhead_low = overhead_low;
+  win.spin_zone_blocked = est.spin_zone_blocked;
+  win.align_active = align_active_;
+
+  const WatchdogSafetyAction act = evaluateIdleWatchdogSafety(win);
+
+  if (act.hold_stop_spin) {
+    publishCmdSpin(0.0);
+  }
+  if (act.keep_align_locked) {
+    publishTunnelAxis(locked_axis_rad_);
+    publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  }
+  if (act.command_raise_top) {
+    if (!watchdog_raising_top_) {
+      publishLifterCmd(0U);
+      watchdog_raising_top_ = true;
+      watchdog_raise_start_time_ = now_t;
+      RCLCPP_INFO(
+        logger_, "TunnelAssistController Watchdog: idle outside low beam -> safely raising to TOP!");
+    } else if ((now_t - watchdog_raise_start_time_).seconds() >= cfg_.lifter_timeout_sec) {
+      // Timeout guard: re-issue once
+      publishLifterCmd(0U);
+      watchdog_raise_start_time_ = now_t;
+    }
+    return;
+  }
+  if (act.release_to_open_field) {
+    publishTunnelAlign(false, 0.0);
+    publishCmdSpin(cfg_.resume_spin_speed);
+    publishAheadHint(false, 0.0, 0.0);
+    if (state_ != TunnelState::OPEN_FIELD) {
+      setStateLocked(TunnelState::OPEN_FIELD, now_t, "watchdog restored clear idle state");
+    }
+    watchdog_raising_top_ = false;
+  }
+  last_robot_odom_ = pose.pos;
+  has_last_robot_odom_ = true;
+  publishMarkersLocked(pose.pos, 0.0, 0.0);
+}
+
+}  // namespace pb_omni_pid_pursuit_controller
