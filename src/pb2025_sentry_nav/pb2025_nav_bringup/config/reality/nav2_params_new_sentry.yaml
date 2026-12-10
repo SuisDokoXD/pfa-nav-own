@@ -263,7 +263,9 @@ pointcloud_to_laserscan:
     angle_increment: 0.00872665                 # M_PI/360.0 = 0.50 deg (matches 0.05m obstacle sub-cells)
     scan_time: 0.05
     range_min: 0.1
-    range_max: 12.0
+    # Strictly < voxel_clearance.ext_radius (10.0 m) so use_inf never raytraces free space through
+    # real walls/buildings sitting in the 10-12 m truncation ring!
+    range_max: 9.5
     use_inf: true
 
 slam_toolbox:
@@ -289,9 +291,9 @@ slam_toolbox:
     map_update_interval: 0.2
     resolution: 0.05
     min_laser_range: 0.3
-    max_laser_range: 12.0
-    min_pass_through: 3
-    occupancy_threshold: 0.35
+    max_laser_range: 9.5                        # Strictly < voxel_clearance.ext_radius (10m) to stop 10-12m wall erasure
+    min_pass_through: 2                         # Frontend voxel_clearance already enforces distinct-scan confirm
+    occupancy_threshold: 0.20                   # Preserve crisp thin/oblique walls & base outlines without noise
     minimum_time_interval: 0.15
     transform_timeout: 0.2
     tf_buffer_duration: 10.

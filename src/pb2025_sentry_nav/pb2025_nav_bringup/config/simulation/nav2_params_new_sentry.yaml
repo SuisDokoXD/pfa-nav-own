@@ -264,7 +264,9 @@ pointcloud_to_laserscan:
     angle_increment: 0.00872665             # M_PI/360.0 = 0.50度（匹配 0.05m 障碍子格，避免射线穿缝把墙打成虚线）
     scan_time: 0.05
     range_min: 0.1
-    range_max: 12.0
+    # Strictly < voxel_clearance.ext_radius (10.0 m) so use_inf never raytraces free space through
+    # real walls/buildings sitting in the 10-12 m truncation ring!
+    range_max: 9.5
     use_inf: true
 
 slam_toolbox:
@@ -298,9 +300,9 @@ slam_toolbox:
     map_update_interval: 0.2                    # align with scan admission interval so map refresh keeps up
     resolution: 0.05                             # 5 cm grid resolves 0.795 m competition tunnels cleanly
     min_laser_range: 0.3                         # for rastering images
-    max_laser_range: 12.0                        # 与前端 scan 量程保持一致（terrain_map_ext 已在 10m 截断，兼顾远端穿透建图）
-    min_pass_through: 3                         # reject 1-2 frame transient speckles while keeping crisp walls
-    occupancy_threshold: 0.35                    # solid crisp walls without grazing-ray fuzz
+    max_laser_range: 9.5                         # 严格小于 voxel_clearance.ext_radius(10m)，杜绝 10~12m 空白射线把基地和隧道墙擦白
+    min_pass_through: 2                          # 前端 voxel_clearance 已有真多帧确认，保留薄墙与基地轮廓
+    occupancy_threshold: 0.20                    # 避免斜射薄墙被洗白，同时保持无噪干净地图
     minimum_time_interval: 0.15
     transform_timeout: 0.2
     tf_buffer_duration: 10.
