@@ -33,6 +33,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "rclcpp_lifecycle/lifecycle_publisher.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/u_int8.hpp"
 #include "tunnel_align/tunnel_geometry.hpp"
@@ -73,6 +74,7 @@ struct TunnelAssistConfig
   std::string status_topic = "tunnel_align_status";
   std::string marker_topic = "tunnel_align_markers";
   std::string tunnel_ahead_hint_topic = "tunnel_ahead_hint";
+  std::string blocked_tunnel_topic = "blocked_tunnel_obstacles";
 
   // Firmware alignment contract
   tunnel_align::AlignAngleMode align_mode = tunnel_align::AlignAngleMode::RELATIVE_GIMBAL;
@@ -90,6 +92,8 @@ struct TunnelAssistConfig
 
   // Rolling pre-align & approach
   bool rolling_pre_align = true;
+  double pre_lower_du_max_m = 0.55;
+  double pre_lower_rolling_speed_cap = 0.45;
   double resume_spin_speed = 3.14;
   double align_timeout_sec = 4.0;
   double doorway_stage_dist_m = 0.65;
@@ -126,6 +130,8 @@ struct TunnelAssistConfig
   double blocked_clear_resume_sec = 0.40;
   double back_out_speed = 0.45;
   bool enable_blocked_back_out = true;
+  bool enable_blocked_tunnel_detour = true;
+  double blocked_tunnel_ttl_sec = 12.0;
 };
 
 struct TunnelStepOutput
@@ -162,6 +168,39 @@ struct WatchdogSafetyAction
 /// Guarantees the robot NEVER raises into a low overhead beam and NEVER resumes chassis spin
 /// inside a tight gap, while safely finishing TOP-raise + spin-restore once clear.
 WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in);
+
+struct BlockedTunnelEntry
+{
+  double x = 0.0;
+  double y = 0.0;
+  double axis_rad = 0.0;
+  double expire_sec = 0.0;
+};
+
+/// TTL-managed registry of temporarily blocked tunnels used to inject virtual lethal obstacles
+/// into global_costmap (triggering SmacPlanner2D detour around an enemy-occupied tunnel).
+class BlockedTunnelRegistry
+{
+public:
+  void recordBlockedTunnel(
+    double x, double y, double axis_rad, double now_sec, double ttl_sec,
+    double merge_radius_m = 0.60);
+
+  size_t pruneExpired(double now_sec);
+  size_t activeCount() const { return entries_.size(); }
+  void clear() { entries_.clear(); }
+
+  /// Generate a 2D rotated obstacle patch covering [-half_length_m, +half_length_m] along
+  /// axis_rad and [-half_width_m, +half_width_m] across axis_rad for every active entry.
+  std::vector<tunnel_align::Point2D> generateObstaclePoints(
+    double now_sec,
+    double half_length_m = 0.45,
+    double half_width_m = 0.45,
+    double spacing_m = 0.10);
+
+private:
+  std::vector<BlockedTunnelEntry> entries_;
+};
 
 /// Modular in-controller tunnel crossing state machine + 20 Hz lifecycle safety watchdog.
 /// Owned by OmniPidPursuitController when `tunnel_assist.enabled` is true.
@@ -208,6 +247,9 @@ private:
   void publishLifterCmd(uint8_t pos_cmd);
   void publishAheadHint(bool active, double heading_odom_rad, double dist_m);
   void publishStatus(const std::string & extra);
+  void recordBlockedTunnelLocked(
+    const tunnel_align::Point2D & center_odom, double axis_rad, const rclcpp::Time & now_t);
+  void tickBlockedTunnelPublisherLocked(const rclcpp::Time & now_t, bool force_publish = false);
   void publishMarkersLocked(
     const tunnel_align::Point2D & robot_odom, double cmd_vx_odom, double cmd_vy_odom);
 
@@ -277,6 +319,7 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr ahead_hint_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr blocked_tunnel_pub_;
 
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
 
@@ -357,6 +400,10 @@ private:
   double last_cmd_spin_ = 3.14;
   tunnel_align::Point2D last_robot_odom_{0.0, 0.0};
   bool has_last_robot_odom_ = false;
+
+  // Temporarily blocked tunnel detour registry
+  BlockedTunnelRegistry blocked_tunnels_;
+  double last_blocked_pub_sec_ = -1e9;
 };
 
 }  // namespace pb_omni_pid_pursuit_controller

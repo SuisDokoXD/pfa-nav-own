@@ -133,6 +133,24 @@ void OmniPidPursuitController::configure(
     node, plugin_name_ + ".lookahead_dist_filter_alpha", rclcpp::ParameterValue(0.2));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".max_lookahead_dist_rate", rclcpp::ParameterValue(0.5));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_lookahead_velocity_profile", rclcpp::ParameterValue(true));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_max_lat_accel", rclcpp::ParameterValue(1.65));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_max_decel", rclcpp::ParameterValue(2.0));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_horizon_m", rclcpp::ParameterValue(2.2));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_soft_costmap_repulsion", rclcpp::ParameterValue(true));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".repulsion_sample_radius_m", rclcpp::ParameterValue(0.28));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".repulsion_cost_threshold", rclcpp::ParameterValue(180));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".repulsion_gain", rclcpp::ParameterValue(0.30));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".max_repulsion_vel", rclcpp::ParameterValue(0.25));
 
   node->get_parameter(plugin_name_ + ".translation_kp", translation_kp_);
   node->get_parameter(plugin_name_ + ".translation_ki", translation_ki_);
@@ -187,6 +205,18 @@ void OmniPidPursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".lookahead_dist_filter_alpha", lookahead_dist_filter_alpha_);
   node->get_parameter(plugin_name_ + ".max_lookahead_dist_rate", max_lookahead_dist_rate_);
+  node->get_parameter(
+    plugin_name_ + ".enable_lookahead_velocity_profile", enable_lookahead_velocity_profile_);
+  node->get_parameter(plugin_name_ + ".profile_max_lat_accel", profile_max_lat_accel_);
+  node->get_parameter(plugin_name_ + ".profile_max_decel", profile_max_decel_);
+  node->get_parameter(plugin_name_ + ".profile_horizon_m", profile_horizon_m_);
+  node->get_parameter(
+    plugin_name_ + ".enable_soft_costmap_repulsion", enable_soft_costmap_repulsion_);
+  node->get_parameter(
+    plugin_name_ + ".repulsion_sample_radius_m", repulsion_sample_radius_m_);
+  node->get_parameter(plugin_name_ + ".repulsion_cost_threshold", repulsion_cost_threshold_);
+  node->get_parameter(plugin_name_ + ".repulsion_gain", repulsion_gain_);
+  node->get_parameter(plugin_name_ + ".max_repulsion_vel", max_repulsion_vel_);
 
   last_velocity_scaling_factor_ = 1.0;
   filtered_lookahead_dist_ = min_lookahead_dist_;
@@ -403,8 +433,40 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
     }
     vx += cte_vx;
     vy += cte_vy;
+  }
 
-    // Preserve curvature/approach speed limit while steering back toward the centerline
+  // Open-field soft costmap repulsion: gently glide away from dynamic obstacles / inflated walls
+  // (strictly disabled during tunnel approach/crossing and guarded against pushing into collision).
+  const bool in_open_field = !tunnel_assist_ || !tunnel_assist_->isTunnelActive();
+  if (
+    !rotating_in_place && lin_vel > 1e-4 && in_open_field && enable_soft_costmap_repulsion_ &&
+    cost_query)
+  {
+    SoftRepulsionParams rp;
+    rp.sample_radius_m = repulsion_sample_radius_m_;
+    rp.cost_threshold = static_cast<uint8_t>(std::clamp(repulsion_cost_threshold_, 1, 252));
+    rp.inscribed_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+    rp.gain = repulsion_gain_;
+    rp.max_vel = max_repulsion_vel_;
+    const Point2D repel = computeSoftCostmapRepulsion(cost_query, rp);
+    const double cand_vx = vx + repel.x;
+    const double cand_vy = vy + repel.y;
+    const double cand_spd = hypot(cand_vx, cand_vy);
+    if (cand_spd > 1e-4) {
+      const double probe_len = std::min(0.25, cand_spd * 0.25);
+      const Point2D probe_pt{cand_vx / cand_spd * probe_len, cand_vy / cand_spd * probe_len};
+      if (!isSegmentInCollision(
+            Point2D{0.0, 0.0}, probe_pt, cost_query, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE,
+            std::max(costmap_->getResolution(), 0.02), true))
+      {
+        vx = cand_vx;
+        vy = cand_vy;
+      }
+    }
+  }
+
+  // Preserve curvature/approach speed limit while steering back toward centerline / away from walls
+  if (!rotating_in_place && lin_vel > 1e-4) {
     const double combined_speed = hypot(vx, vy);
     const double speed_cap = min(v_linear_max_, lin_vel);
     if (combined_speed > speed_cap && combined_speed > 1e-9) {
@@ -752,6 +814,28 @@ void OmniPidPursuitController::applyCurvatureLimitation(
   forward_pose.pose.orientation.w = 1.0;
   visualizeCurvaturePoints(backward_pose, forward_pose);
 
+  // T2.1: when enabled, replace the legacy single-point curvature clamp with the physics-based
+  // backward-integrated lookahead braking envelope (v_curve = sqrt(a_lat_max / kappa),
+  // v[i] = min(v[i], sqrt(v[i+1]^2 + 2*a_decel*ds))). This preserves full cruise speed on mild
+  // bends while smoothly braking BEFORE sharp 90-deg turns instead of double-clamping.
+  if (enable_lookahead_velocity_profile_) {
+    if (linear_vel > min_curvature_linear_velocity_) {
+      LookaheadVelocityProfileParams vp;
+      vp.max_vel = v_linear_max_;
+      vp.min_vel = min_curvature_linear_velocity_;
+      vp.curvature_min = curvature_min_;
+      vp.max_lat_accel = profile_max_lat_accel_;
+      vp.max_decel = profile_max_decel_;
+      vp.horizon_m = profile_horizon_m_;
+      vp.backward_dist = curvature_backward_dist_;
+      vp.forward_dist = curvature_forward_dist_;
+      const double profile_cap =
+        computeLookaheadVelocityLimit(path_points, cumulative_arc_lengths, vp);
+      linear_vel = std::min(linear_vel, profile_cap);
+    }
+    return;
+  }
+
   double target_ratio = 1.0;
   if (curv_res.curvature > curvature_min_) {
     if (curv_res.curvature >= curvature_max_) {
@@ -991,10 +1075,24 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         lookahead_dist_filter_alpha_ = parameter.as_double();
       } else if (name == plugin_name_ + ".max_lookahead_dist_rate") {
         max_lookahead_dist_rate_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_max_lat_accel") {
+        profile_max_lat_accel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_max_decel") {
+        profile_max_decel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_horizon_m") {
+        profile_horizon_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".repulsion_sample_radius_m") {
+        repulsion_sample_radius_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".repulsion_gain") {
+        repulsion_gain_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".max_repulsion_vel") {
+        max_repulsion_vel_ = parameter.as_double();
       }
     } else if (type == ParameterType::PARAMETER_INTEGER) {
       if (name == plugin_name_ + ".los_cost_threshold") {
         los_cost_threshold_ = static_cast<int>(parameter.as_int());
+      } else if (name == plugin_name_ + ".repulsion_cost_threshold") {
+        repulsion_cost_threshold_ = static_cast<int>(parameter.as_int());
       }
     } else if (type == ParameterType::PARAMETER_BOOL) {
       if (name == plugin_name_ + ".use_velocity_scaled_lookahead_dist") {
@@ -1005,6 +1103,10 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         use_rotate_to_heading_ = parameter.as_bool();
       } else if (name == plugin_name_ + ".use_costmap_los_clamp") {
         use_costmap_los_clamp_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_lookahead_velocity_profile") {
+        enable_lookahead_velocity_profile_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_soft_costmap_repulsion") {
+        enable_soft_costmap_repulsion_ = parameter.as_bool();
       }
     }
   }

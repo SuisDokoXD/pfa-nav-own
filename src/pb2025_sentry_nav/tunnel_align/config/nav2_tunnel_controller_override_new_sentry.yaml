@@ -72,6 +72,7 @@ controller_server:
         status_topic: "tunnel_align_status"
         marker_topic: "tunnel_align_markers"
         tunnel_ahead_hint_topic: "tunnel_ahead_hint"
+        blocked_tunnel_topic: "blocked_tunnel_obstacles"
         # Firmware alignment contract
         align_angle_mode: "relative_gimbal"
         align_angle_sign: 1.0
@@ -86,6 +87,8 @@ controller_server:
         raise_clearance_radius_m: 0.32
         # Rolling pre-align & doorway approach
         rolling_pre_align: true
+        pre_lower_du_max_m: 0.55
+        pre_lower_rolling_speed_cap: 0.45
         resume_spin_speed: 3.14
         align_timeout_sec: 4.0
         doorway_stage_dist_m: 0.65
@@ -135,6 +138,8 @@ controller_server:
         blocked_clear_resume_sec: 0.40
         back_out_speed: 0.45
         enable_blocked_back_out: true
+        enable_blocked_tunnel_detour: true
+        blocked_tunnel_ttl_sec: 12.0
         # Parallel-wall corridor estimator sized for 0.795 m RMUC tunnels
         roi_min_x: -0.7
         roi_max_x: 3.5

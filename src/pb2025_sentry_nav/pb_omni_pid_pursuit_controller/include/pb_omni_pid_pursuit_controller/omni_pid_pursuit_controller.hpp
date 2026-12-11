@@ -316,6 +316,16 @@ private:
   double max_lookahead_dist_rate_{0.5};
   double filtered_lookahead_dist_{0.5};
   bool lookahead_dist_initialized_{false};
+  // T2.1: predictive backward curvature braking profile & open-field soft costmap repulsion
+  bool enable_lookahead_velocity_profile_{true};
+  double profile_max_lat_accel_{1.6};
+  double profile_max_decel_{1.8};
+  double profile_horizon_m_{2.5};
+  bool enable_soft_costmap_repulsion_{true};
+  double repulsion_sample_radius_m_{0.36};
+  int repulsion_cost_threshold_{120};
+  double repulsion_gain_{0.40};
+  double max_repulsion_vel_{0.35};
   tf2::Duration transform_tolerance_;
 
   nav_msgs::msg::Path global_plan_;

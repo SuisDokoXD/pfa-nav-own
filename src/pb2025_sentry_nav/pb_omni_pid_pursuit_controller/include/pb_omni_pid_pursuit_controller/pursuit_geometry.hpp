@@ -119,6 +119,39 @@ double smoothLookaheadDistance(
   double raw_lookahead_dist, double prev_lookahead_dist, double alpha, double max_rate,
   double dt, double min_dist, double max_dist);
 
+struct LookaheadVelocityProfileParams
+{
+  double max_vel = 1.5;
+  double min_vel = 0.25;
+  double curvature_min = 0.4;
+  double max_lat_accel = 1.6;
+  double max_decel = 1.8;
+  double horizon_m = 2.5;
+  double sample_step_m = 0.12;
+  double backward_dist = 0.3;
+  double forward_dist = 0.7;
+};
+
+/// Compute smooth backward-integrated velocity ceiling at the robot's current position along the
+/// forward path horizon so the robot brakes smoothly BEFORE sharp turns instead of overshooting.
+double computeLookaheadVelocityLimit(
+  const std::vector<Point2D> & path, const std::vector<double> & cumulative_arc_lengths,
+  const LookaheadVelocityProfileParams & params);
+
+struct SoftRepulsionParams
+{
+  double sample_radius_m = 0.36;
+  uint8_t cost_threshold = 120;
+  uint8_t inscribed_cost = 253;
+  double gain = 0.40;
+  double max_vel = 0.35;
+};
+
+/// Compute bounded smooth lateral repulsion velocity in robot frame from local costmap inflation
+/// gradient (returns zero in open space and cancels symmetrically in centered corridors).
+Point2D computeSoftCostmapRepulsion(
+  const CostQuery & cost_query, const SoftRepulsionParams & params);
+
 }  // namespace pb_omni_pid_pursuit_controller
 
 #endif  // PB_OMNI_PID_PURSUIT_CONTROLLER__PURSUIT_GEOMETRY_HPP_

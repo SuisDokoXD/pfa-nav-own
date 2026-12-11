@@ -136,4 +136,56 @@ TEST(TunnelAssistWatchdogTest, StateNamesAreHumanReadable)
   EXPECT_STREQ(tunnelStateName(TunnelState::EXIT_RESTORE), "EXIT_RESTORE");
 }
 
+TEST(BlockedTunnelRegistryTest, RecordsAndGeneratesRotatedPatchCoveringDoorway)
+{
+  BlockedTunnelRegistry reg;
+  constexpr double kHalfPi = 1.5707963267948966;
+  reg.recordBlockedTunnel(4.0, -2.0, kHalfPi, 10.0, 12.0);
+  EXPECT_EQ(reg.activeCount(), 1U);
+
+  const auto pts = reg.generateObstaclePoints(11.0, 0.45, 0.45, 0.10);
+  // [-0.45, +0.45] step 0.10 -> 10 samples per axis -> 100 points.
+  EXPECT_EQ(pts.size(), 100U);
+
+  double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+  for (const auto & p : pts) {
+    min_x = std::min(min_x, p.x);
+    max_x = std::max(max_x, p.x);
+    min_y = std::min(min_y, p.y);
+    max_y = std::max(max_y, p.y);
+  }
+  EXPECT_NEAR(min_x, 3.55, 0.02);
+  EXPECT_NEAR(max_x, 4.45, 0.02);
+  EXPECT_NEAR(min_y, -2.45, 0.02);
+  EXPECT_NEAR(max_y, -1.55, 0.02);
+}
+
+TEST(BlockedTunnelRegistryTest, MergesNearbyDetectionsAndRefreshesTtl)
+{
+  BlockedTunnelRegistry reg;
+  reg.recordBlockedTunnel(1.0, 2.0, 0.0, 10.0, 12.0);
+  reg.recordBlockedTunnel(1.2, 2.1, 0.05, 18.0, 12.0);  // within 0.60 m merge radius
+  EXPECT_EQ(reg.activeCount(), 1U);
+
+  // Original expiry (22.0) has passed, but refreshed expiry (30.0) keeps it active at t=25.0
+  EXPECT_EQ(reg.pruneExpired(25.0), 0U);
+  EXPECT_EQ(reg.activeCount(), 1U);
+  EXPECT_EQ(reg.pruneExpired(30.1), 1U);
+  EXPECT_EQ(reg.activeCount(), 0U);
+}
+
+TEST(BlockedTunnelRegistryTest, PrunesExpiredEntriesCleanly)
+{
+  BlockedTunnelRegistry reg;
+  reg.recordBlockedTunnel(0.0, 0.0, 0.0, 100.0, 12.0);
+  reg.recordBlockedTunnel(5.0, 0.0, 0.0, 105.0, 12.0);
+  EXPECT_EQ(reg.activeCount(), 2U);
+
+  EXPECT_EQ(reg.pruneExpired(112.1), 1U);
+  EXPECT_EQ(reg.activeCount(), 1U);
+  const auto pts = reg.generateObstaclePoints(117.1);
+  EXPECT_TRUE(pts.empty());
+  EXPECT_EQ(reg.activeCount(), 0U);
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

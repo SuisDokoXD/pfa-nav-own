@@ -256,3 +256,66 @@ TEST(PursuitGeometryTest, ArcLengthCurvatureIsTranslationInvariantAtLargeCoordin
   const auto curv = computeArcLengthCurvature(arc, cumulative, 1.0, 0.3, 0.7);
   EXPECT_NEAR(curv.curvature, 1.0 / R, 1e-3);
 }
+
+TEST(PursuitGeometryTest, LookaheadVelocityProfileKeepsFullSpeedOnStraightAndBrakesBeforeTurn)
+{
+  // Straight path: full max_vel
+  std::vector<Point2D> straight;
+  for (int i = 0; i <= 30; ++i) {
+    straight.push_back({i * 0.1, 0.0});
+  }
+  const auto s_cum = computeCumulativeArcLengths(straight);
+  LookaheadVelocityProfileParams vp;
+  vp.max_vel = 1.5;
+  vp.min_vel = 0.25;
+  vp.max_lat_accel = 1.2;
+  vp.max_decel = 1.5;
+  vp.horizon_m = 2.5;
+  EXPECT_NEAR(computeLookaheadVelocityLimit(straight, s_cum, vp), 1.5, 1e-6);
+
+  // Straight 0.4 m then sharp 90 deg turn: robot at s=0 must already brake below 1.5 m/s
+  std::vector<Point2D> corner;
+  for (int i = 0; i <= 8; ++i) {
+    corner.push_back({i * 0.05, 0.0});
+  }
+  for (int i = 1; i <= 20; ++i) {
+    corner.push_back({0.40, i * 0.05});
+  }
+  const auto c_cum = computeCumulativeArcLengths(corner);
+  const double v_lim = computeLookaheadVelocityLimit(corner, c_cum, vp);
+  EXPECT_LT(v_lim, 1.45);
+  EXPECT_GE(v_lim, vp.min_vel);
+}
+
+TEST(PursuitGeometryTest, SoftCostmapRepulsionZeroInOpenPushesAwayFromWallAndCancelsInCorridor)
+{
+  SoftRepulsionParams rp;
+  rp.sample_radius_m = 0.36;
+  rp.cost_threshold = 120;
+  rp.inscribed_cost = 253;
+  rp.gain = 0.40;
+  rp.max_vel = 0.35;
+
+  // Open free space -> exact zero
+  auto free_q = [](const Point2D &) -> std::optional<uint8_t> { return uint8_t{0}; };
+  const auto r_free = computeSoftCostmapRepulsion(free_q, rp);
+  EXPECT_DOUBLE_EQ(r_free.x, 0.0);
+  EXPECT_DOUBLE_EQ(r_free.y, 0.0);
+
+  // Wall on left (+Y >= 0.20) -> pushes right (-Y), strictly bounded <= max_vel
+  auto left_wall = [](const Point2D & p) -> std::optional<uint8_t> {
+    return (p.y > 0.10) ? uint8_t{220} : uint8_t{0};
+  };
+  const auto r_left = computeSoftCostmapRepulsion(left_wall, rp);
+  EXPECT_NEAR(r_left.x, 0.0, 1e-6);
+  EXPECT_LT(r_left.y, -0.05);
+  EXPECT_LE(std::hypot(r_left.x, r_left.y), rp.max_vel + 1e-9);
+
+  // Symmetric narrow corridor (|Y| > 0.10) -> cancels cleanly to zero
+  auto corridor = [](const Point2D & p) -> std::optional<uint8_t> {
+    return (std::abs(p.y) > 0.10) ? uint8_t{230} : uint8_t{0};
+  };
+  const auto r_corr = computeSoftCostmapRepulsion(corridor, rp);
+  EXPECT_NEAR(r_corr.x, 0.0, 1e-6);
+  EXPECT_NEAR(r_corr.y, 0.0, 1e-6);
+}

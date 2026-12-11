@@ -430,4 +430,100 @@ double smoothLookaheadDistance(
   return std::clamp(filtered, low, high);
 }
 
+double computeLookaheadVelocityLimit(
+  const std::vector<Point2D> & path, const std::vector<double> & cumulative_arc_lengths,
+  const LookaheadVelocityProfileParams & params)
+{
+  const double v_max = std::max(params.max_vel, 0.0);
+  const double v_min = std::clamp(params.min_vel, 0.0, v_max);
+  if (
+    path.size() < 3 || cumulative_arc_lengths.size() != path.size() ||
+    params.max_lat_accel <= 1e-6 || params.max_decel <= 1e-6 || params.horizon_m <= 1e-6)
+  {
+    return v_max;
+  }
+
+  const double total_len = cumulative_arc_lengths.back();
+  const double scan_len = std::min(total_len, params.horizon_m);
+  const double ds = std::max(params.sample_step_m, 0.05);
+  if (scan_len < ds) {
+    return v_max;
+  }
+
+  const size_t n_samples = static_cast<size_t>(std::floor(scan_len / ds)) + 1U;
+  std::vector<double> v_prof(n_samples, v_max);
+
+  for (size_t i = 0; i < n_samples; ++i) {
+    const double s = std::min(static_cast<double>(i) * ds, total_len);
+    const auto curv = computeArcLengthCurvature(
+      path, cumulative_arc_lengths, s, params.backward_dist, params.forward_dist);
+    if (curv.curvature > params.curvature_min) {
+      const double v_curve = std::sqrt(params.max_lat_accel / std::max(curv.curvature, 1e-6));
+      v_prof[i] = std::clamp(v_curve, v_min, v_max);
+    }
+  }
+
+  // Backward braking pass: v[i] <= sqrt(v[i+1]^2 + 2 * a_decel * ds)
+  for (size_t i = n_samples - 1U; i > 0U; --i) {
+    const double v_next = v_prof[i];
+    const double v_brake = std::sqrt(v_next * v_next + 2.0 * params.max_decel * ds);
+    v_prof[i - 1U] = std::min(v_prof[i - 1U], v_brake);
+  }
+
+  return std::clamp(v_prof.front(), v_min, v_max);
+}
+
+Point2D computeSoftCostmapRepulsion(
+  const CostQuery & cost_query, const SoftRepulsionParams & params)
+{
+  Point2D repel{0.0, 0.0};
+  if (!cost_query || params.gain <= 0.0 || params.max_vel <= 0.0 || params.sample_radius_m <= 0.0) {
+    return repel;
+  }
+  const double denom =
+    std::max(1.0, static_cast<double>(params.inscribed_cost) - static_cast<double>(params.cost_threshold));
+
+  constexpr int kDirs = 8;
+  constexpr double kTwoPi = 6.28318530717958647692;
+  double rx = 0.0;
+  double ry = 0.0;
+  int active = 0;
+  for (int k = 0; k < kDirs; ++k) {
+    const double ang = (kTwoPi * static_cast<double>(k)) / static_cast<double>(kDirs);
+    const double ux = std::cos(ang);
+    const double uy = std::sin(ang);
+    const auto c_opt = cost_query(Point2D{params.sample_radius_m * ux, params.sample_radius_m * uy});
+    if (!c_opt.has_value()) {
+      continue;
+    }
+    const uint8_t c = *c_opt;
+    // Ignore NO_INFORMATION (255) and free/low-cost cells
+    if (c == 255U || c < params.cost_threshold) {
+      continue;
+    }
+    const double clamped_c = static_cast<double>(std::min(c, params.inscribed_cost));
+    const double w = std::clamp((clamped_c - static_cast<double>(params.cost_threshold)) / denom, 0.0, 1.0);
+    rx -= w * ux;
+    ry -= w * uy;
+    ++active;
+  }
+
+  if (active == 0) {
+    return repel;
+  }
+
+  // Normalize gently (2.5 approximates single-sided 3-ray wall coverage) so open walls produce
+  // predictable smooth push while symmetric corridors naturally cancel to zero.
+  const double norm_div = std::max(2.5, static_cast<double>(active) * 0.5);
+  repel.x = (rx / norm_div) * params.gain;
+  repel.y = (ry / norm_div) * params.gain;
+  const double mag = std::hypot(repel.x, repel.y);
+  if (mag > params.max_vel && mag > kEps) {
+    const double scale = params.max_vel / mag;
+    repel.x *= scale;
+    repel.y *= scale;
+  }
+  return repel;
+}
+
 }  // namespace pb_omni_pid_pursuit_controller
