@@ -74,6 +74,9 @@ struct CoarseRelocalizerParams
   double verify_dist_thresh_m = 0.25;
   double min_euclid_inlier_ratio = 0.75;
   double max_euclid_mean_dist_m = 0.14;
+  // Reject refined basins that wandered far outside the local search disk (blocks jumping
+  // across the arena center to the 180-deg symmetric opponent twin in RMUC arenas). <=0 disables.
+  double max_refined_xy_from_seed_m = 2.2;
 
   // Symmetry / ambiguity rejection: reject if a distinct runner-up basin is nearly as good
   double ambiguity_inlier_margin = 0.05;
@@ -299,8 +302,14 @@ public:
           cand.euclid_inlier_ratio, cand.euclid_mean_dist);
         cand.quality =
           cand.euclid_inlier_ratio - 0.5 * (cand.euclid_mean_dist / std::max(0.05, params_.verify_dist_thresh_m));
+        const double xy_from_seed =
+          (cand.T.translation() - T_map_body_seed.translation()).head<2>().norm();
+        const bool within_seed_radius =
+          (params_.max_refined_xy_from_seed_m <= 0.0) ||
+          (xy_from_seed <= params_.max_refined_xy_from_seed_m);
         cand.passes_gate =
           cand.converged &&
+          within_seed_radius &&
           (cand.gicp_inlier_ratio >= params_.min_gicp_inlier_ratio) &&
           (cand.gicp_mean_error <= params_.max_gicp_mean_error) &&
           (cand.euclid_inlier_ratio >= params_.min_euclid_inlier_ratio) &&

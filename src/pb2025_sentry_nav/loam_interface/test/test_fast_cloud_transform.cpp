@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "loam_interface/fast_cloud_transform.hpp"
+#include "loam_interface/spin_immune_anchor.hpp"
 #include "pcl_ros/transforms.hpp"
 #include "tf2/LinearMath/Quaternion.h"
 
@@ -102,6 +103,37 @@ TEST(FastCloudTransformTest, HandlesEmptyCloudCleanly)
   EXPECT_EQ(out.header.frame_id, "odom");
   EXPECT_EQ(out.width, 0U);
   EXPECT_TRUE(out.data.empty());
+}
+
+TEST(SpinImmuneAnchorTest, StripsRevoluteGimbalYawSpin)
+{
+  tf2::Quaternion q_turret_zero;
+  q_turret_zero.setRPY(0.0, 0.0, 0.0);
+  tf2::Quaternion q_turret_spun;
+  q_turret_spun.setRPY(0.0, 0.0, 2.39);  // ~137 deg random spin phase at boot
+
+  const tf2::Transform tf_b_g_zero(q_turret_zero, tf2::Vector3(0.0, 0.0, 0.0567));
+  const tf2::Transform tf_b_g_spun(q_turret_spun, tf2::Vector3(0.0, 0.0, 0.0567));
+
+  tf2::Quaternion q_lidar;
+  q_lidar.setRPY(0.0, 0.0, 0.0);
+  const tf2::Transform tf_g_l(q_lidar, tf2::Vector3(0.0768, -0.1900, 0.0835));
+
+  const tf2::Transform out_zero = composeSpinImmuneBaseToLidar(tf_b_g_zero, tf_g_l);
+  const tf2::Transform out_spun = composeSpinImmuneBaseToLidar(tf_b_g_spun, tf_g_l);
+
+  EXPECT_NEAR(out_zero.getOrigin().x(), 0.0768, 1e-6);
+  EXPECT_NEAR(out_zero.getOrigin().y(), -0.1900, 1e-6);
+  EXPECT_NEAR(out_zero.getOrigin().z(), 0.1402, 1e-6);
+  EXPECT_NEAR(out_spun.getOrigin().x(), out_zero.getOrigin().x(), 1e-6);
+  EXPECT_NEAR(out_spun.getOrigin().y(), out_zero.getOrigin().y(), 1e-6);
+  EXPECT_NEAR(out_spun.getOrigin().z(), out_zero.getOrigin().z(), 1e-6);
+
+  double r = 0.0, p = 0.0, y = 0.0;
+  tf2::Matrix3x3(out_spun.getRotation()).getRPY(r, p, y);
+  EXPECT_NEAR(r, 0.0, 1e-6);
+  EXPECT_NEAR(p, 0.0, 1e-6);
+  EXPECT_NEAR(y, 0.0, 1e-6);
 }
 
 }  // namespace

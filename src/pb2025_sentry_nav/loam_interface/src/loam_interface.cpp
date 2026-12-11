@@ -15,6 +15,7 @@
 #include "loam_interface/loam_interface.hpp"
 
 #include "loam_interface/fast_cloud_transform.hpp"
+#include "loam_interface/spin_immune_anchor.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace loam_interface
@@ -30,6 +31,7 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   this->declare_parameter<std::string>("dynamic_scan_topic", "cloud_registered_dynamic");
   this->declare_parameter<std::string>("odom_frame", "odom");
   this->declare_parameter<std::string>("base_frame", "");
+  this->declare_parameter<std::string>("robot_base_frame", "");
   this->declare_parameter<std::string>("lidar_frame", "");
 
   this->get_parameter("state_estimation_topic", state_estimation_topic_);
@@ -39,6 +41,7 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   this->get_parameter("dynamic_scan_topic", dynamic_scan_topic_);
   this->get_parameter("odom_frame", odom_frame_);
   this->get_parameter("base_frame", base_frame_);
+  this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("lidar_frame", lidar_frame_);
 
   base_frame_to_lidar_initialized_ = false;
@@ -125,10 +128,22 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
   // Here we transform it to the `odom` frame
   if (!base_frame_to_lidar_initialized_) {
     try {
-      auto tf_stamped = tf_buffer_->lookupTransform(
-        base_frame_, lidar_frame_, msg->header.stamp, rclcpp::Duration::from_seconds(0.5));
       tf2::Transform tf_base_frame_to_lidar;
-      tf2::fromMsg(tf_stamped.transform, tf_base_frame_to_lidar);
+      if (!robot_base_frame_.empty() && robot_base_frame_ != base_frame_) {
+        auto tf_b_g_msg = tf_buffer_->lookupTransform(
+          base_frame_, robot_base_frame_, msg->header.stamp, rclcpp::Duration::from_seconds(0.5));
+        auto tf_g_l_msg = tf_buffer_->lookupTransform(
+          robot_base_frame_, lidar_frame_, msg->header.stamp, rclcpp::Duration::from_seconds(0.5));
+        tf2::Transform tf_b_g;
+        tf2::Transform tf_g_l;
+        tf2::fromMsg(tf_b_g_msg.transform, tf_b_g);
+        tf2::fromMsg(tf_g_l_msg.transform, tf_g_l);
+        tf_base_frame_to_lidar = composeSpinImmuneBaseToLidar(tf_b_g, tf_g_l);
+      } else {
+        auto tf_stamped = tf_buffer_->lookupTransform(
+          base_frame_, lidar_frame_, msg->header.stamp, rclcpp::Duration::from_seconds(0.5));
+        tf2::fromMsg(tf_stamped.transform, tf_base_frame_to_lidar);
+      }
 
       // Capture point_lio's first lidar pose (= rot_init from gravity alignment).
       // Without this, when point_lio is gravity-aligned (gravity = [0,0,-9.81] in YAML),
@@ -140,6 +155,18 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
 
       tf_odom_to_lidar_odom_ = tf_base_frame_to_lidar * tf_lidar_init.inverse();
       base_frame_to_lidar_initialized_ = true;
+
+      const auto & orig = tf_base_frame_to_lidar.getOrigin();
+      double r = 0.0, p = 0.0, y = 0.0;
+      tf2::Matrix3x3(tf_base_frame_to_lidar.getRotation()).getRPY(r, p, y);
+      RCLCPP_INFO(
+        this->get_logger(),
+        "Initialized odom anchor (%s -> %s%s): t=(%.4f, %.4f, %.4f) rpy=(%.4f, %.4f, %.4f)",
+        base_frame_.c_str(), lidar_frame_.c_str(),
+        (!robot_base_frame_.empty() && robot_base_frame_ != base_frame_)
+          ? (" via spin-immune " + robot_base_frame_).c_str()
+          : "",
+        orig.x(), orig.y(), orig.z(), r, p, y);
     } catch (tf2::TransformException & ex) {
       RCLCPP_WARN(this->get_logger(), "TF lookup failed: %s Retrying...", ex.what());
       return;

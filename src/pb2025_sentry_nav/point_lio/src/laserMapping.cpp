@@ -195,6 +195,7 @@ void publish_init_map(
 
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI(500000, 1));
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
+point_lio_map::VoxelPcdAccumulator pcd_save_accumulator;
 
 void prune_old_pcd_snapshots()
 {
@@ -357,9 +358,9 @@ void publish_frame_world(
     // 2. noted that pcd save will influence the real-time performances
     if (pcd_save_en) {
       if (static_cloud) {
-        *pcl_wait_save += *static_cloud;
+        pcd_save_accumulator.append(*static_cloud, *pcl_wait_save);
       } else {
-        *pcl_wait_save += *feats_down_world;
+        pcd_save_accumulator.append(*feats_down_world, *pcl_wait_save);
       }
 
       static int scan_wait_num = 0;
@@ -493,6 +494,14 @@ int main(int argc, char ** argv)
   executor.add_node(nh);
 
   readParameters(nh);
+  pcd_save_accumulator.configure(pcd_save_acc_params);
+  if (pcd_save_en) {
+    RCLCPP_INFO(
+      LOGGER,
+      "PCD save enabled: voxel_leaf=%.3fm z=[%.2f, %.2f]m interval=%d max_files=%d max_pts=%zu",
+      pcd_save_acc_params.voxel_leaf_size, pcd_save_acc_params.min_z, pcd_save_acc_params.max_z,
+      pcd_save_interval, pcd_save_max_saved_files, pcd_save_acc_params.max_points);
+  }
   std::cout << "lidar_type: " << lidar_type << '\n';
   ivox_ = std::make_shared<IVoxType>(ivox_options_);
   dyn_voxel_filter.setParams(dyn_filter_params);
@@ -1657,8 +1666,10 @@ int main(int argc, char ** argv)
     string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
     pcl::PCDWriter pcd_writer;
     RCLCPP_INFO(
-      LOGGER, "Saving final 3D point cloud to %s (%zu points)", all_points_dir.c_str(),
-      pcl_wait_save->size());
+      LOGGER,
+      "Saving final 3D point cloud to %s (%zu points, in=%zu dedup_skip=%zu z_filt=%zu)",
+      all_points_dir.c_str(), pcl_wait_save->size(), pcd_save_accumulator.totalInputPoints(),
+      pcd_save_accumulator.totalDedupSkipped(), pcd_save_accumulator.totalZFiltered());
     int ret = pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
     if (ret == 0) {
       RCLCPP_INFO(LOGGER, "Saved final 3D point cloud: %s", all_points_dir.c_str());

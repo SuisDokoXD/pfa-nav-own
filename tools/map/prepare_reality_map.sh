@@ -75,11 +75,23 @@ resolve_pcd_file() {
 
     local candidate
     for candidate in "${candidates[@]}"; do
-        if [[ -f "$candidate" ]]; then
+        if [[ -f "$candidate" && -s "$candidate" ]]; then
             echo "$candidate"
             return
         fi
     done
+
+    # Fallback: newest periodic snapshot scans_*.pcd if point_lio was interrupted before final write
+    local latest_snap=""
+    if [[ -d "$POINT_LIO_PCD_DIR" ]]; then
+        latest_snap="$(find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name 'scans_*.pcd' -size +0c -printf '%T@ %p\n' 2>/dev/null \
+            | sort -nr | head -n 1 | cut -d' ' -f2-)"
+    fi
+    if [[ -n "$latest_snap" && -f "$latest_snap" ]]; then
+        log "WARNING: Final scans.pcd not found; falling back to latest periodic snapshot: $latest_snap" >&2
+        echo "$latest_snap"
+        return
+    fi
 
     die "No PCD file found. Pass --pcd /path/to/scans.pcd"
 }
@@ -210,6 +222,16 @@ validate_name "map name" "$MAP_NAME"
 MAP_YAML="$MAP_INPUT_DIR/$MAP_NAME.yaml"
 MAP_PGM="$MAP_INPUT_DIR/$MAP_NAME.pgm"
 PCD_SOURCE="$(resolve_pcd_file)"
+
+# Warn loudly if the 2D map YAML and 3D PCD timestamps differ by >10 minutes (catches stale PCD mix-ups!).
+if [[ -f "$MAP_YAML" && -f "$PCD_SOURCE" ]]; then
+    map_mtime="$(stat -c %Y "$MAP_YAML" 2>/dev/null || echo 0)"
+    pcd_mtime="$(stat -c %Y "$PCD_SOURCE" 2>/dev/null || echo 0)"
+    diff_sec=$(( map_mtime > pcd_mtime ? map_mtime - pcd_mtime : pcd_mtime - map_mtime ))
+    if (( diff_sec > 600 )); then
+        log "WARNING: Timestamp gap between $MAP_YAML and $PCD_SOURCE is $((diff_sec / 60)) min! Verify both came from the SAME SLAM session." >&2
+    fi
+fi
 
 DEST_YAML="$REALITY_MAP_DIR/$WORLD.yaml"
 DEST_PGM="$REALITY_MAP_DIR/$WORLD.pgm"

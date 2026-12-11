@@ -104,6 +104,9 @@ point_lio:
       pcd_save_en: False
       interval: -1
       max_saved_files: 20
+      voxel_leaf_size: 0.05                             # Online 5cm voxel dedup prevents 150-500MB raw PCD bloat during field SLAM
+      min_z: -1.5                                       # Strip spurious sub-floor reflections
+      max_z: 4.0                                        # Strip >4m stadium ceiling clutter while preserving arena walls/ramps/towers
 
     dynamic_filter:
       enable: True                                      # Layer 2: mapless 3D rolling free-space visibility dynamic robot filter
@@ -137,6 +140,7 @@ loam_interface:
     registered_scan_topic: "cloud_registered"
     odom_frame: "odom"
     base_frame: "base_footprint"
+    robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"
 
 sensor_scan_generation:
@@ -217,6 +221,10 @@ small_gicp_relocalization:
     max_iterations: 20
     global_leaf_size: 0.1
     registered_leaf_size: 0.10
+    global_map_min_z: -1.5
+    global_map_max_z: 3.8
+    source_min_rel_z: -1.2
+    source_max_rel_z: 3.0
     register_rate_hz: 4.0
     scan_window_sec: 0.50
     max_accumulated_points: 28000
@@ -227,6 +235,7 @@ small_gicp_relocalization:
     lift_settle_sec: 0.15
     use_isam2_smoother: True
     smoother_lag_sec: 5.0
+    smoother_init_max_trans_innovation_m: 1.80
     smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
     scan_topic: "registered_scan_static"
@@ -252,12 +261,13 @@ small_gicp_relocalization:
     base_frame: "base_footprint"
     robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"
-    old_lidar_pose: [0.1343, -0.1379, 0.1447, 0.0, 0.0, 0.0]
+    # Matches new_sentry_robot.sdf.xmacro zero-yaw base_footprint -> livox_horizontal_link (update if real mount changes)
+    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
     init_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   # [x, y, z, roll, pitch, yaw]
 
 prior_pcd_publisher:
   ros__parameters:
-    old_lidar_pose: [0.1343, -0.1379, 0.1447, 0.0, 0.0, 0.0]
+    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
 
 pointcloud_to_laserscan:
   ros__parameters:

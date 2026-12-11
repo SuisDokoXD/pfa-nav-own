@@ -72,6 +72,10 @@ private:
   int max_iterations_;
   float global_leaf_size_;
   float registered_leaf_size_;
+  double global_map_min_z_ = -100.0;
+  double global_map_max_z_ = 100.0;
+  double source_min_rel_z_ = -100.0;
+  double source_max_rel_z_ = 100.0;
   float max_dist_sq_;
   float warmup_max_dist_sq_;
   bool freeze_during_lift_;

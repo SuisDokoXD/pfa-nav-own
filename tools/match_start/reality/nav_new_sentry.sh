@@ -11,6 +11,7 @@ set -Eeuo pipefail
 # Usage:
 #   Prior-map match navigation (default): ./tools/match_start/reality/nav_new_sentry.sh
 #   Real-robot online SLAM mapping      : SLAM_MODE=True AUTO_SAVE_MAP=True ./tools/match_start/reality/nav_new_sentry.sh
+#                                         (auto-enables AUTO_SAVE_PCD=True unless explicitly overridden)
 #   Without C-board serial attached     : USE_GIMBAL_BRIDGE=False ./tools/match_start/reality/nav_new_sentry.sh
 #   Controller-integrated tunnel mode   : TUNNEL_MODE=controller ./tools/match_start/reality/nav_new_sentry.sh
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +24,10 @@ export TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
 export USE_GIMBAL_BRIDGE="${USE_GIMBAL_BRIDGE:-True}"
 export GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
 export USE_ROBOT_STATE_PUB="${USE_ROBOT_STATE_PUB:-True}"
-export AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-False}"
+if [[ "${SLAM_MODE,,}" == "true" ]]; then
+  export AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-True}"
+else
+  export AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-False}"
+fi
 
 exec "$SCRIPT_DIR/nav.sh" "$@"

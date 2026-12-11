@@ -132,6 +132,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("max_iterations", 20);
   this->declare_parameter("global_leaf_size", 0.25);
   this->declare_parameter("registered_leaf_size", 0.25);
+  this->declare_parameter("global_map_min_z", global_map_min_z_);
+  this->declare_parameter("global_map_max_z", global_map_max_z_);
+  this->declare_parameter("source_min_rel_z", source_min_rel_z_);
+  this->declare_parameter("source_max_rel_z", source_max_rel_z_);
   this->declare_parameter("max_dist_sq", 1.0);
   this->declare_parameter("warmup_max_dist_sq", 2.5);
   this->declare_parameter("freeze_during_lift", true);
@@ -179,6 +183,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter(
     "smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->declare_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
+  this->declare_parameter(
+    "smoother_init_max_trans_innovation_m", smoother_params_.init_max_trans_innovation_m);
+  this->declare_parameter(
+    "smoother_init_max_yaw_innovation_deg", smoother_params_.init_max_yaw_innovation_deg);
   this->declare_parameter("smoother_info_scale", smoother_params_.info_scale);
   this->declare_parameter(
     "smoother_degenerate_trans_eig_thresh", smoother_params_.degenerate_trans_eig_thresh);
@@ -214,12 +222,18 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "coarse_reloc_min_gicp_inlier_ratio", coarse_reloc_params_.min_gicp_inlier_ratio);
   this->declare_parameter(
     "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
+  this->declare_parameter(
+    "coarse_reloc_max_refined_xy_m", coarse_reloc_params_.max_refined_xy_from_seed_m);
 
   this->get_parameter("num_threads", num_threads_);
   this->get_parameter("num_neighbors", num_neighbors_);
   this->get_parameter("max_iterations", max_iterations_);
   this->get_parameter("global_leaf_size", global_leaf_size_);
   this->get_parameter("registered_leaf_size", registered_leaf_size_);
+  this->get_parameter("global_map_min_z", global_map_min_z_);
+  this->get_parameter("global_map_max_z", global_map_max_z_);
+  this->get_parameter("source_min_rel_z", source_min_rel_z_);
+  this->get_parameter("source_max_rel_z", source_max_rel_z_);
   this->get_parameter("max_dist_sq", max_dist_sq_);
   this->get_parameter("warmup_max_dist_sq", warmup_max_dist_sq_);
   this->get_parameter("freeze_during_lift", freeze_during_lift_);
@@ -266,6 +280,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "smoother_z_innov_max_mean_error", smoother_params_.z_innov_max_mean_error);
   this->get_parameter("smoother_max_yaw_innovation_deg", smoother_params_.max_yaw_innovation_deg);
   this->get_parameter("smoother_warmup_frames", smoother_params_.warmup_frames);
+  this->get_parameter(
+    "smoother_init_max_trans_innovation_m", smoother_params_.init_max_trans_innovation_m);
+  this->get_parameter(
+    "smoother_init_max_yaw_innovation_deg", smoother_params_.init_max_yaw_innovation_deg);
   this->get_parameter("smoother_info_scale", smoother_params_.info_scale);
   this->get_parameter(
     "smoother_degenerate_trans_eig_thresh", smoother_params_.degenerate_trans_eig_thresh);
@@ -298,6 +316,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "coarse_reloc_min_gicp_inlier_ratio", coarse_reloc_params_.min_gicp_inlier_ratio);
   this->get_parameter(
     "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
+  this->get_parameter(
+    "coarse_reloc_max_refined_xy_m", coarse_reloc_params_.max_refined_xy_from_seed_m);
 
   num_threads_ = std::max(1, num_threads_);
   dyn_filter_params_.num_threads = num_threads_;
@@ -422,14 +442,34 @@ void SmallGicpRelocalizationNode::loadGlobalMap(const std::string & file_name)
   } else {
     while (rclcpp::ok()) {
       try {
-        auto tf_stamped = tf_buffer_->lookupTransform(
-          base_frame_, lidar_frame_, this->now(), rclcpp::Duration::from_seconds(1.0));
-        pcd_to_base_frame = tf2::transformToEigen(tf_stamped.transform);
-        RCLCPP_INFO_STREAM(
-          this->get_logger(), "Using current TF "
-                                << base_frame_ << " <- " << lidar_frame_ << ": translation = "
-                                << pcd_to_base_frame.translation().transpose() << ", rpy = "
-                                << pcd_to_base_frame.rotation().eulerAngles(0, 1, 2).transpose());
+        if (!robot_base_frame_.empty() && robot_base_frame_ != base_frame_) {
+          // Strip revolute yaw rotation between spinning chassis (base_frame_) and turret
+          // (robot_base_frame_) so prior PCD alignment matches loam_interface's zero-yaw anchor.
+          auto tf_b_g = tf_buffer_->lookupTransform(
+            base_frame_, robot_base_frame_, this->now(), rclcpp::Duration::from_seconds(1.0));
+          auto tf_g_l = tf_buffer_->lookupTransform(
+            robot_base_frame_, lidar_frame_, this->now(), rclcpp::Duration::from_seconds(1.0));
+          const Eigen::Vector3d t_b_g(
+            tf_b_g.transform.translation.x, tf_b_g.transform.translation.y,
+            tf_b_g.transform.translation.z);
+          pcd_to_base_frame =
+            Eigen::Translation3d(t_b_g) * tf2::transformToEigen(tf_g_l.transform);
+          RCLCPP_INFO_STREAM(
+            this->get_logger(), "Using spin-immune TF "
+                                  << base_frame_ << " <- " << robot_base_frame_ << " <- "
+                                  << lidar_frame_ << ": translation = "
+                                  << pcd_to_base_frame.translation().transpose() << ", rpy = "
+                                  << pcd_to_base_frame.rotation().eulerAngles(0, 1, 2).transpose());
+        } else {
+          auto tf_stamped = tf_buffer_->lookupTransform(
+            base_frame_, lidar_frame_, this->now(), rclcpp::Duration::from_seconds(1.0));
+          pcd_to_base_frame = tf2::transformToEigen(tf_stamped.transform);
+          RCLCPP_INFO_STREAM(
+            this->get_logger(), "Using current TF "
+                                  << base_frame_ << " <- " << lidar_frame_ << ": translation = "
+                                  << pcd_to_base_frame.translation().transpose() << ", rpy = "
+                                  << pcd_to_base_frame.rotation().eulerAngles(0, 1, 2).transpose());
+        }
         break;
       } catch (tf2::TransformException & ex) {
         RCLCPP_WARN(this->get_logger(), "TF lookup failed: %s Retrying...", ex.what());
@@ -453,6 +493,33 @@ void SmallGicpRelocalizationNode::loadGlobalMap(const std::string & file_name)
   }
 
   transformPointCovarianceInPlace(*target_, pcd_to_base_frame);
+
+  // Optional map-frame Z crop (strips >3.8 m stadium roof/skybox bloat before covariance & KdTree)
+  if (
+    global_map_min_z_ < global_map_max_z_ &&
+    (global_map_min_z_ > -99.0 || global_map_max_z_ < 99.0))
+  {
+    const std::size_t before_z = target_->points.size();
+    std::size_t write_idx = 0;
+    for (std::size_t i = 0; i < before_z; ++i) {
+      const float z = target_->points[i].z;
+      if (z >= static_cast<float>(global_map_min_z_) && z <= static_cast<float>(global_map_max_z_))
+      {
+        if (write_idx != i) {
+          target_->points[write_idx] = target_->points[i];
+        }
+        ++write_idx;
+      }
+    }
+    if (write_idx >= 100U) {
+      target_->points.resize(write_idx);
+      target_->width = static_cast<std::uint32_t>(write_idx);
+      target_->height = 1;
+      RCLCPP_INFO(
+        this->get_logger(), "Cropped prior map Z in [%.2f, %.2f]m: %zu -> %zu pts",
+        global_map_min_z_, global_map_max_z_, before_z, write_idx);
+    }
+  }
   const auto t4 = std::chrono::steady_clock::now();
 
   small_gicp::estimate_covariances_omp(*target_, num_neighbors_, num_threads_);
@@ -668,6 +735,29 @@ void SmallGicpRelocalizationNode::performRegistration()
   }
 
   const auto t_reg0 = std::chrono::steady_clock::now();
+
+  // Optional gravity-aligned relative-Z crop on live scan batch to match global_map_min/max_z
+  // so stadium ceilings/skybox points never dilute inlier_ratio or waste GICP/KdTree cycles.
+  if (
+    has_odom && source_min_rel_z_ < source_max_rel_z_ &&
+    (source_min_rel_z_ > -99.0 || source_max_rel_z_ < 99.0))
+  {
+    const float z_lo = static_cast<float>(odom_body.translation().z() + source_min_rel_z_);
+    const float z_hi = static_cast<float>(odom_body.translation().z() + source_max_rel_z_);
+    auto filtered_batch = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    filtered_batch->points.reserve(batch->points.size());
+    for (const auto & pt : batch->points) {
+      if (pt.z >= z_lo && pt.z <= z_hi) {
+        filtered_batch->points.push_back(pt);
+      }
+    }
+    if (filtered_batch->points.size() >= 50U) {
+      filtered_batch->width = static_cast<std::uint32_t>(filtered_batch->points.size());
+      filtered_batch->height = 1;
+      filtered_batch->is_dense = true;
+      batch = std::move(filtered_batch);
+    }
+  }
 
   // Smoother mode: express source cloud in body-centered frame so GICP's 6x6 Hessian H
   // has zero lever-arm coupling to the distant odom origin and cleanly decouples tunnel axes.

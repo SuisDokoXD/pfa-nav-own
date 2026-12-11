@@ -175,6 +175,12 @@ if(BUILD_TESTING)
     include
     ${EIGEN3_INCLUDE_DIR}
   )
+  ament_add_gtest(test_voxel_pcd_accumulator
+    test/test_voxel_pcd_accumulator.cpp
+  )
+  target_include_directories(test_voxel_pcd_accumulator PRIVATE
+    include
+  )
 endif()
 
 ament_package()

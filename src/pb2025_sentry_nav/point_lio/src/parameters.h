@@ -25,6 +25,7 @@
 
 #include "IMU_Processing.h"
 #include "dynamic_voxel_filter.hpp"
+#include "point_lio/voxel_pcd_accumulator.hpp"
 #include "preprocess.h"
 
 // #define IVOX_NODE_TYPE_PHC
@@ -64,6 +65,7 @@ extern double acc_cov_input, gyr_cov_input, vel_cov;
 extern double gyr_cov_output, acc_cov_output, b_gyr_cov, b_acc_cov;
 extern double imu_meas_acc_cov, imu_meas_omg_cov;
 extern int lidar_type, pcd_save_interval, pcd_save_max_saved_files;
+extern point_lio_map::VoxelPcdAccumulatorParams pcd_save_acc_params;
 extern std::vector<double> gravity_init, gravity;
 extern bool runtime_pos_log, pcd_save_en, path_en;
 extern bool scan_pub_en, scan_body_pub_en, tf_send_en;

@@ -102,6 +102,9 @@ point_lio:
       interval: -1                                      # how many LiDAR frames saved in each pcd file;
                                                         # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
       max_saved_files: 20                               # keep only the latest N accumulated PCD snapshots (scans_N.pcd); <=0 disables pruning.
+      voxel_leaf_size: 0.05                             # Online 5cm voxel dedup keeps scans.pcd ~10MB instead of 150-500MB raw duplicates
+      min_z: -1.5                                       # Strip spurious sub-floor reflections
+      max_z: 4.0                                        # Strip >4m stadium roof/skybox clutter while keeping all arena walls/ramps/towers
 
     dynamic_filter:
       enable: True                                      # Layer 2: mapless 3D rolling free-space visibility dynamic robot filter
@@ -135,6 +138,7 @@ loam_interface:
     registered_scan_topic: "cloud_registered"
     odom_frame: "odom"
     base_frame: "base_footprint"
+    robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"
 
 sensor_scan_generation:
@@ -215,6 +219,10 @@ small_gicp_relocalization:
     max_iterations: 20
     global_leaf_size: 0.1
     registered_leaf_size: 0.10
+    global_map_min_z: -1.5
+    global_map_max_z: 3.8
+    source_min_rel_z: -1.2
+    source_max_rel_z: 3.0
     register_rate_hz: 4.0
     scan_window_sec: 0.50
     max_accumulated_points: 28000
@@ -225,6 +233,7 @@ small_gicp_relocalization:
     lift_settle_sec: 0.15
     use_isam2_smoother: True
     smoother_lag_sec: 5.0
+    smoother_init_max_trans_innovation_m: 1.80
     smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
     scan_topic: "registered_scan_static"
@@ -250,15 +259,16 @@ small_gicp_relocalization:
     base_frame: "base_footprint"
     robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"           # pi/6 0.523599 ，pi/3 1.047198
-    old_lidar_pose: [0.1343, -0.1379, 0.1447, 0.0, 0.0, 0.0]
-    # Current map->odom seed captured from the correctly positioned robot.
-    init_pose: [0.975, -1.624, -0.214, 0.0, 0.0, 0.005]   # [x, y, z, roll, pitch, yaw]
+    # Exact zero-yaw base_footprint -> livox_horizontal_link from new_sentry_robot.sdf.xmacro
+    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
+    # SLAM map origin = robot spawn pose; override via RViz 2D Pose Estimate if starting elsewhere.
+    init_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   # [x, y, z, roll, pitch, yaw]
     # The prior_pcd_file does not need to be specified since it going to be set by defaults in launch.
     # prior_pcd_file: ""
 
 prior_pcd_publisher:
   ros__parameters:
-    old_lidar_pose: [0.1343, -0.1379, 0.1447, 0.0, 0.0, 0.0]
+    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
 
 pointcloud_to_laserscan:
   ros__parameters:
