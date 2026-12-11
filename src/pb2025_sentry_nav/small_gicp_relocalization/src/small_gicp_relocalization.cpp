@@ -203,6 +203,18 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("dynamic_max_dynamic_ratio", dyn_filter_params_.max_dynamic_ratio);
   this->declare_parameter("dynamic_min_static_points", dyn_filter_params_.min_static_points);
 
+  // Kidnap recovery multi-yaw coarse relocalizer (0% normal CPU; fires only after persistent failure)
+  this->declare_parameter("enable_coarse_relocalization", enable_coarse_relocalization_);
+  this->declare_parameter("coarse_reloc_trigger_frames", coarse_reloc_trigger_frames_);
+  this->declare_parameter("coarse_reloc_cooldown_sec", coarse_reloc_cooldown_sec_);
+  this->declare_parameter("coarse_reloc_xy_radius_m", coarse_reloc_params_.xy_radius_m);
+  this->declare_parameter("coarse_reloc_xy_step_m", coarse_reloc_params_.xy_step_m);
+  this->declare_parameter("coarse_reloc_num_yaw_bins", coarse_reloc_params_.num_yaw_bins);
+  this->declare_parameter(
+    "coarse_reloc_min_gicp_inlier_ratio", coarse_reloc_params_.min_gicp_inlier_ratio);
+  this->declare_parameter(
+    "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
+
   this->get_parameter("num_threads", num_threads_);
   this->get_parameter("num_neighbors", num_neighbors_);
   this->get_parameter("max_iterations", max_iterations_);
@@ -276,9 +288,22 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("dynamic_max_dynamic_ratio", dyn_filter_params_.max_dynamic_ratio);
   this->get_parameter("dynamic_min_static_points", dyn_filter_params_.min_static_points);
 
+  this->get_parameter("enable_coarse_relocalization", enable_coarse_relocalization_);
+  this->get_parameter("coarse_reloc_trigger_frames", coarse_reloc_trigger_frames_);
+  this->get_parameter("coarse_reloc_cooldown_sec", coarse_reloc_cooldown_sec_);
+  this->get_parameter("coarse_reloc_xy_radius_m", coarse_reloc_params_.xy_radius_m);
+  this->get_parameter("coarse_reloc_xy_step_m", coarse_reloc_params_.xy_step_m);
+  this->get_parameter("coarse_reloc_num_yaw_bins", coarse_reloc_params_.num_yaw_bins);
+  this->get_parameter(
+    "coarse_reloc_min_gicp_inlier_ratio", coarse_reloc_params_.min_gicp_inlier_ratio);
+  this->get_parameter(
+    "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
+
   num_threads_ = std::max(1, num_threads_);
   dyn_filter_params_.num_threads = num_threads_;
   dyn_filter_.setParams(dyn_filter_params_);
+  coarse_reloc_params_.num_threads = num_threads_;
+  coarse_relocalizer_.setParams(coarse_reloc_params_);
 
   // [x, y, z, roll, pitch, yaw] - init_pose parameters
   if (!init_pose_.empty() && init_pose_.size() >= 6) {
@@ -658,6 +683,8 @@ void SmallGicpRelocalizationNode::performRegistration()
 
     if (do_reset || !smoother_->isInitialized()) {
       smoother_->reset(seed_map_to_odom, odom_body, odom_stamp_sec);
+      coarse_anchor_map_body_ = seed_map_to_odom * odom_body;
+      has_coarse_anchor_ = true;
     }
 
     const Eigen::Isometry3d pred_map_body = smoother_->predictMapBody(odom_body);
@@ -753,12 +780,81 @@ void SmallGicpRelocalizationNode::performRegistration()
     const auto step = smoother_->update(odom_stamp_sec, odom_body, meas, is_tilted, crossed_lift);
     const auto t_sm1 = std::chrono::steady_clock::now();
 
+    const bool poor_fit =
+      !step.priorAccepted() ||
+      (meas.inlier_ratio < coarse_trigger_inlier_ratio_) ||
+      (meas.mean_error > coarse_trigger_mean_error_);
+    reg_consec_poor_fit_ = poor_fit ? (reg_consec_poor_fit_ + 1) : 0;
+    if (!poor_fit) {
+      coarse_anchor_map_body_ = step.T_map_body_opt;
+      has_coarse_anchor_ = true;
+    }
+    // Keep registration at full rate while fit is degraded so kidnap recovery triggers within ~1.25s.
+    last_reg_converged_ = step.priorAccepted() && !poor_fit;
+
+    Eigen::Isometry3d final_map_to_odom = step.T_map_odom_opt;
+    bool coarse_recovered = false;
+    const double now_wall_sec =
+      std::chrono::duration<double>(t_sm1.time_since_epoch()).count();
+    if (
+      enable_coarse_relocalization_ &&
+      reg_consec_poor_fit_ >= static_cast<std::size_t>(std::max(2, coarse_reloc_trigger_frames_)) &&
+      (now_wall_sec - last_coarse_reloc_wall_sec_) >= std::max(0.5, coarse_reloc_cooldown_sec_))
+    {
+      last_coarse_reloc_wall_sec_ = now_wall_sec;
+      ++coarse_reloc_attempts_;
+      auto cres =
+        coarse_relocalizer_.relocalize(*target_, *target_tree_, *source_, pred_map_body);
+      // If a bogus intermediate GICP jump dragged pred_map_body away from the pre-fault /
+      // initialpose anchor, retry coarse search around coarse_anchor_map_body_ immediately.
+      if (
+        !cres.accepted() && has_coarse_anchor_ &&
+        (coarse_anchor_map_body_.translation() - pred_map_body.translation()).head<2>().norm() > 0.6)
+      {
+        const auto cres_anchor = coarse_relocalizer_.relocalize(
+          *target_, *target_tree_, *source_, coarse_anchor_map_body_);
+        if (cres_anchor.accepted()) {
+          cres = cres_anchor;
+        }
+      }
+      if (cres.accepted()) {
+        ++coarse_reloc_successes_;
+        final_map_to_odom = cres.T_map_body * odom_body.inverse();
+        smoother_->reset(final_map_to_odom, odom_body, odom_stamp_sec);
+        reg_consec_not_converged_ = 0;
+        reg_consec_poor_fit_ = 0;
+        last_reg_converged_ = true;
+        coarse_recovered = true;
+        RCLCPP_WARN(
+          this->get_logger(),
+          "[SGR_COARSE] Kidnap recovered in %.1fms (hyps=%zu ref=%zu): "
+          "gicp(inl=%.2f,err=%.3f) euc(inl=%.2f,d=%.3fm) -> map_body=(%.2f,%.2f,%.2f)",
+          cres.elapsed_ms, cres.hypotheses_evaluated, cres.refined_evaluated,
+          cres.gicp_inlier_ratio, cres.gicp_mean_error,
+          cres.euclid_inlier_ratio, cres.euclid_mean_dist_m,
+          cres.T_map_body.translation().x(), cres.T_map_body.translation().y(),
+          cres.T_map_body.translation().z());
+      } else {
+        RCLCPP_WARN(
+          this->get_logger(),
+          "[SGR_COARSE] Relocalization %s in %.1fms (hyps=%zu ref=%zu): "
+          "gicp(inl=%.2f,err=%.3f) euc(inl=%.2f,d=%.3fm)",
+          coarseRelocStatusToString(cres.status), cres.elapsed_ms,
+          cres.hypotheses_evaluated, cres.refined_evaluated,
+          cres.gicp_inlier_ratio, cres.gicp_mean_error,
+          cres.euclid_inlier_ratio, cres.euclid_mean_dist_m);
+      }
+    }
+
     {
       std::lock_guard<std::mutex> rlock(result_mtx_);
       // Preserve any /initialpose reset that arrived while align() was running
       if (!smoother_reset_pending_) {
-        result_t_ = previous_result_t_ = step.T_map_odom_opt;
+        result_t_ = previous_result_t_ = final_map_to_odom;
       }
+    }
+    if (coarse_recovered) {
+      publishTransform();
     }
 
     const double reg_ms = std::chrono::duration<double, std::milli>(t_reg1 - t_reg0).count();
@@ -988,11 +1084,12 @@ void SmallGicpRelocalizationNode::publishDiagnostics()
   RCLCPP_INFO(
     this->get_logger(),
     "[SGR_DIAG] mode=%s regs=%zu acc=%zu odom_only=%zu degen=%zu "
-    "rej(inl=%zu,err=%zu,innov=%zu) drop_lift=%zu avg_reg=%.2fms avg_smooth=%.2fms "
+    "rej(inl=%zu,err=%zu,innov=%zu) drop_lift=%zu coarse=%zu/%zu avg_reg=%.2fms avg_smooth=%.2fms "
     "dyn(en=%d,runs=%zu,avg_pts=%.1f,avg_pct=%.1f%%,fb=%zu,avg=%.2fms) "
     "last(inl=%.2f,err=%.3f,lmin=%.0f,lmax=%.0f)",
     use_isam2_smoother_ ? "isam2" : "stateless", reg_total_, reg_accepted_, reg_odom_only_,
-    reg_degen_steps_, reg_rej_inlier_, reg_rej_error_, reg_rej_innov_, dropped_lift_scans_, avg_reg,
+    reg_degen_steps_, reg_rej_inlier_, reg_rej_error_, reg_rej_innov_, dropped_lift_scans_,
+    coarse_reloc_successes_, coarse_reloc_attempts_, avg_reg,
     avg_sm, dyn_filter_params_.enable ? 1 : 0, dyn_filter_runs_, avg_dyn_pts, avg_dyn_pct,
     dyn_fallback_count_, avg_dyn_ms, last_inlier_ratio_, last_mean_error_, last_lambda_min_t_,
     last_lambda_max_t_);
@@ -1030,6 +1127,9 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
       previous_result_t_ = result_t_ = map_to_odom;
       smoother_reset_pending_ = true;
     }
+    reg_consec_not_converged_ = 0;
+    reg_consec_poor_fit_ = 0;
+    last_coarse_reloc_wall_sec_ = -1e9;
     {
       std::lock_guard<std::mutex> dlock(data_mtx_);
       scan_window_.clear();

@@ -170,6 +170,24 @@ if(BUILD_TESTING)
     ${PCL_LIBRARIES}
   )
 
+  ament_add_gtest(test_coarse_relocalizer
+    test/test_coarse_relocalizer.cpp
+  )
+  target_include_directories(test_coarse_relocalizer PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${PCL_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_coarse_relocalizer
+    small_gicp::small_gicp
+    OpenMP::OpenMP_CXX
+    ${PCL_LIBRARIES}
+  )
+  if(PFA_AVX2_FLAGS)
+    target_compile_options(test_coarse_relocalizer PRIVATE ${PFA_AVX2_FLAGS})
+    target_compile_definitions(test_coarse_relocalizer PRIVATE
+      EIGEN_MAX_ALIGN_BYTES=16 EIGEN_MAX_STATIC_ALIGN_BYTES=16 EIGEN_MALLOC_ALREADY_ALIGNED=1)
+  endif()
+
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
   find_package(ament_lint_auto REQUIRED)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE

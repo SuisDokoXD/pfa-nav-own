@@ -21,6 +21,7 @@
 
 #include "li_initialization.h"
 #include "point_lio/imu_odom_predictor.hpp"
+#include "point_lio/lio_health_watchdog.hpp"
 
 using namespace std;
 
@@ -38,6 +39,7 @@ bool init_map = false, flg_first_scan = true;
 double match_time = 0, solve_time = 0, propag_time = 0, update_time = 0;
 
 bool flg_reset = false, flg_exit = false;
+point_lio::LioHealthWatchdog lio_health_watchdog;
 
 //surf feature in map
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
@@ -697,14 +699,15 @@ int main(int argc, char ** argv)
         imu_odom_predictor.reset();
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
-          // state_in = kf_input.get_x();
           state_in = state_input();
+          kf_input.change_x(state_in);
           kf_input.change_P(P_init);
         } else {
-          // state_out = kf_output.get_x();
           state_out = state_output();
+          kf_output.change_x(state_out);
           kf_output.change_P(P_init_output);
         }
+        lio_health_watchdog.reset();
         flg_first_scan = true;
         is_first_frame = true;
         flg_reset = false;
@@ -1452,6 +1455,46 @@ int main(int argc, char ** argv)
         }
       }
 
+      /******* T3.2 Point-LIO divergence health watchdog (block dirty/NaN publish + EKF reset) *******/
+      {
+        const Eigen::Vector3d cur_pos = use_imu_as_input
+          ? Eigen::Vector3d(kf_input.x_.pos(0), kf_input.x_.pos(1), kf_input.x_.pos(2))
+          : Eigen::Vector3d(kf_output.x_.pos(0), kf_output.x_.pos(1), kf_output.x_.pos(2));
+        const Eigen::Matrix3d cur_rot = use_imu_as_input
+          ? Eigen::Quaterniond(kf_input.x_.rot).toRotationMatrix()
+          : Eigen::Quaterniond(kf_output.x_.rot).toRotationMatrix();
+        const Eigen::Vector3d cur_vel = use_imu_as_input
+          ? Eigen::Vector3d(kf_input.x_.vel(0), kf_input.x_.vel(1), kf_input.x_.vel(2))
+          : Eigen::Vector3d(kf_output.x_.vel(0), kf_output.x_.vel(1), kf_output.x_.vel(2));
+        bool wd_lifting = false;
+        {
+          const double now_s = nh->now().seconds();
+          std::lock_guard<std::mutex> lk(lifter_mtx);
+          wd_lifting = !lifter_transformable ||
+                       (lift_settled_since_sec >= 0.0 &&
+                        (now_s - lift_settled_since_sec) < 0.35);
+        }
+        const double wd_wall_s = std::chrono::duration<double>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto wd_dec = lio_health_watchdog.evaluateFrame(
+          lidar_end_time, cur_pos, cur_rot, cur_vel, wd_lifting, wd_wall_s);
+        if (!wd_dec.allow_publish) {
+          RCLCPP_ERROR_THROTTLE(
+            LOGGER, *nh->get_clock(), 1000,
+            "[PLIO_WATCHDOG] Blocked dirty LIO frame (%s): jump=%.2fm dz=%.2fm spd=%.2fm/s "
+            "consec=%zu reset=%s",
+            point_lio::lioHealthFaultToString(wd_dec.fault), wd_dec.pos_jump_m, wd_dec.z_jump_m,
+            wd_dec.speed_m_s, lio_health_watchdog.consecutiveFaults(),
+            wd_dec.request_ekf_reset ? "YES" : "no");
+          if (wd_dec.request_ekf_reset) {
+            flg_reset = true;
+            imu_odom_predictor.reset();
+          }
+          rate.sleep();
+          continue;
+        }
+      }
+
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
         publish_odometry(pub_odom_aft_mapped, tf_broadcaster);
@@ -1592,6 +1635,16 @@ int main(int argc, char ** argv)
           }
         }
         dump_lio_state_to_log(fp);
+      }
+    } else {
+      double gap_sec = 0.0;
+      const double now_wall_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (lio_health_watchdog.isSensorGapExceeded(now_wall_s, &gap_sec)) {
+        RCLCPP_WARN_THROTTLE(
+          LOGGER, *nh->get_clock(), 2000,
+          "[PLIO_WATCHDOG] No LiDAR scan synchronized for %.2fs (> %.2fs)",
+          gap_sec, lio_health_watchdog.params().max_sensor_gap_sec);
       }
     }
     rate.sleep();

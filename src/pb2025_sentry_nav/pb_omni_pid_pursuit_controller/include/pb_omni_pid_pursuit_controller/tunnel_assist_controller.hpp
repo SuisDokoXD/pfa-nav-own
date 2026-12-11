@@ -131,7 +131,7 @@ struct TunnelAssistConfig
   double back_out_speed = 0.45;
   bool enable_blocked_back_out = true;
   bool enable_blocked_tunnel_detour = true;
-  double blocked_tunnel_ttl_sec = 12.0;
+  double blocked_tunnel_ttl_sec = 20.0;
 };
 
 struct TunnelStepOutput
@@ -345,6 +345,7 @@ private:
   int ahead_confirm_ticks_ = 0;
   int reversal_ticks_ = 0;
   bool plan_reversal_triggered_ = false;
+  bool reversal_was_goal_change_ = false;
   bool has_locked_goal_ = false;
   tunnel_align::Point2D locked_goal_odom_{0.0, 0.0};
   int turn_away_ticks_ = 0;

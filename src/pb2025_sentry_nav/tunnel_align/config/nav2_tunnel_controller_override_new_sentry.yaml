@@ -139,7 +139,7 @@ controller_server:
         back_out_speed: 0.45
         enable_blocked_back_out: true
         enable_blocked_tunnel_detour: true
-        blocked_tunnel_ttl_sec: 12.0
+        blocked_tunnel_ttl_sec: 20.0
         # Parallel-wall corridor estimator sized for 0.795 m RMUC tunnels
         roi_min_x: -0.7
         roi_max_x: 3.5

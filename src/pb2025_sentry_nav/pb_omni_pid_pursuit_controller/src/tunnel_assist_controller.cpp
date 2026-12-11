@@ -328,7 +328,7 @@ void TunnelAssistController::loadParameters(
   cfg_.enable_blocked_back_out = declareAndGetParam(node, p("enable_blocked_back_out"), true);
   cfg_.enable_blocked_tunnel_detour =
     declareAndGetParam(node, p("enable_blocked_tunnel_detour"), true);
-  cfg_.blocked_tunnel_ttl_sec = declareAndGetParam(node, p("blocked_tunnel_ttl_sec"), 12.0);
+  cfg_.blocked_tunnel_ttl_sec = declareAndGetParam(node, p("blocked_tunnel_ttl_sec"), 20.0);
 
   // Corridor estimator params (matched to tunnel_align_params_new_sentry.yaml)
   auto & e = cfg_.estimator;
@@ -882,6 +882,7 @@ void TunnelAssistController::setStateLocked(
   } else if (next == TunnelState::CORRIDOR_BACK_OUT) {
     back_clear_dist_ = 0.0;
     has_last_back_odom_ = false;
+    lifter_commanded_lower_ = false;
     ramp_surge_state_ = 0;
     bottom_unstick_surge_ = false;
     front_blocked_active_ = false;
@@ -975,6 +976,7 @@ void TunnelAssistController::onNewGlobalPlan(const nav_msgs::msg::Path & path)
     }
     if (rev.reversed) {
       plan_reversal_triggered_ = true;
+      reversal_was_goal_change_ = rev.goal_changed;
       RCLCPP_INFO(
         logger_,
         "TunnelAssistController: mid-tunnel plan reversal confirmed (goal_changed=%s dot=%.2f ticks=%d)",
@@ -987,6 +989,7 @@ void TunnelAssistController::onNewGlobalPlan(const nav_msgs::msg::Path & path)
     turn_away_ticks_ = rev.reversal_ticks;
     if (rev.reversed) {
       plan_reversal_triggered_ = true;
+      reversal_was_goal_change_ = rev.goal_changed;
     }
     if (rev.goal_changed) {
       locked_goal_odom_ = rev.goal_odom;
@@ -1406,6 +1409,12 @@ void TunnelAssistController::stepEntryGateLocked(
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
   if (plan_reversal_triggered_) {
+    // Same-goal reversal means the global planner detected a blockage inside/past this tunnel
+    // and rerouted around it; latch a virtual blocked-tunnel plug so SmacPlanner2D does not
+    // oscillate back into the doorway once the robot backs behind a wall and loses LiDAR LOS.
+    if (!reversal_was_goal_change_) {
+      recordBlockedTunnelLocked(doorway_center_odom_, locked_axis_rad_, now_t);
+    }
     if (overhead_at_robot || est.spin_zone_blocked) {
       back_out_start_odom_ = pose.pos;
       setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "plan reversed at entry gate");
@@ -1604,6 +1613,9 @@ void TunnelAssistController::stepCorridorTraverseLocked(
 
   // Mid-tunnel dynamic goal change / confirmed plan reversal -> smooth centered BACK_OUT!
   if (plan_reversal_triggered_) {
+    if (!reversal_was_goal_change_) {
+      recordBlockedTunnelLocked(doorway_center_odom_, locked_axis_rad_, now_t);
+    }
     back_out_start_odom_ = pose.pos;
     setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "dynamic replan reversal");
     stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
@@ -2099,6 +2111,41 @@ void TunnelAssistController::stepCorridorBackOutLocked(
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
   const bool clear_for_restore = !overhead_now && !est.spin_zone_blocked;
+
+  // Safety guard: if a dynamic replan reversal happened right after mid-traverse raise to TOP,
+  // NEVER reverse a raised turret back under the low overhead beam behind us — re-lower to
+  // BOTTOM first before backing out!
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool beam_behind =
+    cfg_.enable_lifter_control &&
+    perception_.hasLowClearanceAlongAxis(pose.pos, back_heading, -0.25, 0.95, 0.24, 1);
+  if (cfg_.enable_lifter_control && lifter.valid && (beam_behind || overhead_now)) {
+    if (lifter.pos == 0) {
+      if (!lifter_commanded_lower_) {
+        publishLifterCmd(1U);
+        target_lower_pos_ = 1U;
+        lifter_commanded_lower_ = true;
+        lifter_cmd_time_ = now_t;
+        RCLCPP_WARN(
+          logger_,
+          "CORRIDOR_BACK_OUT: low beam behind while at TOP -> re-lowering to BOTTOM before backing out!");
+      }
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("back_out_lowering");
+      return;
+    }
+    if (!lifter.stationary && (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec) {
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("back_out_lifter_wait");
+      return;
+    }
+  }
 
   if (has_last_back_odom_) {
     const double step_d = std::hypot(pose.pos.x - last_back_odom_.x, pose.pos.y - last_back_odom_.y);

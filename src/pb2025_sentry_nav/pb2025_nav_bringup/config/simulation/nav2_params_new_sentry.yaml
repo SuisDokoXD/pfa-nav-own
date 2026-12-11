@@ -240,6 +240,9 @@ small_gicp_relocalization:
     dynamic_ground_protect_z_m: 0.12
     dynamic_max_dynamic_ratio: 0.45
     dynamic_min_static_points: 120
+    enable_coarse_relocalization: True
+    coarse_reloc_trigger_frames: 5
+    coarse_reloc_cooldown_sec: 3.0
     map_frame: "map"
     odom_frame: "odom"
     odom_topic: "lidar_odometry"

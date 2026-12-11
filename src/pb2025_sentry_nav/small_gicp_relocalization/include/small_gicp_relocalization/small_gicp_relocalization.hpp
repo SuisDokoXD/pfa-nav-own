@@ -32,6 +32,7 @@
 #include "small_gicp/pcl/pcl_point.hpp"
 #include "small_gicp/registration/reduction_omp.hpp"
 #include "small_gicp/registration/registration.hpp"
+#include "small_gicp_relocalization/coarse_relocalizer.hpp"
 #include "small_gicp_relocalization/localization_smoother.hpp"
 #include "small_gicp_relocalization/prior_map_dynamic_filter.hpp"
 #include "small_gicp_relocalization/registration_throttle.hpp"
@@ -126,6 +127,19 @@ private:
   std::unique_ptr<LocalizationSmoother> smoother_;
   PriorMapDynamicFilterParams dyn_filter_params_;
   PriorMapDynamicFilter dyn_filter_;
+  bool enable_coarse_relocalization_ = true;
+  int coarse_reloc_trigger_frames_ = 5;
+  double coarse_reloc_cooldown_sec_ = 3.0;
+  double coarse_trigger_inlier_ratio_ = 0.78;
+  double coarse_trigger_mean_error_ = 0.36;
+  CoarseRelocalizerParams coarse_reloc_params_;
+  CoarseRelocalizer coarse_relocalizer_;
+  std::size_t reg_consec_poor_fit_ = 0;
+  double last_coarse_reloc_wall_sec_ = -1e9;
+  std::size_t coarse_reloc_attempts_ = 0;
+  std::size_t coarse_reloc_successes_ = 0;
+  bool has_coarse_anchor_ = false;
+  Eigen::Isometry3d coarse_anchor_map_body_ = Eigen::Isometry3d::Identity();
 
   pcl::PointCloud<pcl::PointXYZ>::Ptr accumulated_cloud_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr target_;

@@ -168,6 +168,13 @@ if(BUILD_TESTING)
     include
     ${EIGEN3_INCLUDE_DIR}
   )
+  ament_add_gtest(test_lio_health_watchdog
+    test/test_lio_health_watchdog.cpp
+  )
+  target_include_directories(test_lio_health_watchdog PRIVATE
+    include
+    ${EIGEN3_INCLUDE_DIR}
+  )
 endif()
 
 ament_package()
