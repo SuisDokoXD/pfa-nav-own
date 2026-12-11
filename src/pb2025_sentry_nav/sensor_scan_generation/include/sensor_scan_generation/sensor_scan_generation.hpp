@@ -15,6 +15,7 @@
 #ifndef SENSOR_SCAN_GENERATION__SENSOR_SCAN_GENERATION_HPP_
 #define SENSOR_SCAN_GENERATION__SENSOR_SCAN_GENERATION_HPP_
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,10 +37,13 @@ public:
 
 private:
   void odometryHandler(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void fastOdometryHandler(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void processOdometry(const nav_msgs::msg::Odometry::ConstSharedPtr & msg, bool is_fast);
   void laserCloudHandler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
 
   tf2::Transform getTransform(
-    const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time);
+    const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
+    bool fast_nonblocking = false);
 
   void publishTransform(
     const tf2::Transform & transform, const std::string & parent_frame,
@@ -55,6 +59,7 @@ private:
   std::string lidar_frame_;
   std::string base_frame_;
   std::string robot_base_frame_;
+  std::string fast_odom_topic_;
   bool force_2d_mode_;
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> br_;
@@ -65,6 +70,7 @@ private:
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
 
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr fast_odometry_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr laser_cloud_sub_;
 
   tf2::Transform tf_lidar_to_robot_base_;
@@ -72,10 +78,15 @@ private:
   std::mutex odom_mtx_;
   bool has_latest_odom_{false};
   tf2::Transform latest_tf_odom_to_lidar_{tf2::Transform::getIdentity()};
+  bool has_fast_odom_{false};
+  std::chrono::steady_clock::time_point last_fast_odom_steady_;
 
   bool has_prev_odom_{false};
   tf2::Transform prev_odom_tf_{tf2::Transform::getIdentity()};
   rclcpp::Time prev_odom_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_filt_twist_{false};
+  tf2::Vector3 filt_body_lin_vel_{0.0, 0.0, 0.0};
+  tf2::Vector3 filt_body_ang_vel_{0.0, 0.0, 0.0};
 };
 
 }  // namespace sensor_scan_generation

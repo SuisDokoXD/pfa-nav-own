@@ -161,6 +161,13 @@ if(BUILD_TESTING)
     include
     ${EIGEN3_INCLUDE_DIR}
   )
+  ament_add_gtest(test_imu_odom_predictor
+    test/test_imu_odom_predictor.cpp
+  )
+  target_include_directories(test_imu_odom_predictor PRIVATE
+    include
+    ${EIGEN3_INCLUDE_DIR}
+  )
 endif()
 
 ament_package()

@@ -20,6 +20,7 @@
 
 
 #include "li_initialization.h"
+#include "point_lio/imu_odom_predictor.hpp"
 
 using namespace std;
 
@@ -564,8 +565,7 @@ int main(int argc, char ** argv)
       lid_topic, rclcpp::SensorDataQoS(),
       [](const sensor_msgs::msg::PointCloud2::SharedPtr msg) { standard_pcl_cbk(msg); });
   }
-  auto sub_imu =
-    nh->create_subscription<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS(), imu_cbk);
+  // IMU subscription is attached below with sub_imu_fast (feeds imu_cbk + 50 Hz predictor).
   auto pub_laser_cloud_full_res =
     nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered", 20);
   auto pub_laser_cloud_static =
@@ -614,6 +614,62 @@ int main(int argc, char ** argv)
   auto pub_laser_cloud_map = nh->create_publisher<sensor_msgs::msg::PointCloud2>("Laser_map", 20);
   auto pub_odom_aft_mapped =
     nh->create_publisher<nav_msgs::msg::Odometry>("aft_mapped_to_init", 20);
+  auto pub_odom_fast =
+    nh->create_publisher<nav_msgs::msg::Odometry>("aft_mapped_fast", 10);
+  point_lio_fast::ImuOdomPredictorParams fast_odom_params;
+  fast_odom_params.rate_hz = fast_odom_rate_hz;
+  point_lio_fast::ImuOdomPredictor imu_odom_predictor(fast_odom_params);
+  auto publish_fast_odom_if_due = [&](bool force) {
+    if (!fast_odom_enable || !pub_odom_fast || pub_odom_fast->get_subscription_count() == 0) {
+      return;
+    }
+    if (!imu_odom_predictor.hasAnchor()) {
+      return;
+    }
+    if (!force && !imu_odom_predictor.shouldPublish()) {
+      return;
+    }
+    const auto & st = imu_odom_predictor.state();
+    auto msg = std::make_unique<nav_msgs::msg::Odometry>();
+    msg->header.frame_id = "camera_init";
+    msg->child_frame_id = "body";
+    msg->header.stamp = get_ros_time(st.stamp_sec);
+    msg->pose.pose.position.x = st.pos.x();
+    msg->pose.pose.position.y = st.pos.y();
+    msg->pose.pose.position.z = st.pos.z();
+    msg->pose.pose.orientation.x = st.rot.x();
+    msg->pose.pose.orientation.y = st.rot.y();
+    msg->pose.pose.orientation.z = st.rot.z();
+    msg->pose.pose.orientation.w = st.rot.w();
+    msg->twist.twist.linear.x = st.vel_body.x();
+    msg->twist.twist.linear.y = st.vel_body.y();
+    msg->twist.twist.linear.z = st.vel_body.z();
+    msg->twist.twist.angular.x = st.omega_body.x();
+    msg->twist.twist.angular.y = st.omega_body.y();
+    msg->twist.twist.angular.z = st.omega_body.z();
+    pub_odom_fast->publish(std::move(msg));
+    imu_odom_predictor.markPublished();
+  };
+  auto sub_imu_fast = nh->create_subscription<sensor_msgs::msg::Imu>(
+    imu_topic, rclcpp::SensorDataQoS(),
+    [&](const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in) {
+      imu_cbk(msg_in);
+      if (!fast_odom_enable) {
+        return;
+      }
+      const double t_imu =
+        get_time_sec(msg_in->header.stamp) - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar;
+      const double acc_scale = (acc_norm > 1e-6) ? (G_m_s2 / acc_norm) : 1.0;
+      const Eigen::Vector3d gyro(
+        msg_in->angular_velocity.x, msg_in->angular_velocity.y, msg_in->angular_velocity.z);
+      const Eigen::Vector3d acc(
+        msg_in->linear_acceleration.x * acc_scale, msg_in->linear_acceleration.y * acc_scale,
+        msg_in->linear_acceleration.z * acc_scale);
+      if (imu_odom_predictor.pushAndIntegrateImu(t_imu, gyro, acc)) {
+        publish_fast_odom_if_due(false);
+      }
+    });
+  (void)sub_imu_fast;
   auto pub_path = nh->create_publisher<nav_msgs::msg::Path>("path", 20);
   // 重力参数一致性自检：只发布诊断，不修改任何参数或滤波器状态（阶段2）。
   auto pub_gravity_diag =
@@ -638,6 +694,7 @@ int main(int argc, char ** argv)
       if (flg_reset) {
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
         p_imu->Reset();
+        imu_odom_predictor.reset();
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
           // state_in = kf_input.get_x();
@@ -1398,6 +1455,24 @@ int main(int argc, char ** argv)
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
         publish_odometry(pub_odom_aft_mapped, tf_broadcaster);
+      }
+      if (fast_odom_enable) {
+        auto update_fast_anchor = [&](const auto & kf) {
+          imu_odom_predictor.resetAnchorAndReplay(
+            lidar_end_time,
+            Eigen::Vector3d(kf.x_.pos(0), kf.x_.pos(1), kf.x_.pos(2)),
+            Eigen::Quaterniond(kf.x_.rot).toRotationMatrix(),
+            Eigen::Vector3d(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2)),
+            Eigen::Vector3d(kf.x_.bg(0), kf.x_.bg(1), kf.x_.bg(2)),
+            Eigen::Vector3d(kf.x_.ba(0), kf.x_.ba(1), kf.x_.ba(2)),
+            Eigen::Vector3d(kf.x_.gravity(0), kf.x_.gravity(1), kf.x_.gravity(2)));
+        };
+        if (use_imu_as_input) {
+          update_fast_anchor(kf_input);
+        } else {
+          update_fast_anchor(kf_output);
+        }
+        publish_fast_odom_if_due(true);
       }
 
       /*** classify dynamic objects & update 3D free-space visibility BEFORE MapIncremental ***/

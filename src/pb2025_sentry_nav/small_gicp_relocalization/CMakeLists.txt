@@ -159,6 +159,17 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
 
+  ament_add_gtest(test_scan_window_buffer
+    test/test_scan_window_buffer.cpp
+  )
+  target_include_directories(test_scan_window_buffer PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${PCL_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_scan_window_buffer
+    ${PCL_LIBRARIES}
+  )
+
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
   find_package(ament_lint_auto REQUIRED)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE

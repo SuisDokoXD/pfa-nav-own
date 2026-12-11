@@ -38,22 +38,29 @@ private:
   void dynamicPointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
 
   void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void fastOdometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void publishTransformedOdometry(
+    const nav_msgs::msg::Odometry & msg,
+    const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr & pub);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr static_pcd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr dynamic_pcd_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr fast_odom_sub_;
 
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr static_pcd_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dynamic_pcd_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr fast_odom_pub_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
   std::string state_estimation_topic_;
+  std::string fast_state_estimation_topic_;
   std::string registered_scan_topic_;
   std::string static_scan_topic_;
   std::string dynamic_scan_topic_;

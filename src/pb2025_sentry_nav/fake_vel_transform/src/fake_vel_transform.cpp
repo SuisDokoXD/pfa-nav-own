@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "fake_vel_transform/spin_phase_compensation.hpp"
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -44,6 +45,8 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->declare_parameter<std::string>("align_wz_topic", "cmd_align_wz");
   this->declare_parameter<float>("init_spin_speed", 0.0);
   this->declare_parameter<double>("override_timeout_sec", 0.5);
+  this->declare_parameter<double>("spin_latency_lead_sec", 0.0);
+  this->declare_parameter<bool>("publish_cmd_vel_on_receive", true);
 
   this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("fake_robot_base_frame", fake_robot_base_frame_);
@@ -58,6 +61,8 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->get_parameter("align_wz_topic", align_wz_topic_);
   this->get_parameter("init_spin_speed", spin_speed_);
   this->get_parameter("override_timeout_sec", override_timeout_sec_);
+  this->get_parameter("spin_latency_lead_sec", spin_latency_lead_sec_);
+  this->get_parameter("publish_cmd_vel_on_receive", publish_cmd_vel_on_receive_);
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
@@ -166,20 +171,31 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
   has_odom_ = true;
   current_robot_base_angle_ = tf2::getYaw(msg->pose.pose.orientation);
-  current_robot_base_wz_ = std::clamp(msg->twist.twist.angular.z, -10.0, 10.0);
+  current_robot_base_wz_ = std::clamp(msg->twist.twist.angular.z, -15.0, 15.0);
   last_odom_stamp_ = rclcpp::Time(msg->header.stamp, this->get_clock()->get_clock_type());
 }
 
-double FakeVelTransform::liveRobotBaseAngleLocked()
+bool FakeVelTransform::isControllerActiveLocked(
+  std::chrono::steady_clock::time_point now_steady) const
 {
-  double angle = current_robot_base_angle_;
-  if (has_odom_ && std::abs(current_robot_base_wz_) > 1e-3 && last_odom_stamp_.nanoseconds() > 0) {
-    const double dt = (this->get_clock()->now() - last_odom_stamp_).seconds();
-    if (dt > 0.0 && dt < 0.25) {
-      angle += current_robot_base_wz_ * std::min(dt, 0.15);
-    }
+  if (!has_controller_activate_) {
+    return false;
   }
-  return angle;
+  return std::chrono::duration<double>(now_steady - last_controller_activate_steady_).count() <=
+         CONTROLLER_TIMEOUT;
+}
+
+double FakeVelTransform::liveRobotBaseAngleLocked(double actuator_lead_sec)
+{
+  if (!has_odom_) {
+    return current_robot_base_angle_;
+  }
+  double odom_age_sec = 0.0;
+  if (last_odom_stamp_.nanoseconds() > 0) {
+    odom_age_sec = (this->get_clock()->now() - last_odom_stamp_).seconds();
+  }
+  return predictSpinCompensatedYaw(
+    current_robot_base_angle_, current_robot_base_wz_, odom_age_sec, actuator_lead_sec);
 }
 
 void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -193,12 +209,12 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
   // Always refresh latest_cmd_vel_ (including zero velocity) so 50 Hz alignWzCallback /
   // syncCallback / publishTransform never resurrect a stale non-zero velocity during stops.
   latest_cmd_vel_ = msg;
-  if (
-    is_zero_vel || align_wz_active_ ||
-    (rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT) {
-    // Publish immediately on zero stop, active tunnel yaw-alignment, or unsynchronized timeout.
-    auto aft_tf_vel =
-      transformVelocity(*msg, static_cast<float>(liveRobotBaseAngleLocked()), !align_wz_active_);
+  const bool controller_active = isControllerActiveLocked(std::chrono::steady_clock::now());
+  if (publish_cmd_vel_on_receive_ || is_zero_vel || align_wz_active_ || !controller_active) {
+    // Publish immediately using live/phase-led yaw so full 20-30 Hz controller commands are never
+    // throttled behind 10 Hz odometry sync.
+    const double yaw_cmd = liveRobotBaseAngleLocked(spin_latency_lead_sec_);
+    auto aft_tf_vel = transformVelocity(*msg, static_cast<float>(yaw_cmd), !align_wz_active_);
     if (align_wz_active_) {
       aft_tf_vel.angular.z = align_wz_;
     }
@@ -208,8 +224,10 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
 
 void FakeVelTransform::localPlanCallback(const nav_msgs::msg::Path::ConstSharedPtr & /*msg*/)
 {
+  std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
   // Consider nav2_controller_server is activated when receiving local_plan
-  last_controller_activate_time_ = rclcpp::Clock().now();
+  has_controller_activate_ = true;
+  last_controller_activate_steady_ = std::chrono::steady_clock::now();
 }
 
 void FakeVelTransform::syncCallback(
@@ -220,7 +238,7 @@ void FakeVelTransform::syncCallback(
   const rclcpp::Time odom_stamp(odom_msg->header.stamp, this->get_clock()->get_clock_type());
   if (!has_odom_ || last_odom_stamp_.nanoseconds() == 0 || odom_stamp >= last_odom_stamp_) {
     current_robot_base_angle_ = tf2::getYaw(odom_msg->pose.pose.orientation);
-    current_robot_base_wz_ = std::clamp(odom_msg->twist.twist.angular.z, -10.0, 10.0);
+    current_robot_base_wz_ = std::clamp(odom_msg->twist.twist.angular.z, -15.0, 15.0);
     last_odom_stamp_ = odom_stamp;
   }
   has_odom_ = true;
@@ -232,7 +250,7 @@ void FakeVelTransform::syncCallback(
     return;
   }
 
-  float yaw_diff = static_cast<float>(liveRobotBaseAngleLocked());
+  const float yaw_diff = static_cast<float>(liveRobotBaseAngleLocked(spin_latency_lead_sec_));
   geometry_msgs::msg::Twist aft_tf_vel =
     transformVelocity(*latest_cmd_vel_, yaw_diff, !align_wz_active_);
   if (align_wz_active_) {
@@ -251,16 +269,15 @@ void FakeVelTransform::publishActiveCommandLocked()
     use_spin = false;
   } else {
     const bool controller_active =
-      latest_cmd_vel_ &&
-      (rclcpp::Clock().now() - last_controller_activate_time_).seconds() <= CONTROLLER_TIMEOUT;
+      latest_cmd_vel_ && isControllerActiveLocked(std::chrono::steady_clock::now());
     if (controller_active) {
       base_twist = *latest_cmd_vel_;
     }
     use_spin = !align_wz_active_;
   }
 
-  auto aft_tf_vel =
-    transformVelocity(base_twist, static_cast<float>(liveRobotBaseAngleLocked()), use_spin);
+  const float yaw_cmd = static_cast<float>(liveRobotBaseAngleLocked(spin_latency_lead_sec_));
+  auto aft_tf_vel = transformVelocity(base_twist, yaw_cmd, use_spin);
   if (align_wz_active_) {
     aft_tf_vel.angular.z = align_wz_;
   }
@@ -275,9 +292,11 @@ void FakeVelTransform::publishTransform()
     if (!has_odom_) {
       return;
     }
-    angle_snapshot = liveRobotBaseAngleLocked();
+    // TF uses true live angle at now() (0 actuator lead) so geometry/costmaps stay unbiased.
+    angle_snapshot = liveRobotBaseAngleLocked(0.0);
 
     const auto now_steady = std::chrono::steady_clock::now();
+    const bool controller_active = isControllerActiveLocked(now_steady);
     if (override_active_) {
       const double elapsed =
         std::chrono::duration<double>(now_steady - last_override_time_).count();
@@ -301,16 +320,10 @@ void FakeVelTransform::publishTransform()
         align_wz_active_ = false;
         align_wz_ = 0.0f;
         publishActiveCommandLocked();
-      } else if (
-        (rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT)
-      {
+      } else if (!controller_active) {
         publishActiveCommandLocked();
       }
-    } else if (
-      latest_cmd_vel_ &&
-      std::abs(current_robot_base_wz_) > 0.05 &&
-      (rclcpp::Clock().now() - last_controller_activate_time_).seconds() <= CONTROLLER_TIMEOUT)
-    {
+    } else if (latest_cmd_vel_ && std::abs(current_robot_base_wz_) > 0.05 && controller_active) {
       // Keep gimbal-frame linear cmd_vel phase-locked at 50 Hz while gimbal_yaw spins continuously.
       publishActiveCommandLocked();
     }
@@ -334,10 +347,13 @@ void FakeVelTransform::publishTransform()
 geometry_msgs::msg::Twist FakeVelTransform::transformVelocity(
   const geometry_msgs::msg::Twist & twist, float yaw_diff, bool use_spin_speed) const
 {
+  const auto proj = projectTwistToChassisFrame(
+    twist.linear.x, twist.linear.y, twist.angular.z, static_cast<double>(yaw_diff),
+    static_cast<double>(spin_speed_), use_spin_speed);
   geometry_msgs::msg::Twist aft_tf_vel;
-  aft_tf_vel.angular.z = use_spin_speed ? (twist.angular.z + spin_speed_) : twist.angular.z;
-  aft_tf_vel.linear.x = twist.linear.x * cos(yaw_diff) + twist.linear.y * sin(yaw_diff);
-  aft_tf_vel.linear.y = -twist.linear.x * sin(yaw_diff) + twist.linear.y * cos(yaw_diff);
+  aft_tf_vel.linear.x = proj.vx;
+  aft_tf_vel.linear.y = proj.vy;
+  aft_tf_vel.angular.z = proj.wz;
   return aft_tf_vel;
 }
 

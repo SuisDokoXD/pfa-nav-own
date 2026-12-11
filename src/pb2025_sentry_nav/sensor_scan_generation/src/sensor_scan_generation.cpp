@@ -28,11 +28,13 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   this->declare_parameter<std::string>("lidar_frame", "");
   this->declare_parameter<std::string>("base_frame", "");
   this->declare_parameter<std::string>("robot_base_frame", "");
+  this->declare_parameter<std::string>("fast_odom_topic", "lidar_odometry_fast");
   this->declare_parameter<bool>("force_2d_mode", false);
 
   this->get_parameter("lidar_frame", lidar_frame_);
   this->get_parameter("base_frame", base_frame_);
   this->get_parameter("robot_base_frame", robot_base_frame_);
+  this->get_parameter("fast_odom_topic", fast_odom_topic_);
   this->get_parameter("force_2d_mode", force_2d_mode_);
 
   if (force_2d_mode_) {
@@ -44,14 +46,19 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   br_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   pub_laser_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("sensor_scan", 2);
-  pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 5);
+  pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 10);
 
-  // Drive odom->base_footprint TF and /odometry directly from lightweight lidar_odometry (700 B)
-  // instead of synchronizing against 220 KB PointCloud2. Lazy-gate sensor_scan transform so zero
-  // CPU/bandwidth is spent when nothing subscribes to sensor_scan.
+  // Drive odom->base_footprint TF and /odometry from 50 Hz IMU-propagated lidar_odometry_fast
+  // when active (falling back seamlessly to 10 Hz lidar_odometry if unavailable/timed out).
+  // Lazy-gate sensor_scan transform so zero CPU/bandwidth is spent when unsubscribed.
   odometry_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
     "lidar_odometry", 5,
     std::bind(&SensorScanGenerationNode::odometryHandler, this, std::placeholders::_1));
+  if (!fast_odom_topic_.empty()) {
+    fast_odometry_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      fast_odom_topic_, 10,
+      std::bind(&SensorScanGenerationNode::fastOdometryHandler, this, std::placeholders::_1));
+  }
   laser_cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     "registered_scan", 5,
     std::bind(&SensorScanGenerationNode::laserCloudHandler, this, std::placeholders::_1));
@@ -61,15 +68,51 @@ void SensorScanGenerationNode::odometryHandler(const nav_msgs::msg::Odometry::Co
 {
   tf2::Transform tf_odom_to_lidar;
   tf2::fromMsg(msg->pose.pose, tf_odom_to_lidar);
+  bool fast_active = false;
   {
     std::lock_guard<std::mutex> lock(odom_mtx_);
     latest_tf_odom_to_lidar_ = tf_odom_to_lidar;
     has_latest_odom_ = true;
+    if (has_fast_odom_) {
+      const double age =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last_fast_odom_steady_)
+          .count();
+      fast_active = (age < 0.15);
+    }
+  }
+  if (!fast_active) {
+    processOdometry(msg, false);
+  }
+}
+
+void SensorScanGenerationNode::fastOdometryHandler(
+  const nav_msgs::msg::Odometry::ConstSharedPtr msg)
+{
+  {
+    std::lock_guard<std::mutex> lock(odom_mtx_);
+    has_fast_odom_ = true;
+    last_fast_odom_steady_ = std::chrono::steady_clock::now();
+  }
+  processOdometry(msg, true);
+}
+
+void SensorScanGenerationNode::processOdometry(
+  const nav_msgs::msg::Odometry::ConstSharedPtr & msg, bool is_fast)
+{
+  const rclcpp::Time stamp(msg->header.stamp);
+  if (has_prev_odom_) {
+    const double dt_check = (stamp - prev_odom_stamp_).seconds();
+    if (dt_check <= 1e-4 && dt_check > -0.5) {
+      // Skip duplicate or slightly older timestamp when handing off between 50 Hz and 10 Hz odom
+      return;
+    }
   }
 
-  const rclcpp::Time stamp(msg->header.stamp);
-  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, stamp);
-  const tf2::Transform tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, stamp);
+  tf2::Transform tf_odom_to_lidar;
+  tf2::fromMsg(msg->pose.pose, tf_odom_to_lidar);
+
+  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, stamp, is_fast);
+  const tf2::Transform tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, stamp, is_fast);
 
   const tf2::Transform tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
   const tf2::Transform tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
@@ -100,8 +143,26 @@ void SensorScanGenerationNode::laserCloudHandler(
 }
 
 tf2::Transform SensorScanGenerationNode::getTransform(
-  const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time)
+  const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
+  bool fast_nonblocking)
 {
+  if (fast_nonblocking) {
+    try {
+      if (tf_buffer_->canTransform(target_frame, source_frame, time)) {
+        auto tf_exact = tf_buffer_->lookupTransform(target_frame, source_frame, time);
+        tf2::Transform transform;
+        tf2::fromMsg(tf_exact.transform, transform);
+        return transform;
+      }
+      auto latest = tf_buffer_->lookupTransform(
+        target_frame, source_frame, tf2::TimePointZero);
+      tf2::Transform transform;
+      tf2::fromMsg(latest.transform, transform);
+      return transform;
+    } catch (const tf2::TransformException &) {
+      return tf2::Transform::getIdentity();
+    }
+  }
   try {
     auto transform_stamped = tf_buffer_->lookupTransform(
       target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.5));
@@ -199,12 +260,26 @@ void SensorScanGenerationNode::publishOdometry(
         body_angular_vel = tf2::Vector3(q_rel.x() * scale, q_rel.y() * scale, q_rel.z() * scale);
       }
 
-      out->twist.twist.linear.x = body_linear_vel.x();
-      out->twist.twist.linear.y = body_linear_vel.y();
-      out->twist.twist.linear.z = body_linear_vel.z();
-      out->twist.twist.angular.x = body_angular_vel.x();
-      out->twist.twist.angular.y = body_angular_vel.y();
-      out->twist.twist.angular.z = body_angular_vel.z();
+      if (dt < 0.05 && has_filt_twist_) {
+        constexpr double kAlpha = 0.55;
+        filt_body_lin_vel_ =
+          filt_body_lin_vel_ * (1.0 - kAlpha) + body_linear_vel * kAlpha;
+        filt_body_ang_vel_ =
+          filt_body_ang_vel_ * (1.0 - kAlpha) + body_angular_vel * kAlpha;
+      } else {
+        filt_body_lin_vel_ = body_linear_vel;
+        filt_body_ang_vel_ = body_angular_vel;
+        has_filt_twist_ = true;
+      }
+
+      out->twist.twist.linear.x = filt_body_lin_vel_.x();
+      out->twist.twist.linear.y = filt_body_lin_vel_.y();
+      out->twist.twist.linear.z = filt_body_lin_vel_.z();
+      out->twist.twist.angular.x = filt_body_ang_vel_.x();
+      out->twist.twist.angular.y = filt_body_ang_vel_.y();
+      out->twist.twist.angular.z = filt_body_ang_vel_.z();
+    } else if (dt < -0.5) {
+      has_filt_twist_ = false;
     }
   }
 

@@ -88,6 +88,8 @@ point_lio:
 
     odometry:
       publish_odometry_without_downsample: False
+      fast_odom_enable: True                            # 50 Hz IMU forward-propagated odom on aft_mapped_fast (eliminates 100ms TF lag)
+      fast_odom_rate_hz: 50.0
 
     publish:
       path_en: False                                    # False: close the path output
@@ -202,6 +204,8 @@ fake_vel_transform:
     output_cmd_vel_topic: "cmd_vel"
     cmd_spin_topic: "cmd_spin"
     init_spin_speed: 3.14
+    spin_latency_lead_sec: 0.0
+    publish_cmd_vel_on_receive: True
 
 small_gicp_relocalization:
   ros__parameters:
@@ -211,8 +215,9 @@ small_gicp_relocalization:
     max_iterations: 20
     global_leaf_size: 0.1
     registered_leaf_size: 0.10
-    register_rate_hz: 2.0
-    max_accumulated_points: 24000
+    register_rate_hz: 4.0
+    scan_window_sec: 0.50
+    max_accumulated_points: 28000
     stationary_register_period_sec: 1.0
     max_dist_sq: 1.0
     warmup_max_dist_sq: 2.5

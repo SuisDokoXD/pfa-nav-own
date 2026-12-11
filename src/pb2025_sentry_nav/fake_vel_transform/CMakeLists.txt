@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
 project(fake_vel_transform)
 
-## Use C++14
-set(CMAKE_CXX_STANDARD 14)
+## Use C++17
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 ## By adding -Wall and -Werror, the compiler does not ignore warnings anymore,
@@ -44,6 +44,13 @@ find_package(ament_lint_auto REQUIRED)
     ament_cmake_flake8
   )
   ament_lint_auto_find_test_dependencies()
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_spin_phase_compensation
+    test/test_spin_phase_compensation.cpp
+  )
+  target_include_directories(test_spin_phase_compensation PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
 endif()
 
 #############

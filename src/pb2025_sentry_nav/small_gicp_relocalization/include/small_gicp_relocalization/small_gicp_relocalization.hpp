@@ -35,6 +35,7 @@
 #include "small_gicp_relocalization/localization_smoother.hpp"
 #include "small_gicp_relocalization/prior_map_dynamic_filter.hpp"
 #include "small_gicp_relocalization/registration_throttle.hpp"
+#include "small_gicp_relocalization/scan_window_buffer.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -77,8 +78,10 @@ private:
   bool publish_2d_tf_;
   bool use_isam2_smoother_;
   double register_rate_hz_ = 2.0;
+  double scan_window_sec_ = 0.50;
   int max_accumulated_points_;
   RegistrationThrottleParams throttle_params_;
+  ScanWindowBuffer scan_window_;
   std::vector<double> init_pose_;
   std::vector<double> old_lidar_pose_;
 

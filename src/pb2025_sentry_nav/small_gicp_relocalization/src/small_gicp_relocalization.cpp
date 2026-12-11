@@ -138,7 +138,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("lift_settle_sec", 0.15);
   this->declare_parameter("publish_2d_tf", true);
   this->declare_parameter("register_rate_hz", 2.0);
-  this->declare_parameter("max_accumulated_points", 12000);
+  this->declare_parameter("scan_window_sec", 0.50);
+  this->declare_parameter("max_accumulated_points", 24000);
   this->declare_parameter(
     "stationary_register_period_sec", throttle_params_.stationary_period_sec);
   this->declare_parameter("stationary_dist_m", throttle_params_.stationary_dist_m);
@@ -214,7 +215,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("publish_2d_tf", publish_2d_tf_);
   this->get_parameter("register_rate_hz", register_rate_hz_);
   register_rate_hz_ = std::clamp(register_rate_hz_, 0.5, 20.0);
+  this->get_parameter("scan_window_sec", scan_window_sec_);
   this->get_parameter("max_accumulated_points", max_accumulated_points_);
+  scan_window_.configure(
+    scan_window_sec_, static_cast<std::size_t>(std::max(2000, max_accumulated_points_)));
   this->get_parameter("stationary_register_period_sec", throttle_params_.stationary_period_sec);
   this->get_parameter("stationary_dist_m", throttle_params_.stationary_dist_m);
   this->get_parameter("stationary_rot_deg", throttle_params_.stationary_rot_deg);
@@ -338,11 +342,11 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   RCLCPP_INFO(
     this->get_logger(),
-    "small_gicp_relocalization ready: scan='%s' rate=%.1fHz smoother=%s lag=%.1fs reg_leaf=%.2fm "
-    "max_dist_sq=%.2f freeze_lift=%s dyn_filter=%s(dist=%.2fm) threads=%d",
-    scan_topic_.c_str(), register_rate_hz_, use_isam2_smoother_ ? "ON" : "OFF",
-    smoother_params_.lag_sec, registered_leaf_size_, max_dist_sq_,
-    freeze_during_lift_ ? "ON" : "OFF", dyn_filter_params_.enable ? "ON" : "OFF",
+    "small_gicp_relocalization ready: scan='%s' rate=%.1fHz win=%.2fs smoother=%s lag=%.1fs "
+    "reg_leaf=%.2fm max_dist_sq=%.2f freeze_lift=%s dyn_filter=%s(dist=%.2fm) threads=%d",
+    scan_topic_.c_str(), register_rate_hz_, scan_window_sec_,
+    use_isam2_smoother_ ? "ON" : "OFF", smoother_params_.lag_sec, registered_leaf_size_,
+    max_dist_sq_, freeze_during_lift_ ? "ON" : "OFF", dyn_filter_params_.enable ? "ON" : "OFF",
     dyn_filter_params_.dist_thresh_m, num_threads_);
 }
 
@@ -484,6 +488,7 @@ void SmallGicpRelocalizationNode::lifterStateCallback(
   if (!transformable) {
     // Drop pre-lift + mid-stroke points to prevent -91.2 mm vertical smear during GICP
     accumulated_cloud_->clear();
+    scan_window_.clear();
     lift_settled_since_sec_ = -1.0;
     crossed_lift_pending_ = true;
     return;
@@ -491,6 +496,7 @@ void SmallGicpRelocalizationNode::lifterStateCallback(
 
   if (!was_transformable && transformable) {
     accumulated_cloud_->clear();
+    scan_window_.clear();
     lift_settled_since_sec_ = now_sec;
     crossed_lift_pending_ = true;
   } else if (pos != prev_pos) {
@@ -517,6 +523,14 @@ void SmallGicpRelocalizationNode::registeredPcdCallback(
       ++dropped_lift_scans_;
       return;
     }
+  }
+
+  if (scan_window_sec_ > 0.0) {
+    auto frame = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    appendFinitePoints(*msg, *frame);
+    const double scan_stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+    scan_window_.pushScan(scan_stamp_sec > 0.0 ? scan_stamp_sec : now_sec, std::move(frame));
+    return;
   }
 
   appendFinitePoints(*msg, *accumulated_cloud_);
@@ -583,26 +597,38 @@ void SmallGicpRelocalizationNode::performRegistration()
             reg_consec_not_converged_, throttle_params_))
       {
         ++reg_skipped_throttle_;
-        // Keep only the freshest scan tail while throttled so subscriber never spins OpenMP
-        // and motion resumption immediately has fresh points (zero "No accumulated points" stalls).
-        const size_t keep_pts = static_cast<size_t>(std::max(1000, max_accumulated_points_ / 3));
-        if (accumulated_cloud_->size() > keep_pts) {
-          const size_t drop = accumulated_cloud_->size() - keep_pts;
-          accumulated_cloud_->points.erase(
-            accumulated_cloud_->points.begin(),
-            accumulated_cloud_->points.begin() + static_cast<std::ptrdiff_t>(drop));
-          accumulated_cloud_->width = static_cast<uint32_t>(accumulated_cloud_->points.size());
-          accumulated_cloud_->height = 1;
+        if (scan_window_sec_ <= 0.0) {
+          // Legacy single-buffer mode: keep freshest scan tail so subscriber never spins OpenMP.
+          const size_t keep_pts = static_cast<size_t>(std::max(1000, max_accumulated_points_ / 3));
+          if (accumulated_cloud_->size() > keep_pts) {
+            const size_t drop = accumulated_cloud_->size() - keep_pts;
+            accumulated_cloud_->points.erase(
+              accumulated_cloud_->points.begin(),
+              accumulated_cloud_->points.begin() + static_cast<std::ptrdiff_t>(drop));
+            accumulated_cloud_->width = static_cast<uint32_t>(accumulated_cloud_->points.size());
+            accumulated_cloud_->height = 1;
+          }
         }
         return;
       }
     }
 
-    if (!paused_for_lift && !accumulated_cloud_->empty()) {
-      batch = accumulated_cloud_;
-      accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
-      crossed_lift = crossed_lift_pending_;
-      crossed_lift_pending_ = false;
+    if (!paused_for_lift) {
+      if (scan_window_sec_ > 0.0) {
+        if (scan_window_.hasNewSinceSnapshot()) {
+          batch = scan_window_.buildSnapshot();
+          crossed_lift = crossed_lift_pending_;
+          crossed_lift_pending_ = false;
+        } else {
+          // No new scan frame arrived yet (e.g., 4 Hz timer between 10 Hz scans): wait cleanly.
+          return;
+        }
+      } else if (!accumulated_cloud_->empty()) {
+        batch = accumulated_cloud_;
+        accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+        crossed_lift = crossed_lift_pending_;
+        crossed_lift_pending_ = false;
+      }
     }
   }
 
@@ -999,9 +1025,15 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
     Eigen::Isometry3d robot_base_to_odom = tf2::transformToEigen(transform.transform);
     Eigen::Isometry3d map_to_odom = map_to_robot_base * robot_base_to_odom;
 
-    std::lock_guard<std::mutex> rlock(result_mtx_);
-    previous_result_t_ = result_t_ = map_to_odom;
-    smoother_reset_pending_ = true;
+    {
+      std::lock_guard<std::mutex> rlock(result_mtx_);
+      previous_result_t_ = result_t_ = map_to_odom;
+      smoother_reset_pending_ = true;
+    }
+    {
+      std::lock_guard<std::mutex> dlock(data_mtx_);
+      scan_window_.clear();
+    }
   } catch (tf2::TransformException & ex) {
     RCLCPP_WARN(
       this->get_logger(), "Could not transform initial pose from %s to %s: %s",

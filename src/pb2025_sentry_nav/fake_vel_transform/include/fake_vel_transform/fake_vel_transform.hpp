@@ -51,7 +51,8 @@ private:
   void alignWzActiveCallback(const std_msgs::msg::Bool::SharedPtr msg);
   void alignWzCallback(const example_interfaces::msg::Float32::SharedPtr msg);
   void publishTransform();
-  double liveRobotBaseAngleLocked();
+  double liveRobotBaseAngleLocked(double actuator_lead_sec = 0.0);
+  bool isControllerActiveLocked(std::chrono::steady_clock::time_point now_steady) const;
   geometry_msgs::msg::Twist transformVelocity(
     const geometry_msgs::msg::Twist & twist, float yaw_diff, bool use_spin_speed) const;
   void publishActiveCommandLocked();
@@ -88,6 +89,8 @@ private:
   std::string align_wz_topic_;
   float spin_speed_{0.0f};
   double override_timeout_sec_{0.5};
+  double spin_latency_lead_sec_{0.0};
+  bool publish_cmd_vel_on_receive_{true};
 
   std::mutex cmd_vel_mutex_;
   geometry_msgs::msg::Twist::SharedPtr latest_cmd_vel_;
@@ -101,7 +104,8 @@ private:
   double current_robot_base_wz_{0.0};
   rclcpp::Time last_odom_stamp_{0, 0, RCL_ROS_TIME};
   bool has_odom_{false};
-  rclcpp::Time last_controller_activate_time_;
+  bool has_controller_activate_{false};
+  std::chrono::steady_clock::time_point last_controller_activate_steady_;
 };
 
 }  // namespace fake_vel_transform

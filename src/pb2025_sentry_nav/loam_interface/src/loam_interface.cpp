@@ -24,6 +24,7 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
 : Node("loam_interface", options)
 {
   this->declare_parameter<std::string>("state_estimation_topic", "");
+  this->declare_parameter<std::string>("fast_state_estimation_topic", "aft_mapped_fast");
   this->declare_parameter<std::string>("registered_scan_topic", "");
   this->declare_parameter<std::string>("static_scan_topic", "cloud_registered_static");
   this->declare_parameter<std::string>("dynamic_scan_topic", "cloud_registered_dynamic");
@@ -32,6 +33,7 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   this->declare_parameter<std::string>("lidar_frame", "");
 
   this->get_parameter("state_estimation_topic", state_estimation_topic_);
+  this->get_parameter("fast_state_estimation_topic", fast_state_estimation_topic_);
   this->get_parameter("registered_scan_topic", registered_scan_topic_);
   this->get_parameter("static_scan_topic", static_scan_topic_);
   this->get_parameter("dynamic_scan_topic", dynamic_scan_topic_);
@@ -52,6 +54,7 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   dynamic_pcd_pub_ =
     this->create_publisher<sensor_msgs::msg::PointCloud2>("registered_scan_dynamic", 5);
   odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("lidar_odometry", 5);
+  fast_odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("lidar_odometry_fast", 10);
 
   pcd_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     registered_scan_topic_, 5,
@@ -69,6 +72,11 @@ LoamInterfaceNode::LoamInterfaceNode(const rclcpp::NodeOptions & options)
   odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
     state_estimation_topic_, 5,
     std::bind(&LoamInterfaceNode::odometryCallback, this, std::placeholders::_1));
+  if (!fast_state_estimation_topic_.empty()) {
+    fast_odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      fast_state_estimation_topic_, 10,
+      std::bind(&LoamInterfaceNode::fastOdometryCallback, this, std::placeholders::_1));
+  }
 }
 
 void LoamInterfaceNode::pointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
@@ -138,13 +146,31 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
     }
   }
 
+  publishTransformedOdometry(*msg, odom_pub_);
+}
+
+void LoamInterfaceNode::fastOdometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
+{
+  if (
+    !base_frame_to_lidar_initialized_ || !fast_odom_pub_ ||
+    fast_odom_pub_->get_subscription_count() == 0)
+  {
+    return;
+  }
+  publishTransformedOdometry(*msg, fast_odom_pub_);
+}
+
+void LoamInterfaceNode::publishTransformedOdometry(
+  const nav_msgs::msg::Odometry & msg,
+  const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr & pub)
+{
   // Transform the odometry_msg (based lidar_odom) to the odom frame
   tf2::Transform tf_lidar_odom_to_lidar;
-  tf2::fromMsg(msg->pose.pose, tf_lidar_odom_to_lidar);
+  tf2::fromMsg(msg.pose.pose, tf_lidar_odom_to_lidar);
   tf2::Transform tf_odom_to_lidar = tf_odom_to_lidar_odom_ * tf_lidar_odom_to_lidar;
 
   auto out = std::make_unique<nav_msgs::msg::Odometry>();
-  out->header.stamp = msg->header.stamp;
+  out->header.stamp = msg.header.stamp;
   out->header.frame_id = odom_frame_;
   out->child_frame_id = lidar_frame_;
 
@@ -153,8 +179,10 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
   out->pose.pose.position.y = origin.y();
   out->pose.pose.position.z = origin.z();
   out->pose.pose.orientation = tf2::toMsg(tf_odom_to_lidar.getRotation());
+  // Body-frame twist is invariant under rigid parent world frame change (camera_init -> odom)
+  out->twist = msg.twist;
 
-  odom_pub_->publish(std::move(out));
+  pub->publish(std::move(out));
 
   // // Publish TF: odom -> base_footprint
   // geometry_msgs::msg::TransformStamped tf_msg;
