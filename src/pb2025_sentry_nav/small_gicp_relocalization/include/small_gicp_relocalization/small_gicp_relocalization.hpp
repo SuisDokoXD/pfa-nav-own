@@ -76,6 +76,7 @@ private:
   double lift_settle_sec_;
   bool publish_2d_tf_;
   bool use_isam2_smoother_;
+  double register_rate_hz_ = 2.0;
   int max_accumulated_points_;
   RegistrationThrottleParams throttle_params_;
   std::vector<double> init_pose_;

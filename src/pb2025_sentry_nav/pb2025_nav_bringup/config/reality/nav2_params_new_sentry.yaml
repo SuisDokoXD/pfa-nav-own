@@ -20,10 +20,10 @@ point_lio:
     prop_at_freq_of_imu: True
     check_satu: True
     init_map_size: 10
-    point_filter_num: 4                                 # Preserve dense low-header points (matches sim new_sentry)
+    point_filter_num: 3                                 # Denser ray retention (matches sim new_sentry)
     space_down_sample: True
-    filter_size_surf: 0.2                               # Options: 0.5, 0.3, 0.2, 0.15, 0.1
-    filter_size_map: 0.2                                # Options: 0.5, 0.3, 0.15, 0.1
+    filter_size_surf: 0.15                              # Finer surface voxel (0.20->0.15m) enabled by CPU headroom
+    filter_size_map: 0.15                               # Finer local iVox map density (0.20->0.15m)
     ivox_nearby_type: 18                                # Options: 0, 6, 18, 26
     runtime_pos_log_enable: False                       # Option: True
 
@@ -212,8 +212,9 @@ small_gicp_relocalization:
     num_neighbors: 20
     max_iterations: 20
     global_leaf_size: 0.1
-    registered_leaf_size: 0.12
-    max_accumulated_points: 12000
+    registered_leaf_size: 0.10
+    register_rate_hz: 2.0
+    max_accumulated_points: 24000
     stationary_register_period_sec: 1.0
     max_dist_sq: 1.0
     warmup_max_dist_sq: 2.5

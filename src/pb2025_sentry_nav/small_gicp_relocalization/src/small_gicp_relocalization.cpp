@@ -137,6 +137,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("freeze_during_lift", true);
   this->declare_parameter("lift_settle_sec", 0.15);
   this->declare_parameter("publish_2d_tf", true);
+  this->declare_parameter("register_rate_hz", 2.0);
   this->declare_parameter("max_accumulated_points", 12000);
   this->declare_parameter(
     "stationary_register_period_sec", throttle_params_.stationary_period_sec);
@@ -211,6 +212,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("freeze_during_lift", freeze_during_lift_);
   this->get_parameter("lift_settle_sec", lift_settle_sec_);
   this->get_parameter("publish_2d_tf", publish_2d_tf_);
+  this->get_parameter("register_rate_hz", register_rate_hz_);
+  register_rate_hz_ = std::clamp(register_rate_hz_, 0.5, 20.0);
   this->get_parameter("max_accumulated_points", max_accumulated_points_);
   this->get_parameter("stationary_register_period_sec", throttle_params_.stationary_period_sec);
   this->get_parameter("stationary_dist_m", throttle_params_.stationary_dist_m);
@@ -320,8 +323,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "initialpose", 10,
     std::bind(&SmallGicpRelocalizationNode::initialPoseCallback, this, std::placeholders::_1));
 
+  const int reg_period_ms =
+    std::max(50, static_cast<int>(std::llround(1000.0 / register_rate_hz_)));
   register_timer_ = this->create_wall_timer(
-    std::chrono::milliseconds(500),  // 2 Hz
+    std::chrono::milliseconds(reg_period_ms),
     std::bind(&SmallGicpRelocalizationNode::performRegistration, this));
 
   transform_timer_ = this->create_wall_timer(
@@ -333,11 +338,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   RCLCPP_INFO(
     this->get_logger(),
-    "small_gicp_relocalization ready: scan='%s' smoother=%s lag=%.1fs reg_leaf=%.2fm "
+    "small_gicp_relocalization ready: scan='%s' rate=%.1fHz smoother=%s lag=%.1fs reg_leaf=%.2fm "
     "max_dist_sq=%.2f freeze_lift=%s dyn_filter=%s(dist=%.2fm) threads=%d",
-    scan_topic_.c_str(), use_isam2_smoother_ ? "ON" : "OFF", smoother_params_.lag_sec,
-    registered_leaf_size_, max_dist_sq_, freeze_during_lift_ ? "ON" : "OFF",
-    dyn_filter_params_.enable ? "ON" : "OFF", dyn_filter_params_.dist_thresh_m, num_threads_);
+    scan_topic_.c_str(), register_rate_hz_, use_isam2_smoother_ ? "ON" : "OFF",
+    smoother_params_.lag_sec, registered_leaf_size_, max_dist_sq_,
+    freeze_during_lift_ ? "ON" : "OFF", dyn_filter_params_.enable ? "ON" : "OFF",
+    dyn_filter_params_.dist_thresh_m, num_threads_);
 }
 
 Eigen::Affine3d SmallGicpRelocalizationNode::poseVectorToAffine(
