@@ -141,6 +141,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("freeze_during_lift", true);
   this->declare_parameter("lift_settle_sec", 0.15);
   this->declare_parameter("publish_2d_tf", true);
+  this->declare_parameter("tf_smooth_tau_sec", tf_smooth_tau_sec_);
   this->declare_parameter("register_rate_hz", 2.0);
   this->declare_parameter("scan_window_sec", 0.50);
   this->declare_parameter("max_accumulated_points", 24000);
@@ -249,6 +250,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("freeze_during_lift", freeze_during_lift_);
   this->get_parameter("lift_settle_sec", lift_settle_sec_);
   this->get_parameter("publish_2d_tf", publish_2d_tf_);
+  this->get_parameter("tf_smooth_tau_sec", tf_smooth_tau_sec_);
+  tf_smooth_tau_sec_ = std::clamp(tf_smooth_tau_sec_, 0.0, 2.0);
   this->get_parameter("register_rate_hz", register_rate_hz_);
   register_rate_hz_ = std::clamp(register_rate_hz_, 0.5, 20.0);
   this->get_parameter("scan_window_sec", scan_window_sec_);
@@ -1172,32 +1175,74 @@ void SmallGicpRelocalizationNode::performRegistration()
 
 void SmallGicpRelocalizationNode::publishTransform()
 {
-  Eigen::Isometry3d current_t = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d target_t = Eigen::Isometry3d::Identity();
+  bool reset_smooth = false;
   {
     std::lock_guard<std::mutex> rlock(result_mtx_);
-    current_t = result_t_;
+    target_t = result_t_;
+    reset_smooth = tf_smooth_reset_pending_;
+    tf_smooth_reset_pending_ = false;
   }
-  if (current_t.matrix().isZero()) {
+  if (target_t.matrix().isZero()) {
     return;
   }
 
+  // Smooth small 4 Hz GICP/iSAM2 corrections across 20 Hz TF broadcasts so map->odom glides
+  // continuously; snap immediately on startup, /initialpose, or large coarse-reloc corrections.
+  const auto steady_now = std::chrono::steady_clock::now();
+  Eigen::Isometry3d current_t = target_t;
+  if (tf_smooth_tau_sec_ > 1e-4) {
+    if (!has_smoothed_tf_ || reset_smooth) {
+      smoothed_tf_ = target_t;
+      has_smoothed_tf_ = true;
+    } else {
+      const double dt = std::clamp(
+        std::chrono::duration<double>(steady_now - last_tf_pub_steady_).count(), 0.001, 0.25);
+      const Eigen::Vector3d d_trans = target_t.translation() - smoothed_tf_.translation();
+      const Eigen::Quaterniond q_cur(smoothed_tf_.linear());
+      Eigen::Quaterniond q_tgt(target_t.linear());
+      if (q_cur.dot(q_tgt) < 0.0) {
+        q_tgt.coeffs() = -q_tgt.coeffs();
+      }
+      const double d_rot = 2.0 * std::acos(std::clamp(std::abs(q_cur.dot(q_tgt)), 0.0, 1.0));
+      if (d_trans.norm() > tf_smooth_snap_trans_m_ || d_rot > tf_smooth_snap_yaw_rad_) {
+        smoothed_tf_ = target_t;
+      } else {
+        const double alpha = 1.0 - std::exp(-dt / tf_smooth_tau_sec_);
+        smoothed_tf_.translation() += alpha * d_trans;
+        smoothed_tf_.linear() = q_cur.slerp(alpha, q_tgt).normalized().toRotationMatrix();
+      }
+    }
+    last_tf_pub_steady_ = steady_now;
+    current_t = smoothed_tf_;
+  }
+
+  const rclcpp::Time now_time = this->now();
   rclcpp::Time stamp;
   bool has_odom = false;
   Eigen::Isometry3d odom_body = Eigen::Isometry3d::Identity();
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
     if (!has_scan_time_) {
-      stamp = this->now();
+      stamp = now_time;
     } else {
       stamp = last_scan_time_;
+      const int64_t lead_ns = now_time.nanoseconds() - stamp.nanoseconds();
+      // When node clock and scan timestamps are synchronized (sim /clock or real-robot clock),
+      // advance stamp to now() on the 20 Hz TF heartbeat so map->odom stays ahead of 50 Hz
+      // fast-odom lookups even while 10 Hz Point-LIO scans lag by ~100 ms.
+      if (now_time.nanoseconds() > 0 && lead_ns > 0 && lead_ns < 2'000'000'000LL) {
+        stamp = now_time;
+      }
     }
     has_odom = has_odom_;
     odom_body = latest_odom_body_;
   }
 
   geometry_msgs::msg::TransformStamped transform_stamped;
-  // `+ 0.1` means transform into future. according to https://robotics.stackexchange.com/a/96615
-  transform_stamped.header.stamp = stamp + rclcpp::Duration::from_seconds(0.1);
+  // Post-date slightly (+0.15 s) so 20 Hz map->odom heartbeat never causes future-extrapolation
+  // exceptions in controller_server / RViz even across 20-30 ms GICP callbacks.
+  transform_stamped.header.stamp = stamp + rclcpp::Duration::from_seconds(0.15);
   transform_stamped.header.frame_id = map_frame_;
   transform_stamped.child_frame_id = odom_frame_;
 
@@ -1302,6 +1347,7 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
       std::lock_guard<std::mutex> rlock(result_mtx_);
       previous_result_t_ = result_t_ = map_to_odom;
       smoother_reset_pending_ = true;
+      tf_smooth_reset_pending_ = true;
     }
     reg_consec_not_converged_ = 0;
     reg_consec_poor_fit_ = 0;

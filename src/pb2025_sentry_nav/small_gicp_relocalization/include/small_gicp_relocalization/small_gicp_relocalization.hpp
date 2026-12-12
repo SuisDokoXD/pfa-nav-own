@@ -130,6 +130,16 @@ private:
   Eigen::Isometry3d result_t_;
   Eigen::Isometry3d previous_result_t_;
 
+  // 20 Hz SE(3) exponential display smoothing for map->odom TF (eliminates 4 Hz step micro-kicks
+  // while snapping immediately on startup, /initialpose, or coarse relocalization jumps).
+  double tf_smooth_tau_sec_ = 0.15;
+  double tf_smooth_snap_trans_m_ = 0.35;
+  double tf_smooth_snap_yaw_rad_ = 0.26;
+  bool tf_smooth_reset_pending_ = true;
+  bool has_smoothed_tf_ = false;
+  Eigen::Isometry3d smoothed_tf_ = Eigen::Isometry3d::Identity();
+  std::chrono::steady_clock::time_point last_tf_pub_steady_{};
+
   bool has_last_reg_state_ = false;
   bool last_reg_converged_ = false;
   double last_reg_wall_sec_ = 0.0;

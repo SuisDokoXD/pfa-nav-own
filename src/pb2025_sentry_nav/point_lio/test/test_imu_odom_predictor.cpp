@@ -110,3 +110,76 @@ TEST(ImuOdomPredictorTest, StopsExtrapolatingPastMaxHorizonAndClampsImpactAccel)
   EXPECT_FALSE(
     pred.pushAndIntegrateImu(5.15, Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 0.0, 9.81)));
 }
+
+TEST(ImuOdomPredictorTest, ForcePublishNeverEmitsDuplicateOrBackwardStamp)
+{
+  ImuOdomPredictor pred;
+  const Eigen::Vector3d gravity(0.0, 0.0, -9.81);
+  const Eigen::Vector3d acc_flat(0.0, 0.0, 9.81);
+
+  pred.resetAnchorAndReplay(
+    10.0, Eigen::Vector3d::Zero(), Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.0, 0.0, 0.0),
+    Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+  EXPECT_TRUE(pred.shouldPublish(true));
+  pred.markPublished();
+
+  // Dedicated IMU thread advances and publishes up to t=10.16
+  for (int i = 1; i <= 32; ++i) {
+    const double t = 10.0 + i * 0.005;
+    EXPECT_TRUE(pred.pushAndIntegrateImu(t, Eigen::Vector3d::Zero(), acc_flat));
+    if (pred.shouldPublish(false)) {
+      pred.markPublished();
+    }
+  }
+  EXPECT_NEAR(pred.state().stamp_sec, 10.16, 1e-9);
+
+  // Main thread finishes LiDAR frame t=10.10 and replays buffered IMU up to t=10.16 (already pub'd)
+  pred.resetAnchorAndReplay(
+    10.10, Eigen::Vector3d(0.10, 0.0, 0.0), Eigen::Matrix3d::Identity(),
+    Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+  EXPECT_NEAR(pred.state().stamp_sec, 10.16, 1e-9);
+  EXPECT_FALSE(pred.shouldPublish(true));
+
+  // Next IMU sample at t=10.165 advances monotonically
+  EXPECT_TRUE(pred.pushAndIntegrateImu(10.165, Eigen::Vector3d::Zero(), acc_flat));
+  EXPECT_TRUE(pred.shouldPublish(true));
+}
+
+TEST(ImuOdomPredictorTest, AnchorResetBlendsDiscrepancySmoothlyWithoutSnap)
+{
+  ImuOdomPredictorParams params;
+  params.anchor_blend_tau_sec = 0.10;
+  params.max_blend_pos_m = 0.50;
+  ImuOdomPredictor pred(params);
+
+  const Eigen::Vector3d gravity(0.0, 0.0, -9.81);
+  const Eigen::Vector3d acc_flat(0.0, 0.0, 9.81);
+
+  pred.resetAnchorAndReplay(
+    1.00, Eigen::Vector3d::Zero(), Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.0, 0.0, 0.0),
+    Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+
+  for (int i = 1; i <= 20; ++i) {
+    EXPECT_TRUE(pred.pushAndIntegrateImu(1.00 + i * 0.005, Eigen::Vector3d::Zero(), acc_flat));
+  }
+  const double x_before = pred.state().pos.x();  // 0.10 m
+
+  // Second 10 Hz LIO anchor shifts by +6 cm at t=1.10 -> output must stay C0-continuous (no snap!)
+  pred.resetAnchorAndReplay(
+    1.10, Eigen::Vector3d(0.16, 0.0, 0.0), Eigen::Matrix3d::Identity(),
+    Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+  EXPECT_NEAR(pred.state().pos.x(), x_before, 1e-6);
+
+  // Over next 0.10 s (= 1 tau), raw advances to 0.26 m; output smoothly converges ~63% of the 6 cm
+  for (int i = 1; i <= 20; ++i) {
+    EXPECT_TRUE(pred.pushAndIntegrateImu(1.10 + i * 0.005, Eigen::Vector3d::Zero(), acc_flat));
+  }
+  const double expected_after_1tau = 0.26 - 0.06 * std::exp(-1.0);
+  EXPECT_NEAR(pred.state().pos.x(), expected_after_1tau, 2e-3);
+
+  // Huge >0.50 m reloc/reset jump must snap immediately
+  pred.resetAnchorAndReplay(
+    1.20, Eigen::Vector3d(2.00, 0.0, 0.0), Eigen::Matrix3d::Identity(),
+    Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+  EXPECT_NEAR(pred.state().pos.x(), 2.00, 1e-6);
+}

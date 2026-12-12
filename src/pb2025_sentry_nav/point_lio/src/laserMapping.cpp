@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
@@ -630,17 +632,20 @@ int main(int argc, char ** argv)
   point_lio_fast::ImuOdomPredictorParams fast_odom_params;
   fast_odom_params.rate_hz = fast_odom_rate_hz;
   point_lio_fast::ImuOdomPredictor imu_odom_predictor(fast_odom_params);
+  std::mutex fast_odom_mtx;
   auto publish_fast_odom_if_due = [&](bool force) {
     if (!fast_odom_enable || !pub_odom_fast || pub_odom_fast->get_subscription_count() == 0) {
       return;
     }
-    if (!imu_odom_predictor.hasAnchor()) {
-      return;
+    point_lio_fast::PredictedOdomState st;
+    {
+      std::lock_guard<std::mutex> lk(fast_odom_mtx);
+      if (!imu_odom_predictor.shouldPublish(force)) {
+        return;
+      }
+      st = imu_odom_predictor.state();
+      imu_odom_predictor.markPublished();
     }
-    if (!force && !imu_odom_predictor.shouldPublish()) {
-      return;
-    }
-    const auto & st = imu_odom_predictor.state();
     auto msg = std::make_unique<nav_msgs::msg::Odometry>();
     msg->header.frame_id = "camera_init";
     msg->child_frame_id = "body";
@@ -659,27 +664,48 @@ int main(int argc, char ** argv)
     msg->twist.twist.angular.y = st.omega_body.y();
     msg->twist.twist.angular.z = st.omega_body.z();
     pub_odom_fast->publish(std::move(msg));
-    imu_odom_predictor.markPublished();
   };
-  auto sub_imu_fast = nh->create_subscription<sensor_msgs::msg::Imu>(
+  // Main-thread IMU subscription feeds legacy Point-LIO imu_deque single-threaded (zero data race).
+  auto sub_imu = nh->create_subscription<sensor_msgs::msg::Imu>(
     imu_topic, rclcpp::SensorDataQoS(),
-    [&](const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in) {
-      imu_cbk(msg_in);
-      if (!fast_odom_enable) {
-        return;
-      }
-      const double t_imu =
-        get_time_sec(msg_in->header.stamp) - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar;
-      const double acc_scale = (acc_norm > 1e-6) ? (G_m_s2 / acc_norm) : 1.0;
-      const Eigen::Vector3d gyro(
-        msg_in->angular_velocity.x, msg_in->angular_velocity.y, msg_in->angular_velocity.z);
-      const Eigen::Vector3d acc(
-        msg_in->linear_acceleration.x * acc_scale, msg_in->linear_acceleration.y * acc_scale,
-        msg_in->linear_acceleration.z * acc_scale);
-      if (imu_odom_predictor.pushAndIntegrateImu(t_imu, gyro, acc)) {
-        publish_fast_odom_if_due(false);
-      }
-    });
+    [](const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in) { imu_cbk(msg_in); });
+  (void)sub_imu;
+  // Dedicated non-blocking callback group + thread for 50 Hz IMU forward-predicted fast odom so
+  // 40-130 ms Point-LIO IKF/ikd-tree solves on the main loop NEVER stall odom->base_footprint TF.
+  rclcpp::CallbackGroup::SharedPtr fast_odom_cbg;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_fast;
+  rclcpp::executors::SingleThreadedExecutor fast_odom_exec;
+  std::thread fast_odom_thread;
+  if (fast_odom_enable) {
+    fast_odom_cbg = nh->create_callback_group(
+      rclcpp::CallbackGroupType::MutuallyExclusive,
+      /*automatically_add_to_executor_with_node=*/false);
+    rclcpp::SubscriptionOptions fast_imu_opts;
+    fast_imu_opts.callback_group = fast_odom_cbg;
+    sub_imu_fast = nh->create_subscription<sensor_msgs::msg::Imu>(
+      imu_topic, rclcpp::SensorDataQoS(),
+      [&](const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in) {
+        const double t_imu =
+          get_time_sec(msg_in->header.stamp) - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar;
+        const double acc_scale = (acc_norm > 1e-6) ? (G_m_s2 / acc_norm) : 1.0;
+        const Eigen::Vector3d gyro(
+          msg_in->angular_velocity.x, msg_in->angular_velocity.y, msg_in->angular_velocity.z);
+        const Eigen::Vector3d acc(
+          msg_in->linear_acceleration.x * acc_scale, msg_in->linear_acceleration.y * acc_scale,
+          msg_in->linear_acceleration.z * acc_scale);
+        bool advanced = false;
+        {
+          std::lock_guard<std::mutex> lk(fast_odom_mtx);
+          advanced = imu_odom_predictor.pushAndIntegrateImu(t_imu, gyro, acc);
+        }
+        if (advanced) {
+          publish_fast_odom_if_due(false);
+        }
+      },
+      fast_imu_opts);
+    fast_odom_exec.add_callback_group(fast_odom_cbg, nh->get_node_base_interface());
+    fast_odom_thread = std::thread([&]() { fast_odom_exec.spin(); });
+  }
   (void)sub_imu_fast;
   auto pub_path = nh->create_publisher<nav_msgs::msg::Path>("path", 20);
   // 重力参数一致性自检：只发布诊断，不修改任何参数或滤波器状态（阶段2）。
@@ -705,7 +731,10 @@ int main(int argc, char ** argv)
       if (flg_reset) {
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
         p_imu->Reset();
-        imu_odom_predictor.reset();
+        {
+          std::lock_guard<std::mutex> lk(fast_odom_mtx);
+          imu_odom_predictor.reset();
+        }
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
           state_in = state_input();
@@ -1497,6 +1526,7 @@ int main(int argc, char ** argv)
             wd_dec.request_ekf_reset ? "YES" : "no");
           if (wd_dec.request_ekf_reset) {
             flg_reset = true;
+            std::lock_guard<std::mutex> lk(fast_odom_mtx);
             imu_odom_predictor.reset();
           }
           rate.sleep();
@@ -1510,6 +1540,7 @@ int main(int argc, char ** argv)
       }
       if (fast_odom_enable) {
         auto update_fast_anchor = [&](const auto & kf) {
+          std::lock_guard<std::mutex> lk(fast_odom_mtx);
           imu_odom_predictor.resetAnchorAndReplay(
             lidar_end_time,
             Eigen::Vector3d(kf.x_.pos(0), kf.x_.pos(1), kf.x_.pos(2)),
@@ -1657,6 +1688,10 @@ int main(int argc, char ** argv)
       }
     }
     rate.sleep();
+  }
+  if (fast_odom_thread.joinable()) {
+    fast_odom_exec.cancel();
+    fast_odom_thread.join();
   }
   //--------------------------save map-----------------------------------
   // 1. make sure you have enough memories

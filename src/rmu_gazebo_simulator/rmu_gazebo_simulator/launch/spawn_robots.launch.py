@@ -108,6 +108,7 @@ def launch_setup(context):
             parameters=[
                 {
                     "use_sim_time": True,
+                    "publish_frequency": 100.0,
                     "robot_description": robot_urdf_xml,
                 }
             ],
