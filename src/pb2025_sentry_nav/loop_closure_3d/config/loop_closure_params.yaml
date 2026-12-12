@@ -10,6 +10,9 @@ loop_closure_3d:
     map_topic: "map"
     map_metadata_topic: "map_metadata"
     lifter_state_topic: "lifter_state"
+    lifter_joint_rad_topic: "lifter_joint_rad"
+    chassis_twist_topic: "chassis_odom_twist"
+    gimbal_rel_yaw_topic: "gimbal_rel_yaw"
     tunnel_align_status_topic: "tunnel_align_status"
     map_frame: "map"
     odom_frame: "odom"
@@ -49,6 +52,16 @@ loop_closure_3d:
     lift_settle_sec: 0.15
     lidar_z_offset_high: 0.3048
     lidar_z_offset_low: 0.2136
+    hip_q_min_rad: -1.2602
+    hip_q_max_rad: 0.0
+    hip_angle_timeout_sec: 0.5
+
+    # Optional real-robot MCU wheel-odom + gimbal_rel_yaw BetweenFactor (dormant when topics absent)
+    wheel_odom_enable: true
+    wheel_xy_sigma: 0.03
+    wheel_slip_noise_ratio: 0.10
+    wheel_lio_mismatch_thresh_m: 0.30
+    wheel_lio_mismatch_inflate: 5.0
 
     # GTSAM iSAM2 solver & tilt-adaptive odometry noise
     relinearize_threshold: 0.05

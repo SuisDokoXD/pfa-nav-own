@@ -360,5 +360,44 @@ TEST(PoseGraphOptimizerTest, ClampedInformationIsAlwaysStrictlySpdAndReprojectsC
   EXPECT_NEAR(merged->points[0].y, 2.0f, 1e-4f);
 }
 
+TEST(PoseGraphOptimizerTest, WheelOdomRejectsHorizontalLioTeleportInSlamGraph)
+{
+  OptimizerParams params;
+  params.wheel_odom_enable = true;
+  params.wheel_xy_sigma = 0.03;
+  params.wheel_lio_mismatch_thresh_m = 0.30;
+  params.wheel_lio_mismatch_inflate = 6.0;
+  PoseGraphOptimizer opt(params);
+
+  ASSERT_TRUE(opt.addOdometryKeyFrame(0, makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)));
+  ASSERT_TRUE(opt.addOdometryKeyFrame(
+    1, makePose(0.8, 0.0, 0.0, 0.0, 0.0, 0.0), false, false, WheelOdomEdge{true, 0.8, 0.0, 0.8}));
+
+  // Straight tunnel impact: true motion is +0.8 m (x=1.6 m) measured by wheels,
+  // while Point-LIO teleports +1.7 m (x_odom = 2.5 m).
+  ASSERT_TRUE(opt.addOdometryKeyFrame(
+    2, makePose(2.5, 0.0, 0.0, 0.0, 0.0, 0.0), false, false, WheelOdomEdge{true, 0.8, 0.0, 0.8}));
+
+  EXPECT_EQ(opt.numWheelFactors(), 2u);
+  EXPECT_EQ(opt.numWheelLioMismatches(), 1u);
+  EXPECT_NEAR(opt.optimizedPose(2).translation().x(), 1.6, 0.10);
+}
+
+TEST(PoseGraphOptimizerTest, HuberWheelFactorResistsWheelSpinoutInSlamGraph)
+{
+  OptimizerParams params;
+  params.wheel_odom_enable = true;
+  PoseGraphOptimizer opt(params);
+
+  ASSERT_TRUE(opt.addOdometryKeyFrame(0, makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)));
+  // Robot pressed against wall: true & LIO motion is +0.10 m while spinning wheels report +2.0 m.
+  ASSERT_TRUE(opt.addOdometryKeyFrame(
+    1, makePose(0.10, 0.0, 0.0, 0.0, 0.0, 0.0), false, false, WheelOdomEdge{true, 2.0, 0.0, 2.0}));
+
+  EXPECT_EQ(opt.numWheelFactors(), 1u);
+  EXPECT_EQ(opt.numWheelLioMismatches(), 0u);
+  EXPECT_NEAR(opt.optimizedPose(1).translation().x(), 0.10, 0.05);
+}
+
 }  // namespace
 }  // namespace loop_closure_3d

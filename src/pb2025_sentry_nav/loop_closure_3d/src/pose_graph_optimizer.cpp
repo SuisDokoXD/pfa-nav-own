@@ -111,6 +111,8 @@ void PoseGraphOptimizer::reset()
   last_kf_id_ = 0;
   last_odom_pose_ = Eigen::Isometry3d::Identity();
   num_loop_factors_ = 0;
+  num_wheel_factors_ = 0;
+  num_wheel_lio_mismatches_ = 0;
   has_pending_large_loop_ = false;
   pending_large_loop_ = PendingLoop{};
 }
@@ -119,7 +121,8 @@ bool PoseGraphOptimizer::addOdometryKeyFrame(
   std::uint64_t id,
   const Eigen::Isometry3d & odom_pose,
   bool is_tilted,
-  bool crossed_lift)
+  bool crossed_lift,
+  const WheelOdomEdge & wheel)
 {
   if (!odom_pose.matrix().allFinite() || odom_poses_.count(id) > 0) {
     return false;
@@ -127,6 +130,8 @@ bool PoseGraphOptimizer::addOdometryKeyFrame(
 
   gtsam::NonlinearFactorGraph new_factors;
   gtsam::Values new_values;
+  bool attached_wheel = false;
+  bool wheel_lio_mismatch = false;
 
   if (!has_last_kf_) {
     gtsam::Vector6 sigmas;
@@ -140,21 +145,66 @@ bool PoseGraphOptimizer::addOdometryKeyFrame(
     const Eigen::Isometry3d rel_odom = last_odom_pose_.inverse() * odom_pose;
     const gtsam::Pose3 prev_opt = current_estimate_->at<gtsam::Pose3>(kfKey(last_kf_id_));
     const gtsam::Pose3 rel_gtsam = toGtsamPose(rel_odom);
-    const gtsam::Pose3 init_pose = prev_opt.compose(rel_gtsam);
+    gtsam::Pose3 init_pose = prev_opt.compose(rel_gtsam);
 
     const double rp_sigma = is_tilted ? params_.tilted_rp_sigma : params_.odom_rot_sigma;
+    double xy_sigma = params_.odom_xy_sigma;
     double z_sigma = is_tilted ? params_.tilted_z_sigma : params_.odom_z_sigma;
     if (crossed_lift) {
       z_sigma = std::hypot(z_sigma, params_.lift_z_sigma);
     }
 
+    const bool wheel_valid =
+      params_.wheel_odom_enable && wheel.valid && std::isfinite(wheel.dx_m) &&
+      std::isfinite(wheel.dy_m) && std::isfinite(wheel.distance_m);
+    Eigen::Isometry3d rel_wheel = rel_odom;
+    if (wheel_valid) {
+      rel_wheel.translation().x() = wheel.dx_m;
+      rel_wheel.translation().y() = wheel.dy_m;
+      const double lio_xy = std::hypot(rel_odom.translation().x(), rel_odom.translation().y());
+      const double wheel_xy = std::hypot(wheel.dx_m, wheel.dy_m);
+      const double diff_xy =
+        std::hypot(rel_odom.translation().x() - wheel.dx_m, rel_odom.translation().y() - wheel.dy_m);
+      // Asymmetric LIO teleport guard: inflate & Huber-cap Point-LIO XY only when LIO jumps
+      // significantly farther than grounded wheels (protects against wheel spin-out against walls).
+      if (
+        !is_tilted && diff_xy > params_.wheel_lio_mismatch_thresh_m &&
+        lio_xy > wheel_xy + params_.wheel_lio_mismatch_thresh_m)
+      {
+        wheel_lio_mismatch = true;
+        xy_sigma = std::max(xy_sigma * std::max(1.0, params_.wheel_lio_mismatch_inflate), diff_xy);
+        init_pose = prev_opt.compose(toGtsamPose(rel_wheel));
+      }
+    }
+
     gtsam::Vector6 sigmas;
-    sigmas << rp_sigma, rp_sigma, params_.odom_rot_sigma,
-      params_.odom_xy_sigma, params_.odom_xy_sigma, z_sigma;
-    auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+    sigmas << rp_sigma, rp_sigma, params_.odom_rot_sigma, xy_sigma, xy_sigma, z_sigma;
+    gtsam::SharedNoiseModel odom_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+    if (wheel_lio_mismatch) {
+      odom_noise = gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Huber::Create(params_.wheel_huber_k), odom_noise);
+    }
     new_factors.add(
       gtsam::BetweenFactor<gtsam::Pose3>(kfKey(last_kf_id_), kfKey(id), rel_gtsam, odom_noise));
     new_values.insert(kfKey(id), init_pose);
+
+    if (wheel_valid) {
+      double w_xy = std::hypot(
+        params_.wheel_xy_sigma,
+        params_.wheel_slip_noise_ratio * std::max(0.0, wheel.distance_m));
+      if (is_tilted) {
+        w_xy *= 2.0;
+      }
+      const double u = std::max(1.0, params_.wheel_unconstrained_sigma);
+      gtsam::Vector6 w_sigmas;
+      w_sigmas << u, u, u, w_xy, w_xy, u;
+      auto w_diag = gtsam::noiseModel::Diagonal::Sigmas(w_sigmas);
+      auto w_robust = gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Huber::Create(params_.wheel_huber_k), w_diag);
+      new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+        kfKey(last_kf_id_), kfKey(id), toGtsamPose(rel_wheel), w_robust));
+      attached_wheel = true;
+    }
   }
 
   try {
@@ -168,6 +218,12 @@ bool PoseGraphOptimizer::addOdometryKeyFrame(
   has_last_kf_ = true;
   last_kf_id_ = id;
   last_odom_pose_ = odom_pose;
+  if (attached_wheel) {
+    ++num_wheel_factors_;
+  }
+  if (wheel_lio_mismatch) {
+    ++num_wheel_lio_mismatches_;
+  }
   return true;
 }
 

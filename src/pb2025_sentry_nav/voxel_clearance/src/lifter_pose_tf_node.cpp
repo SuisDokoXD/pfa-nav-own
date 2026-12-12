@@ -43,8 +43,13 @@ public:
     lifter_state_topic_ = declare_parameter<std::string>("lifter_state_topic", "lifter_state");
     lifter_joint_rad_topic_ =
       declare_parameter<std::string>("lifter_joint_rad_topic", "lifter_joint_rad");
+    gimbal_rel_yaw_topic_ =
+      declare_parameter<std::string>("gimbal_rel_yaw_topic", "gimbal_rel_yaw");
     joint_states_topic_ = declare_parameter<std::string>("joint_states_topic", "joint_states");
     lifter_joint_name_ = declare_parameter<std::string>("lifter_joint_name", "lifter_joint");
+    gimbal_yaw_joint_name_ =
+      declare_parameter<std::string>("gimbal_yaw_joint_name", "gimbal_yaw_joint");
+    gimbal_yaw_sign_ = declare_parameter<double>("gimbal_yaw_sign", 1.0);
     publish_rate_hz_ = declare_parameter<double>("publish_rate_hz", 50.0);
 
     LifterHeightMapperConfig cfg;
@@ -66,6 +71,11 @@ public:
         lifter_joint_rad_topic_, 10,
         std::bind(&LifterPoseTfNode::hipAngleCallback, this, std::placeholders::_1));
     }
+    if (!gimbal_rel_yaw_topic_.empty() && !gimbal_yaw_joint_name_.empty()) {
+      gimbal_yaw_sub_ = create_subscription<std_msgs::msg::Float32>(
+        gimbal_rel_yaw_topic_, 20,
+        std::bind(&LifterPoseTfNode::gimbalRelYawCallback, this, std::placeholders::_1));
+    }
     joint_pub_ = create_publisher<sensor_msgs::msg::JointState>(joint_states_topic_, 10);
 
     const auto period_ms =
@@ -74,10 +84,11 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "lifter_pose_tf started: hip='%s' state='%s' -> joint='%s' on '%s' "
+      "lifter_pose_tf started: hip='%s' state='%s' gimbal_yaw='%s' -> joints=('%s','%s') on '%s' "
       "(TOP=%.5fm BOTTOM=%.5fm abs_height=%s)",
       lifter_joint_rad_topic_.c_str(), lifter_state_topic_.c_str(),
-      lifter_joint_name_.c_str(), joint_states_topic_.c_str(),
+      gimbal_rel_yaw_topic_.c_str(), lifter_joint_name_.c_str(),
+      gimbal_yaw_joint_name_.c_str(), joint_states_topic_.c_str(),
       cfg.pos_top_m, cfg.pos_bottom_m,
       cfg.transform_state_is_absolute_height ? "true" : "false");
   }
@@ -87,6 +98,16 @@ private:
   {
     std::lock_guard<std::mutex> lk(mtx_);
     mapper_.updateHipAngle(static_cast<double>(msg->data), now().seconds());
+  }
+
+  void gimbalRelYawCallback(const std_msgs::msg::Float32::ConstSharedPtr msg)
+  {
+    if (!std::isfinite(msg->data)) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    gimbal_rel_yaw_rad_ = gimbal_yaw_sign_ * static_cast<double>(msg->data);
+    has_gimbal_rel_yaw_ = true;
   }
 
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg)
@@ -106,28 +127,42 @@ private:
   {
     const auto stamp = now();
     double z_val = 0.0;
+    bool pub_yaw = false;
+    double yaw_val = 0.0;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       z_val = mapper_.currentPositionMeters(stamp.seconds());
+      pub_yaw = has_gimbal_rel_yaw_ && !gimbal_yaw_joint_name_.empty();
+      yaw_val = gimbal_rel_yaw_rad_;
     }
     sensor_msgs::msg::JointState js;
     js.header.stamp = stamp;
     js.name.push_back(lifter_joint_name_);
     js.position.push_back(z_val);
+    if (pub_yaw) {
+      js.name.push_back(gimbal_yaw_joint_name_);
+      js.position.push_back(yaw_val);
+    }
     joint_pub_->publish(js);
   }
 
   std::string lifter_state_topic_;
   std::string lifter_joint_rad_topic_;
+  std::string gimbal_rel_yaw_topic_;
   std::string joint_states_topic_;
   std::string lifter_joint_name_;
+  std::string gimbal_yaw_joint_name_;
+  double gimbal_yaw_sign_{1.0};
   double publish_rate_hz_{50.0};
 
   std::mutex mtx_;
   LifterHeightMapper mapper_;
+  bool has_gimbal_rel_yaw_{false};
+  double gimbal_rel_yaw_rad_{0.0};
 
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr state_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr hip_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gimbal_yaw_sub_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

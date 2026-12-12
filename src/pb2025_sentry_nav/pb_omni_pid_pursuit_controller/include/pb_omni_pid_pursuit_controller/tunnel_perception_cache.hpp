@@ -31,6 +31,7 @@
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tunnel_align/tunnel_geometry.hpp"
 
@@ -45,6 +46,9 @@ struct TunnelPerceptionConfig
   std::string tunnel_mask_topic = "tunnel_mask_map";
   std::string lifter_state_topic = "lifter_state";
   std::string gimbal_state_topic = "gimbal_state";
+  std::string gimbal_rel_yaw_topic = "gimbal_rel_yaw";
+  double gimbal_rel_yaw_sign = 1.0;
+  double gimbal_rel_yaw_timeout_sec = 0.25;
   std::string odom_topic = "odometry";
   std::string lidar_odom_topic = "lidar_odometry";
 
@@ -168,6 +172,7 @@ private:
   void lidarOdomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::SharedPtr msg);
   void gimbalStateCallback(const sensor_msgs::msg::Imu::SharedPtr msg);
+  void gimbalRelYawCallback(const std_msgs::msg::Float32::SharedPtr msg);
   void lowClearanceCallback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg);
   void tunnelMaskCallback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg);
 
@@ -186,6 +191,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr lidar_odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_state_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr gimbal_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gimbal_rel_yaw_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr low_clearance_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr tunnel_mask_sub_;
 
@@ -206,6 +212,9 @@ private:
 
   bool has_gimbal_imu_ = false;
   double gimbal_imu_yaw_rad_ = 0.0;
+  bool has_gimbal_rel_yaw_ = false;
+  double gimbal_rel_yaw_rad_ = 0.0;
+  rclcpp::Time latest_gimbal_rel_yaw_stamp_{0, 0, RCL_ROS_TIME};
   tunnel_align::CircularOffsetFilter imu_offset_filter_{0.2};
 
   bool has_low_clearance_map_ = false;

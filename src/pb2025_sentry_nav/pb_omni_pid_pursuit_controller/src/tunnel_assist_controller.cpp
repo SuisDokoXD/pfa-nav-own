@@ -207,6 +207,12 @@ void TunnelAssistController::loadParameters(
     declareAndGetParam(node, p("lifter_state_topic"), std::string("lifter_state"));
   cfg_.perception.gimbal_state_topic =
     declareAndGetParam(node, p("gimbal_state_topic"), std::string("gimbal_state"));
+  cfg_.perception.gimbal_rel_yaw_topic =
+    declareAndGetParam(node, p("gimbal_rel_yaw_topic"), std::string("gimbal_rel_yaw"));
+  cfg_.perception.gimbal_rel_yaw_sign =
+    declareAndGetParam(node, p("gimbal_rel_yaw_sign"), 1.0);
+  cfg_.perception.gimbal_rel_yaw_timeout_sec =
+    declareAndGetParam(node, p("gimbal_rel_yaw_timeout_sec"), 0.25);
   cfg_.perception.odom_topic =
     declareAndGetParam(node, p("odom_topic"), std::string("odometry"));
   cfg_.perception.lidar_odom_topic =

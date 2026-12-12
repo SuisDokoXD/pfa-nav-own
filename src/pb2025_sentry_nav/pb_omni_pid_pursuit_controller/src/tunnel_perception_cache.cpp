@@ -67,6 +67,11 @@ void TunnelPerceptionCache::configure(
       cfg_.gimbal_state_topic, 10,
       std::bind(&TunnelPerceptionCache::gimbalStateCallback, this, std::placeholders::_1));
   }
+  if (!cfg_.gimbal_rel_yaw_topic.empty()) {
+    gimbal_rel_yaw_sub_ = node->create_subscription<std_msgs::msg::Float32>(
+      cfg_.gimbal_rel_yaw_topic, 20,
+      std::bind(&TunnelPerceptionCache::gimbalRelYawCallback, this, std::placeholders::_1));
+  }
   if (!cfg_.low_clearance_map_topic.empty()) {
     low_clearance_sub_ = node->create_subscription<nav_msgs::msg::OccupancyGrid>(
       cfg_.low_clearance_map_topic, 5,
@@ -146,6 +151,19 @@ void TunnelPerceptionCache::gimbalStateCallback(const sensor_msgs::msg::Imu::Sha
   std::lock_guard<std::mutex> lk(data_mtx_);
   gimbal_imu_yaw_rad_ = tf2::getYaw(msg->orientation);
   has_gimbal_imu_ = true;
+}
+
+void TunnelPerceptionCache::gimbalRelYawCallback(const std_msgs::msg::Float32::SharedPtr msg)
+{
+  if (!std::isfinite(msg->data)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(data_mtx_);
+  gimbal_rel_yaw_rad_ = cfg_.gimbal_rel_yaw_sign * static_cast<double>(msg->data);
+  if (clock_) {
+    latest_gimbal_rel_yaw_stamp_ = clock_->now();
+  }
+  has_gimbal_rel_yaw_ = true;
 }
 
 void TunnelPerceptionCache::lowClearanceCallback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
@@ -440,7 +458,21 @@ RobotPoseOdom TunnelPerceptionCache::lookupRobotPoseOdom() const
   }
 
   out.chassis_yaw_rad = out.gimbal_yaw_rad;
-  if (tf_buffer_) {
+  bool used_direct_rel_yaw = false;
+  {
+    std::lock_guard<std::mutex> lk(data_mtx_);
+    if (
+      has_gimbal_rel_yaw_ && clock_ &&
+      (clock_->now() - latest_gimbal_rel_yaw_stamp_).seconds() <= cfg_.gimbal_rel_yaw_timeout_sec)
+    {
+      // Real-robot direct mechanical encoder fast-path:
+      // gimbal_rel_yaw = yaw_gimbal - yaw_chassis (CCW+) => yaw_chassis = yaw_gimbal - gimbal_rel_yaw
+      out.chassis_yaw_rad =
+        tunnel_align::normalizeAngleRad(out.gimbal_yaw_rad - gimbal_rel_yaw_rad_);
+      used_direct_rel_yaw = true;
+    }
+  }
+  if (!used_direct_rel_yaw && tf_buffer_) {
     try {
       const auto tf_c = tf_buffer_->lookupTransform(
         cfg_.odom_frame, cfg_.chassis_frame, tf2::TimePointZero, tf2::durationFromSec(0.03));

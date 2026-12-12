@@ -32,14 +32,17 @@
 #include <pcl/point_types.h>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include "loop_closure_3d/pose_graph_optimizer.hpp"
 #include "loop_closure_3d/stage3_tf_and_map.hpp"
+#include "loop_closure_3d/wheel_odom_integrator.hpp"
 #include "nav2_msgs/srv/clear_entire_costmap.hpp"
 #include "nav_msgs/msg/map_meta_data.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -88,6 +91,9 @@ private:
   void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
   void terrainMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg);
+  void lifterJointRadCallback(const std_msgs::msg::Float32::ConstSharedPtr msg);
+  void chassisTwistCallback(const geometry_msgs::msg::TwistStamped::ConstSharedPtr msg);
+  void gimbalRelYawCallback(const std_msgs::msg::Float32::ConstSharedPtr msg);
   void tunnelStatusCallback(const std_msgs::msg::String::ConstSharedPtr msg);
   void saveOptimizedPcdCallback(
     const std_srvs::srv::Trigger::Request::SharedPtr req,
@@ -116,6 +122,9 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr terrain_map_sub_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr lifter_hip_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr chassis_twist_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gimbal_rel_yaw_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tunnel_status_sub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr map_pub_;
@@ -139,6 +148,9 @@ private:
   std::string map_topic_;
   std::string map_metadata_topic_;
   std::string lifter_state_topic_;
+  std::string lifter_joint_rad_topic_;
+  std::string chassis_twist_topic_;
+  std::string gimbal_rel_yaw_topic_;
   std::string tunnel_align_status_topic_;
   std::string map_frame_;
   std::string odom_frame_;
@@ -172,6 +184,9 @@ private:
   double lift_settle_sec_;
   double lidar_z_offset_high_;
   double lidar_z_offset_low_;
+  double hip_q_min_rad_ = -1.2602;
+  double hip_q_max_rad_ = 0.0;
+  double hip_angle_timeout_sec_ = 0.5;
 
   // Stage 3: Live 2D TF publishing & asynchronous 2D /map re-rasterization
   bool publish_map_to_odom_tf_;
@@ -195,6 +210,13 @@ private:
   // Backend optimizer
   OptimizerParams opt_params_;
   std::unique_ptr<PoseGraphOptimizer> optimizer_;
+  WheelOdomIntegrator wheel_integrator_;
+  bool has_prev_kf_stamp_ = false;
+  double prev_kf_stamp_sec_ = 0.0;
+  double prev_kf_yaw_rad_ = 0.0;
+  bool has_hip_rad_ = false;
+  double last_hip_rad_sec_ = -1e9;
+  double hip_lidar_z_offset_ = 0.3048;
 
   // Thread-safe state (all protected by data_mtx_)
   mutable std::mutex data_mtx_;

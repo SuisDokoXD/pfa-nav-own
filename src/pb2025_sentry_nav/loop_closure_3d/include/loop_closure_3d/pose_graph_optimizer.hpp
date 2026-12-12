@@ -85,6 +85,24 @@ struct OptimizerParams
   int consecutive_kf_window = 4;
   double consecutive_consistency_trans_m = 0.30;
   double consecutive_consistency_yaw_deg = 8.0;
+
+  // Optional real-robot wheel odometry BetweenFactor + Point-LIO cross-check
+  // (dormant automatically when wheel topics are absent)
+  bool wheel_odom_enable = true;
+  double wheel_xy_sigma = 0.03;
+  double wheel_slip_noise_ratio = 0.10;
+  double wheel_unconstrained_sigma = 10.0;
+  double wheel_huber_k = 1.345;
+  double wheel_lio_mismatch_thresh_m = 0.30;
+  double wheel_lio_mismatch_inflate = 5.0;
+};
+
+struct WheelOdomEdge
+{
+  bool valid = false;
+  double dx_m = 0.0;        // body-frame (prev KF) horizontal X displacement (m)
+  double dy_m = 0.0;        // body-frame (prev KF) horizontal Y displacement (m)
+  double distance_m = 0.0;  // integrated wheel path length (m)
 };
 
 enum class LoopRejectReason
@@ -136,7 +154,8 @@ public:
     std::uint64_t id,
     const Eigen::Isometry3d & odom_pose,
     bool is_tilted = false,
-    bool crossed_lift = false);
+    bool crossed_lift = false,
+    const WheelOdomEdge & wheel = WheelOdomEdge{});
 
   /// Validate and insert a loop closure factor T_from_to (source=to_id aligned to target=from_id).
   /// H_gicp is the 6x6 right-perturbation Hessian in [so(3), R^3] ordering from small_gicp.
@@ -152,6 +171,8 @@ public:
   bool hasKeyFrame(std::uint64_t id) const;
   std::size_t numKeyFrames() const;
   std::size_t numLoopFactors() const;
+  std::size_t numWheelFactors() const { return num_wheel_factors_; }
+  std::size_t numWheelLioMismatches() const { return num_wheel_lio_mismatches_; }
 
   Eigen::Isometry3d optimizedPose(std::uint64_t id) const;
   Eigen::Isometry3d odometryPose(std::uint64_t id) const;
@@ -218,6 +239,8 @@ private:
   std::uint64_t last_kf_id_ = 0;
   Eigen::Isometry3d last_odom_pose_ = Eigen::Isometry3d::Identity();
   std::size_t num_loop_factors_ = 0;
+  std::size_t num_wheel_factors_ = 0;
+  std::size_t num_wheel_lio_mismatches_ = 0;
 
   bool has_pending_large_loop_ = false;
   PendingLoop pending_large_loop_;

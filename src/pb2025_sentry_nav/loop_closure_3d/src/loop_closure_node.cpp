@@ -249,6 +249,12 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   map_topic_ = this->declare_parameter<std::string>("map_topic", "map");
   map_metadata_topic_ = this->declare_parameter<std::string>("map_metadata_topic", "map_metadata");
   lifter_state_topic_ = this->declare_parameter<std::string>("lifter_state_topic", "lifter_state");
+  lifter_joint_rad_topic_ =
+    this->declare_parameter<std::string>("lifter_joint_rad_topic", "lifter_joint_rad");
+  chassis_twist_topic_ =
+    this->declare_parameter<std::string>("chassis_twist_topic", "chassis_odom_twist");
+  gimbal_rel_yaw_topic_ =
+    this->declare_parameter<std::string>("gimbal_rel_yaw_topic", "gimbal_rel_yaw");
   tunnel_align_status_topic_ =
     this->declare_parameter<std::string>("tunnel_align_status_topic", "tunnel_align_status");
   map_frame_ = this->declare_parameter<std::string>("map_frame", "map");
@@ -284,7 +290,11 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   lift_settle_sec_ = this->declare_parameter<double>("lift_settle_sec", 0.15);
   lidar_z_offset_high_ = this->declare_parameter<double>("lidar_z_offset_high", 0.3048);
   lidar_z_offset_low_ = this->declare_parameter<double>("lidar_z_offset_low", 0.2136);
+  hip_q_min_rad_ = this->declare_parameter<double>("hip_q_min_rad", -1.2602);
+  hip_q_max_rad_ = this->declare_parameter<double>("hip_q_max_rad", 0.0);
+  hip_angle_timeout_sec_ = this->declare_parameter<double>("hip_angle_timeout_sec", 0.5);
   current_lidar_z_offset_ = lidar_z_offset_high_;
+  hip_lidar_z_offset_ = lidar_z_offset_high_;
 
   // Stage 3: Live 2D TF publishing & asynchronous 2D /map re-rasterization (disabled in Phase 1)
   publish_map_to_odom_tf_ = this->declare_parameter<bool>("publish_map_to_odom_tf", false);
@@ -380,6 +390,16 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
     "consecutive_consistency_trans_m", opt_params_.consecutive_consistency_trans_m);
   opt_params_.consecutive_consistency_yaw_deg = this->declare_parameter<double>(
     "consecutive_consistency_yaw_deg", opt_params_.consecutive_consistency_yaw_deg);
+  opt_params_.wheel_odom_enable =
+    this->declare_parameter<bool>("wheel_odom_enable", opt_params_.wheel_odom_enable);
+  opt_params_.wheel_xy_sigma =
+    this->declare_parameter<double>("wheel_xy_sigma", opt_params_.wheel_xy_sigma);
+  opt_params_.wheel_slip_noise_ratio =
+    this->declare_parameter<double>("wheel_slip_noise_ratio", opt_params_.wheel_slip_noise_ratio);
+  opt_params_.wheel_lio_mismatch_thresh_m = this->declare_parameter<double>(
+    "wheel_lio_mismatch_thresh_m", opt_params_.wheel_lio_mismatch_thresh_m);
+  opt_params_.wheel_lio_mismatch_inflate = this->declare_parameter<double>(
+    "wheel_lio_mismatch_inflate", opt_params_.wheel_lio_mismatch_inflate);
 
   optimizer_ = std::make_unique<PoseGraphOptimizer>(opt_params_);
   accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
@@ -399,6 +419,22 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   lifter_sub_ = this->create_subscription<std_msgs::msg::Int32MultiArray>(
     lifter_state_topic_, 10,
     std::bind(&LoopClosureNode::lifterStateCallback, this, std::placeholders::_1));
+  if (!lifter_joint_rad_topic_.empty()) {
+    lifter_hip_sub_ = this->create_subscription<std_msgs::msg::Float32>(
+      lifter_joint_rad_topic_, 20,
+      std::bind(&LoopClosureNode::lifterJointRadCallback, this, std::placeholders::_1));
+  }
+  if (
+    opt_params_.wheel_odom_enable && !chassis_twist_topic_.empty() &&
+    !gimbal_rel_yaw_topic_.empty())
+  {
+    chassis_twist_sub_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
+      chassis_twist_topic_, 50,
+      std::bind(&LoopClosureNode::chassisTwistCallback, this, std::placeholders::_1));
+    gimbal_rel_yaw_sub_ = this->create_subscription<std_msgs::msg::Float32>(
+      gimbal_rel_yaw_topic_, 50,
+      std::bind(&LoopClosureNode::gimbalRelYawCallback, this, std::placeholders::_1));
+  }
   tunnel_status_sub_ = this->create_subscription<std_msgs::msg::String>(
     tunnel_align_status_topic_, 10,
     std::bind(&LoopClosureNode::tunnelStatusCallback, this, std::placeholders::_1));
@@ -536,6 +572,7 @@ void LoopClosureNode::odometryCallback(const nav_msgs::msg::Odometry::ConstShare
   latest_odom_time_ = stamp_time;
   latest_odom_pose_2d_ = Pose2D::fromIsometry3d(pose);
   has_odom_ = true;
+  wheel_integrator_.pushOdomYaw(stamp_sec, latest_odom_pose_2d_.yaw);
 }
 
 void LoopClosureNode::dynamicCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
@@ -710,6 +747,40 @@ void LoopClosureNode::lifterStateCallback(const std_msgs::msg::Int32MultiArray::
   }
 }
 
+void LoopClosureNode::lifterJointRadCallback(const std_msgs::msg::Float32::ConstSharedPtr msg)
+{
+  const double hip_rad = static_cast<double>(msg->data);
+  const double span = hip_q_min_rad_ - hip_q_max_rad_;
+  if (!std::isfinite(hip_rad) || std::abs(span) < 1e-6) {
+    return;
+  }
+  const double lift = std::clamp((hip_rad - hip_q_max_rad_) / span, 0.0, 1.0);
+  const double now_sec = this->now().seconds();
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  hip_lidar_z_offset_ = lidar_z_offset_low_ + lift * (lidar_z_offset_high_ - lidar_z_offset_low_);
+  last_hip_rad_sec_ = now_sec;
+  has_hip_rad_ = true;
+}
+
+void LoopClosureNode::gimbalRelYawCallback(const std_msgs::msg::Float32::ConstSharedPtr msg)
+{
+  const double now_sec = this->now().seconds();
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  wheel_integrator_.pushGimbalRelYaw(now_sec, static_cast<double>(msg->data));
+}
+
+void LoopClosureNode::chassisTwistCallback(
+  const geometry_msgs::msg::TwistStamped::ConstSharedPtr msg)
+{
+  double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+  if (stamp_sec <= 0.0) {
+    stamp_sec = this->now().seconds();
+  }
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  wheel_integrator_.pushChassisTwist(
+    stamp_sec, msg->twist.linear.x, msg->twist.linear.y, msg->twist.angular.z);
+}
+
 void LoopClosureNode::tunnelStatusCallback(const std_msgs::msg::String::ConstSharedPtr msg)
 {
   const std::string & s = msg->data;
@@ -845,7 +916,12 @@ void LoopClosureNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSh
       return;
     }
 
-    kf_pose = PoseGraphOptimizer::normalizeGroundPose(lidar_pose, current_lidar_z_offset_);
+    const double active_z_off =
+      (has_hip_rad_ && (now_sec - last_hip_rad_sec_) >= -0.1 &&
+       (now_sec - last_hip_rad_sec_) <= hip_angle_timeout_sec_)
+        ? hip_lidar_z_offset_
+        : current_lidar_z_offset_;
+    kf_pose = PoseGraphOptimizer::normalizeGroundPose(lidar_pose, active_z_off);
     if (!accumulated_cloud_->empty() && shouldAddKeyFrameLocked(kf_pose)) {
       create_kf = true;
       raw_to_process = accumulated_cloud_;
@@ -854,7 +930,7 @@ void LoopClosureNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSh
       crossed_lift = crossed_lift_pending_;
       crossed_lift_pending_ = false;
       lifter_pos_snap = lifter_pos_;
-      loff_snap = current_lidar_z_offset_;
+      loff_snap = active_z_off;
     }
   }
 
@@ -881,11 +957,20 @@ void LoopClosureNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSh
 
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
+    const double kf_yaw = std::atan2(kf_pose.linear()(1, 0), kf_pose.linear()(0, 0));
+    WheelOdomEdge wheel_edge;
+    if (has_prev_kf_stamp_ && opt_params_.wheel_odom_enable) {
+      wheel_edge = wheel_integrator_.consumeWindow(
+        prev_kf_stamp_sec_, stamp_sec, prev_kf_yaw_rad_, kf_yaw);
+    }
     new_id = next_keyframe_id_++;
-    if (!optimizer_->addOdometryKeyFrame(new_id, kf_pose, is_tilted, crossed_lift)) {
+    if (!optimizer_->addOdometryKeyFrame(new_id, kf_pose, is_tilted, crossed_lift, wheel_edge)) {
       RCLCPP_WARN(this->get_logger(), "Failed to add odometry keyframe %lu to iSAM2", new_id);
       return;
     }
+    has_prev_kf_stamp_ = true;
+    prev_kf_stamp_sec_ = stamp_sec;
+    prev_kf_yaw_rad_ = kf_yaw;
 
     KeyFrame kf;
     kf.id = new_id;
