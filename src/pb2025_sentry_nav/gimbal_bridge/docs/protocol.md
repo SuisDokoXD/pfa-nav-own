@@ -1,8 +1,7 @@
-# C 板串口协议对照表（过洞扩展版）
+# C 板串口协议对照表（水母哨兵统一版：52 B / 91 B）
 
-> 本文档对应 `gimbal_bridge` 包里的 `include/gimbal_bridge/sp_protocol.hpp`。
-> 与湖南大学原版 `master_process.h` 相比，**新增了升降/隧道字段，CRC 偏移也变了，属于不兼容改动**。
-> C 板固件与远端自瞄程序必须按本表同步修改。
+> 本文档对应 `gimbal_bridge` 包里的 `include/gimbal_bridge/sp_protocol.hpp`，并与电控仓库 `CwaysY/Jellyfish`（`chassis` / `nav` 分支）的 `modules/master_machine/master_process.h` **逐字节严格一致**。
+> 同时覆盖导航（过洞/升降/iSAM2 实测反馈）与自瞄（追击前馈/力矩/状态位/`cmd_seq`）。
 
 ---
 
@@ -19,56 +18,51 @@
 
 两个方向的帧长**不同**，必须按各自的 `sizeof` 收发：
 
-- 上位机 → C 板：**51 字节**
-- C 板 → 上位机：**61 字节**
+- 上位机 → C 板：**52 字节**
+- C 板 → 上位机：**91 字节**
 
 ---
 
-## 2. 上位机 → C 板：`VisionToGimbal`（51 字节）
+## 2. 上位机 → C 板：`VisionToGimbal`（52 字节）
 
 | 偏移 | 字段 | 类型 | 大小 | 说明 |
 |---:|---|---|---:|---|
 | 0 | `head[0]` | uint8 | 1 | 固定 `'S'` = 0x53 |
 | 1 | `head[1]` | uint8 | 1 | 固定 `'P'` = 0x50 |
-| 2 | `mode` | uint8 | 1 | 0=不控制 1=控云台 2=控云台+开火 |
-| 3 | `yaw` | float32 | 4 | 云台偏航目标角，弧度 |
-| 7 | `yaw_vel` | float32 | 4 | 偏航角速度前馈 |
-| 11 | `yaw_acc` | float32 | 4 | 偏航角加速度前馈 |
-| 15 | `pitch` | float32 | 4 | 云台俯仰目标角，弧度 |
-| 19 | `pitch_vel` | float32 | 4 | 俯仰角速度前馈 |
-| 23 | `pitch_acc` | float32 | 4 | 俯仰角加速度前馈 |
-| 27 | `vx` | float32 | 4 | 底盘前进速度，m/s |
-| 31 | `vy` | float32 | 4 | 底盘左向速度，m/s |
-| 35 | `angle_diff` | float32 | 4 | 目标与云台当前朝向的角差，弧度 |
-| **39** | **`vw`** | float32 | 4 | **新增** 底盘旋转速度，rad/s |
-| **43** | **`desire_lifter_pos`** | uint8 | 1 | **新增** 升降目标：0=顶 1=底 2=中，**255=保持不变** |
-| **44** | **`tunnel_align_active`** | uint8 | 1 | **新增** 请求底盘航向对齐，1=请求 |
-| **45** | **`tunnel_align_angle_deg`** | float32 | 4 | **新增** 对齐目标角，度 |
-| **49** | `crc16` | uint16 | 2 | **偏移变更**（原 39）前 49 字节的 CRC |
-| | | | **51** | |
+| 2 | `mode` | uint8 | 1 | 0=不控云台不开火（允许纯导航底盘受控） 1=控云台不开火 2=控云台并开火 |
+| 3 | `yaw` | float32 | 4 | 云台世界系偏航目标角，弧度（俯视逆时针为正） |
+| 7 | `yaw_vel` | float32 | 4 | 偏航角速度前馈，rad/s |
+| 11 | `yaw_acc` | float32 | 4 | 偏航角加速度前馈，rad/s² |
+| 15 | `pitch` | float32 | 4 | 云台俯仰目标角，弧度（右手系低头为正） |
+| 19 | `pitch_vel` | float32 | 4 | 俯仰角速度前馈，rad/s |
+| 23 | `pitch_acc` | float32 | 4 | 俯仰角加速度前馈，rad/s² |
+| 27 | `vx` | float32 | 4 | 云台枪口系前向速度，m/s |
+| 31 | `vy` | float32 | 4 | 云台枪口系左向速度，m/s |
+| 35 | `angle_diff` | float32 | 4 | 旧版导航转向角差，弧度（常规自瞄与新版导航发 0） |
+| **39** | **`vw`** | float32 | 4 | 小陀螺目标角速度，rad/s（CCW+，0=停转不自旋） |
+| **43** | **`desire_lifter_pos`** | uint8 | 1 | 升降目标：0=顶 1=底 2=中，**255=保持不变** |
+| **44** | **`tunnel_align_active`** | uint8 | 1 | 请求过洞底盘航向对齐，1=请求 |
+| **45** | **`tunnel_align_angle_deg`** | float32 | 4 | 过洞对齐目标角（底盘目标相对云台朝向，deg，CCW+） |
+| **49** | **`cmd_seq`** | uint8 | 1 | **新增** 指令序号，每发一包自增 +1（自然回绕），下位机用 `ack_cmd_seq` 回执 |
+| **50** | `crc16` | uint16 | 2 | **偏移变更**（原 49）前 50 字节的 CRC |
+| | | | **52** | |
 
-`mode` 语义保持不变：
-
-- `0`：不接管云台，`yaw`/`pitch`/`vx`/`vy` 全部应被忽略
-- `1`：接管云台，不开火
-- `2`：接管云台并允许开火
-
-**安全约定**：`desire_lifter_pos = 255` 表示"不要动升降"，上电与急停时应保持该值。
+**安全约定**：`desire_lifter_pos = 255` 表示"不要动升降"，上电与急停时应保持该值；断发超过 200 ms 电控自动回退安全/手动状态。
 
 ---
 
-## 3. C 板 → 上位机：`GimbalToVision`（61 字节）
+## 3. C 板 → 上位机：`GimbalToVision`（91 字节）
 
 | 偏移 | 字段 | 类型 | 大小 | 说明 |
 |---:|---|---|---:|---|
 | 0 | `head[0]` | uint8 | 1 | `'S'` |
 | 1 | `head[1]` | uint8 | 1 | `'P'` |
 | 2 | `mode` | uint8 | 1 | C 板当前模式 |
-| 3 | `q[4]` | float32×4 | 16 | 云台姿态四元数，顺序 **w x y z** |
-| 19 | `yaw` | float32 | 4 | 云台偏航角，弧度 |
-| 23 | `yaw_vel` | float32 | 4 | 偏航角速度 |
-| 27 | `pitch` | float32 | 4 | 云台俯仰角，弧度 |
-| 31 | `pitch_vel` | float32 | 4 | 俯仰角速度 |
+| 3 | `q[4]` | float32×4 | 16 | 云台系→世界系四元数，顺序 **w x y z**（不含横滚） |
+| 19 | `yaw` | float32 | 4 | 世界系累计偏航角，弧度（CCW+） |
+| 23 | `yaw_vel` | float32 | 4 | 机体 z 轴偏航角速度，rad/s |
+| 27 | `pitch` | float32 | 4 | 世界系俯仰角，弧度（右手系低头为正） |
+| 31 | `pitch_vel` | float32 | 4 | 机体 y 轴俯仰角速度，rad/s |
 | 35 | `bullet_speed` | float32 | 4 | 弹速，m/s |
 | 39 | `bullet_count` | uint16 | 2 | 累计发弹数 |
 | 41 | `projectile_allowance` | uint16 | 2 | 剩余允许发弹量 |
@@ -77,12 +71,22 @@
 | 47 | `current_base_hp` | uint16 | 2 | 基地血量 |
 | 49 | `game_state` | uint8 | 1 | 0未开始 1准备 2自检 3倒计时 4比赛中 5结算 |
 | 50 | `stage_remain_time` | uint16 | 2 | 当前阶段剩余，秒 |
-| **52** | **`lifter_current_pos`** | uint8 | 1 | **新增** 当前档位：0=顶 1=底 2=中 |
-| **53** | **`is_transformable`** | uint8 | 1 | **新增** 1=可变形；0=正在变形或卡住 |
-| **54** | **`tunnel_yaw_aligned`** | uint8 | 1 | **新增** 1=航向对齐完成 |
-| **55** | **`transform_state`** | float32 | 4 | **新增** 变形进度，0~100（百分比） |
-| **59** | `crc16` | uint16 | 2 | **偏移变更**（原 52）前 59 字节的 CRC |
-| | | | **61** | |
+| **52** | **`lifter_current_pos`** | uint8 | 1 | 当前档位：0=顶 1=底 2=中 |
+| **53** | **`is_transformable`** | uint8 | 1 | 1=升降已到位且趋稳；0=正在升降或未进入 ACTIVE |
+| **54** | **`tunnel_yaw_aligned`** | uint8 | 1 | 1=过洞底盘航向对齐完成 |
+| **55** | **`transform_state`** | float32 | 4 | 归一化高度进度，0~100%（0=最低，100=最高） |
+| **59** | **`lifter_joint_rad`** | float32 | 4 | 四腿髋角实测均值（rad，0=最低，负=升高） |
+| **63** | **`gimbal_rel_yaw_rad`** | float32 | 4 | 云台相对底盘机械 yaw（rad，`[-π, π]`，CCW+） |
+| **67** | **`chassis_vx_mps`** | float32 | 4 | 底盘系前向速度（m/s，前 +X） |
+| **71** | **`chassis_vy_mps`** | float32 | 4 | 底盘系左向速度（m/s，左 +Y） |
+| **75** | **`chassis_wz_radps`** | float32 | 4 | 底盘角速度（rad/s，CCW+） |
+| **79** | **`mcu_time_us`** | uint32 | 4 | 姿态欧拉角到达时刻（us，DWT 32 位自然回绕） |
+| **83** | **`yaw_torque_mNm`** | int16 | 2 | yaw 电机反馈力矩（mN·m） |
+| **85** | **`pitch_torque_mNm`** | int16 | 2 | pitch 电机反馈力矩（mN·m） |
+| **87** | **`flags`** | uint8 | 1 | bit0 链路在线 / bit1 yaw 高力矩 / bit2 pitch 高力矩 / bit3 拨弹中 / bit4 卡弹 / bit5 云台跟视觉 |
+| **88** | **`ack_cmd_seq`** | uint8 | 1 | 最近一包校验通过的下行 `cmd_seq` 回执 |
+| **89** | `crc16` | uint16 | 2 | **偏移变更**（原 59）前 89 字节的 CRC |
+| | | | **91** | |
 
 `q[4]` 顺序是 **w x y z**。由四元数求偏航角：
 
@@ -135,39 +139,34 @@ if (crc16(buf, N - 2) != got) { /* 丢弃该帧 */ }
 
 ## 5. 与旧版的差异（改固件时重点看这里）
 
-| 项 | 旧版 | 新版 | 影响 |
+| 项 | 旧版（51/61） | 统一版（52/91） | 影响 |
 |---|---|---|---|
-| `VisionToGimbal` 大小 | 41 | **51** | 收包长度为 51 才算完整帧 |
-| `GimbalToVision` 大小 | 54 | **61** | 发包长度为 61 |
-| `VisionToGimbal.crc16` 偏移 | 39 | **49** | CRC 位置变了，不兼容 |
-| `GimbalToVision.crc16` 偏移 | 52 | **59** | 同上 |
-| 前 39 / 52 字节 | — | **完全不变** | 原有字段偏移没动 |
+| `VisionToGimbal` 大小 | 51 | **52** | 收包长度为 52，偏移 49 新增 `cmd_seq` |
+| `GimbalToVision` 大小 | 61 | **91** | 发包长度为 91，追加 24 B iSAM2 + 6 B 自瞄字段 |
+| `VisionToGimbal.crc16` 偏移 | 49 | **50** | CRC 覆盖前 50 字节 |
+| `GimbalToVision.crc16` 偏移 | 59 | **89** | CRC 覆盖前 89 字节 |
+| 前 49 / 59 字节 | — | **完全不变** | 原有字段偏移没动 |
 
-**只算旧版 41 / 54 字节的固件会一帧都收不到**，因为长度和 CRC 位置都对不上。
+**只算旧版 51 / 61 字节的两端会一帧都收不到**，因为长度和 CRC 位置都对不上。
 
 ---
 
-## 6. C 板固件移植清单
+## 6. ROS 2 话题映射（`gimbal_bridge_node`）
 
-1. 把 `VisionToGimbal_s` 结构体按第 2 节扩到 51 字节，`crc16` 放到末尾
-2. 把 `GimbalToVision_s` 按第 3 节扩到 61 字节，`crc16` 放到末尾
-3. 收包状态机：找 `'S' 'P'` → 等满 **51** 字节 → 校验 CRC → 解析
-4. 发包：填满 61 字节 → 计算 CRC → 写入 `[59],[60]`（小端）
-5. 实现三个新输入：
-   - `vw` → 底盘角速度（如果底盘做全向解算）
-   - `desire_lifter_pos` → 升降目标，**收到 255 时保持不动**
-   - `tunnel_align_active` / `tunnel_align_angle_deg` → 航向对齐闭环
-6. 回填四个新输出：
-   - `lifter_current_pos`：当前档位
-   - `is_transformable`：卡住或运动中填 0
-   - `tunnel_yaw_aligned`：对齐完成填 1
-   - `transform_state`：0~100 的百分比
-
-### 需要注意的坑
-
-- **`desire_lifter_pos` 默认值必须是 255**，否则上电瞬间可能误触发升降
-- `transform_state` 是 float，在 55 偏移处**非 4 字节对齐**，ARM 上请用 `memcpy` 读写，不要直接 `*(float*)(buf+55)`
-- 旧的 `mode` 语义不变，但导航接管底盘时建议约定 `mode=1` 且 `yaw/pitch` 保持当前值，避免云台跳动
+| 方向 | 话题 | 类型 | 对应字段 |
+|---|---|---|---|
+| 订阅 | `/cmd_vel` | `geometry_msgs/Twist` | `linear.x/y -> vx/vy`, `angular.z -> vw` |
+| 订阅 | `/gimbal_aim` | `geometry_msgs/Vector3` | `x -> yaw`, `y -> pitch`, `z -> mode` |
+| 订阅 | `/lifter_cmd` | `std_msgs/UInt8` | `data -> desire_lifter_pos`（0 顶 / 1 底 / 2 中 / 255 不动） |
+| 订阅 | `/tunnel_align` | `geometry_msgs/Vector3` | `x -> tunnel_align_angle_deg`, `y != 0 -> tunnel_align_active` |
+| 订阅 | `/auto_aim_enable` | `std_msgs/Bool` | `false` 时强制 `mode=0` |
+| 发布 | `/gimbal_state` | `sensor_msgs/Imu` | `orientation=q`, `angular_velocity=[yaw_vel, pitch_vel, mode]` |
+| 发布 | `/lifter_state` | `std_msgs/Int32MultiArray` | `[lifter_current_pos, is_transformable, transform_state*100, tunnel_yaw_aligned]` |
+| 发布 | `/chassis_odom_twist` | `geometry_msgs/TwistStamped` | `chassis_vx_mps`, `chassis_vy_mps`, `chassis_wz_radps`（`base_footprint`） |
+| 发布 | `/gimbal_rel_yaw` | `std_msgs/Float32` | `gimbal_rel_yaw_rad`（rad，CCW+） |
+| 发布 | `/lifter_joint_rad` | `std_msgs/Float32` | `lifter_joint_rad`（rad，四腿实测均值） |
+| 发布 | `/mcu_feedback_flags` | `std_msgs/UInt8` | `flags`（bit0 链路在线 / bit5 云台跟视觉） |
+| 发布 | `/gimbal_rx_hz` | `std_msgs/Float32` | C 板实际接收帧率（Hz） |
 
 ---
 

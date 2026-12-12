@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -88,6 +89,11 @@ public:
     pub_rate_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rx_hz", 10);
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
     pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("/lifter_state", 10);
+    // 91 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
+    pub_chassis_twist_ = create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
+    pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rel_yaw", 10);
+    pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("/lifter_joint_rad", 10);
+    pub_mcu_flags_ = create_publisher<std_msgs::msg::UInt8>("/mcu_feedback_flags", 10);
 
     if (fd_ >= 0) {
       read_thread_ = std::thread(&GimbalBridge::readLoop, this);
@@ -202,8 +208,10 @@ private:
 
   void publishState(const GimbalToVision & f)
   {
+    const auto stamp = now();
+
     sensor_msgs::msg::Imu imu;
-    imu.header.stamp = now();
+    imu.header.stamp = stamp;
     imu.header.frame_id = "gimbal";
     imu.orientation.w = f.q[0];
     imu.orientation.x = f.q[1];
@@ -221,6 +229,26 @@ private:
     lift.data[2] = static_cast<int32_t>(f.transform_state * 100.0F);
     lift.data[3] = static_cast<int32_t>(f.tunnel_yaw_aligned);
     pub_lifter_->publish(lift);
+
+    geometry_msgs::msg::TwistStamped tw;
+    tw.header.stamp = stamp;
+    tw.header.frame_id = "base_footprint";
+    tw.twist.linear.x = f.chassis_vx_mps;
+    tw.twist.linear.y = f.chassis_vy_mps;
+    tw.twist.angular.z = f.chassis_wz_radps;
+    pub_chassis_twist_->publish(tw);
+
+    std_msgs::msg::Float32 rel_yaw;
+    rel_yaw.data = f.gimbal_rel_yaw_rad;
+    pub_gimbal_rel_yaw_->publish(rel_yaw);
+
+    std_msgs::msg::Float32 hip_rad;
+    hip_rad.data = f.lifter_joint_rad;
+    pub_lifter_joint_rad_->publish(hip_rad);
+
+    std_msgs::msg::UInt8 mcu_flags;
+    mcu_flags.data = f.flags;
+    pub_mcu_flags_->publish(mcu_flags);
   }
 
   void txLoop()
@@ -239,6 +267,7 @@ private:
         tx.desire_lifter_pos = lifter_cmd_;
         tx.tunnel_align_active = align_active_;
         tx.tunnel_align_angle_deg = align_angle_deg_;
+        tx.cmd_seq = tx_seq_++;
       }
       finalizeTx(tx);
       const ssize_t w = ::write(fd_, &tx, sizeof(tx));
@@ -248,9 +277,9 @@ private:
       }
       if (print_tx_ && logged < 5) {
         RCLCPP_INFO(get_logger(),
-                    "tx mode=%u yaw=%.3f pitch=%.3f vx=%.3f vy=%.3f vw=%.3f "
+                    "tx seq=%u mode=%u yaw=%.3f pitch=%.3f vx=%.3f vy=%.3f vw=%.3f "
                     "lifter=%u align=%u/%.1fdeg crc=0x%04X",
-                    tx.mode, tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
+                    tx.cmd_seq, tx.mode, tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
                     tx.desire_lifter_pos, tx.tunnel_align_active,
                     tx.tunnel_align_angle_deg, tx.crc16);
         ++logged;
@@ -261,6 +290,7 @@ private:
     VisionToGimbal tx;
     tx.mode = 0;
     tx.desire_lifter_pos = LIFTER_NO_CHANGE;
+    tx.cmd_seq = tx_seq_++;
     finalizeTx(tx);
     if (::write(fd_, &tx, sizeof(tx)) < 0) {
       // best effort on shutdown
@@ -288,6 +318,7 @@ private:
   uint8_t lifter_cmd_ = LIFTER_NO_CHANGE;
   uint8_t align_active_ = 0;
   float align_angle_deg_ = 0.0F;
+  uint8_t tx_seq_ = 0;
   bool enable_ = true;
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
@@ -298,6 +329,10 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr pub_state_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_rate_;
   rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr pub_lifter_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr pub_chassis_twist_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_gimbal_rel_yaw_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_lifter_joint_rad_;
+  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr pub_mcu_flags_;
 };
 
 }  // namespace gimbal_bridge
