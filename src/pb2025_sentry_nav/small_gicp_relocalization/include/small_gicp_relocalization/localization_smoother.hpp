@@ -86,6 +86,24 @@ struct SmootherParams
 
   // Huber robust kernel scale on GICP prior factor
   double huber_k = 1.345;
+
+  // Optional real-robot wheel odometry BetweenFactor + Point-LIO cross-check
+  // (automatically dormant when wheel measurement is not supplied)
+  bool wheel_odom_enable = true;
+  double wheel_xy_sigma = 0.03;               // base horizontal wheel displacement sigma (m)
+  double wheel_slip_noise_ratio = 0.10;       // distance-proportional slip sigma (10%)
+  double wheel_unconstrained_sigma = 10.0;    // unconstrained rot / Z sigma
+  double wheel_huber_k = 1.345;               // Huber robust kernel protects against wheel slip
+  double wheel_lio_mismatch_thresh_m = 0.30;  // inflate LIO XY sigma when LIO jumps beyond wheel
+  double wheel_lio_mismatch_inflate = 5.0;    // LIO XY sigma multiplier on suspected LIO blowup
+};
+
+struct WheelOdomMeasurement
+{
+  bool valid = false;
+  double dx_m = 0.0;        // body-frame (t_{k-1}) horizontal X displacement (m)
+  double dy_m = 0.0;        // body-frame (t_{k-1}) horizontal Y displacement (m)
+  double distance_m = 0.0;  // integrated wheel path length (m) for slip noise scaling
 };
 
 struct GicpMeasurement
@@ -126,6 +144,9 @@ struct SmootherStepResult
   double lambda_max_t = 0.0;
   int degenerate_trans_axes = 0;
   bool solver_recovered = false;
+  bool wheel_factor_attached = false;
+  bool wheel_lio_mismatch = false;
+  double wheel_lio_diff_m = 0.0;
 
   bool priorAccepted() const
   {
@@ -165,7 +186,8 @@ public:
   /// Advance the fixed-lag smoother by one registration step.
   SmootherStepResult update(
     double stamp_sec, const Eigen::Isometry3d & T_odom_body, const GicpMeasurement & measurement,
-    bool is_tilted = false, bool crossed_lift = false);
+    bool is_tilted = false, bool crossed_lift = false,
+    const WheelOdomMeasurement & wheel = WheelOdomMeasurement{});
 
   const SmootherParams & params() const { return params_; }
 

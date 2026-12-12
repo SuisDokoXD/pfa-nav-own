@@ -170,6 +170,14 @@ if(BUILD_TESTING)
     ${PCL_LIBRARIES}
   )
 
+  ament_add_gtest(test_wheel_odom_integrator
+    test/test_wheel_odom_integrator.cpp
+  )
+  target_include_directories(test_wheel_odom_integrator PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS}
+  )
+
   ament_add_gtest(test_coarse_relocalizer
     test/test_coarse_relocalizer.cpp
   )

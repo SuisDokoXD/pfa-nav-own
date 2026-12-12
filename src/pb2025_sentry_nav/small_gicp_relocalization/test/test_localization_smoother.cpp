@@ -398,5 +398,73 @@ TEST(LocalizationSmootherTest, RealisticMeanErrorPureZJumpAcceptedWithoutStall)
   EXPECT_EQ(rb.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
 }
 
+TEST(LocalizationSmootherTest, WheelOdomRejectsHorizontalLioTeleportInDegenerateTunnel)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.wheel_odom_enable = true;
+  params.wheel_xy_sigma = 0.03;
+  params.wheel_lio_mismatch_thresh_m = 0.30;
+  params.wheel_lio_mismatch_inflate = 6.0;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.05};
+    WheelOdomMeasurement w{true, 0.2, 0.0, 0.2};
+    const auto r = smoother.update(0.5 * k, p, m, false, false, w);
+    ASSERT_TRUE(r.priorAccepted());
+    EXPECT_TRUE(r.wheel_factor_attached);
+    EXPECT_FALSE(r.wheel_lio_mismatch);
+  }
+
+  // Inside a 1-axis degenerate straight tunnel (X corridor unobservable in GICP):
+  // True motion is dx = +0.20 m (x = 1.00 m), wheels measure +0.20 m,
+  // but Point-LIO glitches and teleports +0.90 m (x_odom = 1.70 m)!
+  Eigen::Matrix<double, 6, 6> H_tun = Eigen::Matrix<double, 6, 6>::Zero();
+  H_tun.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+  H_tun.bottomRightCorner<3, 3>() = Eigen::Vector3d(400.0, 2e5, 2e5).asDiagonal();
+
+  const auto odom_glitch = makePose(1.70, 0.0, 0.0, 0.0, 0.0, 0.0);
+  const auto gicp_tun = makePose(1.65, 0.0, 0.0, 0.0, 0.0, 0.0);  // slid along degenerate X
+  GicpMeasurement mt{true, true, gicp_tun, H_tun, 0.90, 0.08};
+  WheelOdomMeasurement w_true{true, 0.20, 0.0, 0.20};
+
+  const auto r = smoother.update(2.5, odom_glitch, mt, false, false, w_true);
+  EXPECT_TRUE(r.wheel_factor_attached);
+  EXPECT_TRUE(r.wheel_lio_mismatch);
+  // Wheel factor anchors X close to true 1.00 m instead of following LIO glitch to 1.70 m!
+  EXPECT_NEAR(r.T_map_body_opt.translation().x(), 1.00, 0.15);
+}
+
+TEST(LocalizationSmootherTest, HuberWheelFactorResistsWheelSpinoutAgainstWall)
+{
+  SmootherParams params;
+  params.warmup_frames = 3;
+  params.wheel_odom_enable = true;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 4; ++k) {
+    const auto p = makePose(0.2 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Robot pressed against a wall: true & LIO & GICP displacement is 0.02 m,
+  // while spinning wheels falsely report +1.80 m!
+  const auto p_true = makePose(0.82, 0.0, 0.0, 0.0, 0.0, 0.0);
+  GicpMeasurement m_good{true, true, p_true, makeIsoHessian(), 0.96, 0.04};
+  WheelOdomMeasurement w_spinout{true, 1.80, 0.0, 1.80};
+
+  const auto r = smoother.update(2.5, p_true, m_good, false, false, w_spinout);
+  EXPECT_TRUE(r.priorAccepted());
+  EXPECT_TRUE(r.wheel_factor_attached);
+  // Asymmetric guard must NOT inflate LIO during wheel spinout!
+  EXPECT_FALSE(r.wheel_lio_mismatch);
+  EXPECT_NEAR(r.T_map_body_opt.translation().x(), 0.82, 0.03);
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization

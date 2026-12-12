@@ -34,6 +34,8 @@ public:
     port_ = declare_parameter<std::string>("port", "/dev/ttyACM0");
     baud_ = declare_parameter<int>("baud", 115200);
     tx_rate_ = declare_parameter<double>("tx_rate_hz", 100.0);
+    ros_pub_rate_ = declare_parameter<double>("ros_pub_rate_hz", 100.0);
+    cmd_vel_timeout_sec_ = declare_parameter<double>("cmd_vel_timeout_sec", 0.5);
     default_mode_ = declare_parameter<int>("default_mode", 0);
     print_tx_ = declare_parameter<bool>("print_tx", false);
     mode_ = static_cast<uint8_t>(default_mode_);
@@ -53,6 +55,8 @@ public:
         vx_ = static_cast<float>(msg->linear.x);
         vy_ = static_cast<float>(msg->linear.y);
         vw_ = static_cast<float>(msg->angular.z);
+        last_cmd_vel_time_ = std::chrono::steady_clock::now();
+        has_cmd_vel_ = true;
       });
 
     // gimbal aim: x -> yaw, y -> pitch, z -> mode
@@ -161,6 +165,14 @@ private:
     acc.reserve(4096);
     uint8_t chunk[1024];
     auto last_stat = std::chrono::steady_clock::now();
+    auto last_pub = std::chrono::steady_clock::time_point{};
+    const double min_pub_period_sec = (ros_pub_rate_ > 0.0) ? (1.0 / ros_pub_rate_) : 0.0;
+    bool has_prev_state = false;
+    uint8_t prev_mode = 0;
+    uint8_t prev_lifter_pos = LIFTER_NO_CHANGE;
+    uint8_t prev_transformable = 0;
+    uint8_t prev_aligned = 0;
+    uint8_t prev_flags = 0;
     int frames_since = 0;
 
     while (!quit_) {
@@ -180,8 +192,27 @@ private:
         GimbalToVision frame;
         std::memcpy(&frame, acc.data() + i, sizeof(frame));
         if (checkRx(frame)) {
-          publishState(frame);
           ++frames_since;
+          const auto now_tp = std::chrono::steady_clock::now();
+          const bool state_edge = !has_prev_state ||
+            frame.mode != prev_mode ||
+            frame.lifter_current_pos != prev_lifter_pos ||
+            frame.is_transformable != prev_transformable ||
+            frame.tunnel_yaw_aligned != prev_aligned ||
+            frame.flags != prev_flags;
+          const double since_pub = has_prev_state
+            ? std::chrono::duration<double>(now_tp - last_pub).count()
+            : 1e9;
+          if (state_edge || since_pub >= min_pub_period_sec) {
+            publishState(frame);
+            last_pub = now_tp;
+            has_prev_state = true;
+            prev_mode = frame.mode;
+            prev_lifter_pos = frame.lifter_current_pos;
+            prev_transformable = frame.is_transformable;
+            prev_aligned = frame.tunnel_yaw_aligned;
+            prev_flags = frame.flags;
+          }
           i += sizeof(frame);
         } else {
           ++i;
@@ -258,12 +289,15 @@ private:
       VisionToGimbal tx;
       {
         std::lock_guard<std::mutex> lk(mtx_);
+        const bool cmd_vel_stale = has_cmd_vel_ && cmd_vel_timeout_sec_ > 0.0 &&
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - last_cmd_vel_time_).count() >
+            cmd_vel_timeout_sec_;
         tx.mode = enable_ ? mode_ : 0;
         tx.yaw = yaw_;
         tx.pitch = pitch_;
-        tx.vx = vx_;
-        tx.vy = vy_;
-        tx.vw = vw_;
+        tx.vx = cmd_vel_stale ? 0.0F : vx_;
+        tx.vy = cmd_vel_stale ? 0.0F : vy_;
+        tx.vw = cmd_vel_stale ? 0.0F : vw_;
         tx.desire_lifter_pos = lifter_cmd_;
         tx.tunnel_align_active = align_active_;
         tx.tunnel_align_angle_deg = align_angle_deg_;
@@ -300,6 +334,8 @@ private:
   std::string port_;
   int baud_ = 115200;
   double tx_rate_ = 100.0;
+  double ros_pub_rate_ = 100.0;
+  double cmd_vel_timeout_sec_ = 0.5;
   int default_mode_ = 0;
   bool print_tx_ = false;
   int period_ms_ = 10;
@@ -312,6 +348,8 @@ private:
   float vx_ = 0.0F;
   float vy_ = 0.0F;
   float vw_ = 0.0F;
+  bool has_cmd_vel_ = false;
+  std::chrono::steady_clock::time_point last_cmd_vel_time_{};
   float yaw_ = 0.0F;
   float pitch_ = 0.0F;
   uint8_t mode_ = 0;

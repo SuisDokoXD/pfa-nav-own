@@ -72,6 +72,9 @@ rclcpp_components_register_node(voxel_clearance_component
 add_executable(lifter_pose_tf_node
   src/lifter_pose_tf_node.cpp
 )
+target_include_directories(lifter_pose_tf_node PRIVATE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
 ament_target_dependencies(lifter_pose_tf_node
   rclcpp
   sensor_msgs
@@ -112,6 +115,12 @@ if(BUILD_TESTING)
   )
   ament_target_dependencies(test_pose_sync
     tf2_ros
+  )
+  ament_add_gtest(test_lifter_height_mapper
+    test/test_lifter_height_mapper.cpp
+  )
+  target_include_directories(test_lifter_height_mapper PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
 endif()
 

@@ -6,6 +6,10 @@ gimbal_bridge:
     baud: 115200
     # frame rate for VisionToGimbal (C board sends ~1000 Hz back)
     tx_rate_hz: 100.0
+    # ROS 2 DDS publish rate cap (Hz); state changes (lifter/align/mode/flags) publish immediately
+    ros_pub_rate_hz: 100.0
+    # zero vx/vy/vw if /cmd_vel stops arriving for longer than this (<=0 disables for manual --once tests)
+    cmd_vel_timeout_sec: 0.5
     # mode used before /gimbal_aim arrives. 0 = do not take over the gimbal.
     default_mode: 0
     # log the first few outgoing frames (useful when bringing the link up)

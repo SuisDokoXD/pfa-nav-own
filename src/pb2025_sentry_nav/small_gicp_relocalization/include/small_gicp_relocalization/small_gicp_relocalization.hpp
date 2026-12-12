@@ -23,6 +23,7 @@
 
 #include "Eigen/Geometry"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "pcl/io/pcd_io.h"
 #include "rclcpp/rclcpp.hpp"
@@ -37,6 +38,8 @@
 #include "small_gicp_relocalization/prior_map_dynamic_filter.hpp"
 #include "small_gicp_relocalization/registration_throttle.hpp"
 #include "small_gicp_relocalization/scan_window_buffer.hpp"
+#include "small_gicp_relocalization/wheel_odom_integrator.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -54,6 +57,8 @@ private:
   void registeredPcdCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::SharedPtr msg);
+  void chassisTwistCallback(const geometry_msgs::msg::TwistStamped::SharedPtr msg);
+  void gimbalRelYawCallback(const std_msgs::msg::Float32::SharedPtr msg);
   Eigen::Affine3d poseVectorToAffine(const std::vector<double> & pose) const;
   void loadGlobalMap(const std::string & file_name);
   void performRegistration();
@@ -64,6 +69,8 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr chassis_twist_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gimbal_rel_yaw_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dynamic_cloud_pub_;
 
@@ -95,6 +102,8 @@ private:
   std::string scan_topic_;
   std::string odom_topic_;
   std::string lifter_state_topic_;
+  std::string chassis_twist_topic_;
+  std::string gimbal_rel_yaw_topic_;
   std::string prior_pcd_file_;
   std::string base_frame_;
   std::string robot_base_frame_;
@@ -129,6 +138,12 @@ private:
 
   SmootherParams smoother_params_;
   std::unique_ptr<LocalizationSmoother> smoother_;
+  WheelOdomIntegrator wheel_integrator_;
+  bool has_prev_smoother_odom_ = false;
+  double prev_smoother_odom_stamp_sec_ = 0.0;
+  double prev_smoother_odom_yaw_rad_ = 0.0;
+  std::size_t wheel_factors_used_ = 0;
+  std::size_t wheel_lio_mismatches_ = 0;
   PriorMapDynamicFilterParams dyn_filter_params_;
   PriorMapDynamicFilter dyn_filter_;
   bool enable_coarse_relocalization_ = true;

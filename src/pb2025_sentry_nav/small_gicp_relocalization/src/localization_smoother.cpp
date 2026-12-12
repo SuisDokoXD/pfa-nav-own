@@ -172,7 +172,7 @@ Eigen::Isometry3d LocalizationSmoother::predictMapBody(const Eigen::Isometry3d &
 
 SmootherStepResult LocalizationSmoother::update(
   double stamp_sec, const Eigen::Isometry3d & T_odom_body, const GicpMeasurement & measurement,
-  bool is_tilted, bool crossed_lift)
+  bool is_tilted, bool crossed_lift, const WheelOdomMeasurement & wheel)
 {
   SmootherStepResult out;
   if (!initialized_) {
@@ -307,9 +307,9 @@ SmootherStepResult LocalizationSmoother::update(
     return out;
   }
 
-  // Distance-, tilt-, and lift-adaptive odometry BetweenFactor noise
+  // Distance-, tilt-, lift-, and wheel-cross-check-adaptive odometry BetweenFactor noise
   const double step_dist = rel_odom.translation().norm();
-  const double sigma_xy =
+  double sigma_xy =
     std::hypot(params_.odom_xy_sigma, params_.odom_dist_noise_ratio * step_dist);
   double sigma_z = is_tilted
                      ? params_.tilted_z_sigma
@@ -321,11 +321,48 @@ SmootherStepResult LocalizationSmoother::update(
     // Allow iSAM2 to absorb an accepted pure-Z odometry jump cleanly without distorting XY/yaw
     sigma_z = std::max(sigma_z, std::max(0.25, 0.5 * out.innovation_z_m));
   }
+
+  const bool wheel_valid =
+    params_.wheel_odom_enable && wheel.valid && std::isfinite(wheel.dx_m) &&
+    std::isfinite(wheel.dy_m) && std::isfinite(wheel.distance_m);
+  if (wheel_valid) {
+    const double lio_xy = std::hypot(rel_odom.translation().x(), rel_odom.translation().y());
+    const double wheel_xy = std::hypot(wheel.dx_m, wheel.dy_m);
+    out.wheel_lio_diff_m =
+      std::hypot(rel_odom.translation().x() - wheel.dx_m, rel_odom.translation().y() - wheel.dy_m);
+    // Asymmetric LIO-blowup guard: inflate Point-LIO XY noise only when LIO reports a much
+    // larger horizontal jump than grounded wheels (prevents wheel spin-out against a wall from
+    // weakening accurate LIO).
+    if (
+      !is_tilted && out.wheel_lio_diff_m > params_.wheel_lio_mismatch_thresh_m &&
+      lio_xy > wheel_xy + params_.wheel_lio_mismatch_thresh_m)
+    {
+      out.wheel_lio_mismatch = true;
+      sigma_xy = std::max(sigma_xy * std::max(1.0, params_.wheel_lio_mismatch_inflate), out.wheel_lio_diff_m);
+    }
+  }
+
   const double sigma_rp = is_tilted ? params_.tilted_rp_sigma : params_.odom_rot_sigma;
 
   gtsam::Vector6 odom_sigmas;
   odom_sigmas << sigma_rp, sigma_rp, params_.odom_rot_sigma, sigma_xy, sigma_xy, sigma_z;
-  auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(odom_sigmas);
+  gtsam::SharedNoiseModel odom_noise = gtsam::noiseModel::Diagonal::Sigmas(odom_sigmas);
+  if (out.wheel_lio_mismatch) {
+    odom_noise = gtsam::noiseModel::Robust::Create(
+      gtsam::noiseModel::mEstimator::Huber::Create(params_.huber_k), odom_noise);
+  }
+
+  Eigen::Isometry3d rel_wheel = rel_odom;
+  Eigen::Isometry3d T_init = T_pred;
+  if (wheel_valid) {
+    rel_wheel.translation().x() = wheel.dx_m;
+    rel_wheel.translation().y() = wheel.dy_m;
+    if (out.wheel_lio_mismatch) {
+      // Linearize iSAM2 around the wheel-predicted XY instead of the glitched LIO pose so the
+      // Huber wheel factor stays inside its quadratic region rather than the saturated tail.
+      T_init = last_map_body_opt_ * rel_wheel;
+    }
+  }
 
   const std::uint64_t new_id = next_key_id_++;
   gtsam::NonlinearFactorGraph new_factors;
@@ -334,8 +371,27 @@ SmootherStepResult LocalizationSmoother::update(
 
   new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
     poseKey(last_key_id_), poseKey(new_id), toGtsamPose(rel_odom), odom_noise));
-  new_values.insert(poseKey(new_id), toGtsamPose(T_pred));
+  new_values.insert(poseKey(new_id), toGtsamPose(T_init));
   new_stamps[poseKey(new_id)] = safe_stamp;
+
+  if (wheel_valid) {
+    // Huber-robust 2D horizontal wheel displacement factor (anchors degenerate corridor axis
+    // while Huber + slip-adaptive sigma prevent wheel spin-out from distorting valid LiDAR).
+    double w_xy =
+      std::hypot(params_.wheel_xy_sigma, params_.wheel_slip_noise_ratio * std::max(0.0, wheel.distance_m));
+    if (is_tilted) {
+      w_xy *= 2.0;  // steeper slopes experience higher omni-wheel slip
+    }
+    const double u = std::max(1.0, params_.wheel_unconstrained_sigma);
+    gtsam::Vector6 wheel_sigmas;
+    wheel_sigmas << u, u, u, w_xy, w_xy, u;
+    auto wheel_diag = gtsam::noiseModel::Diagonal::Sigmas(wheel_sigmas);
+    auto wheel_robust = gtsam::noiseModel::Robust::Create(
+      gtsam::noiseModel::mEstimator::Huber::Create(params_.wheel_huber_k), wheel_diag);
+    new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+      poseKey(last_key_id_), poseKey(new_id), toGtsamPose(rel_wheel), wheel_robust));
+    out.wheel_factor_attached = true;
+  }
 
   if (attach_prior) {
     auto gaussian = gtsam::noiseModel::Gaussian::Information(H_shaped);

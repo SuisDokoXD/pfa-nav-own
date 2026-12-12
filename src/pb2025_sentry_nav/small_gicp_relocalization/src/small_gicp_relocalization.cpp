@@ -154,6 +154,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("scan_topic", "registered_scan");
   this->declare_parameter("odom_topic", "lidar_odometry");
   this->declare_parameter("lifter_state_topic", "lifter_state");
+  this->declare_parameter("chassis_twist_topic", "chassis_odom_twist");
+  this->declare_parameter("gimbal_rel_yaw_topic", "gimbal_rel_yaw");
   this->declare_parameter("base_frame", "");
   this->declare_parameter("robot_base_frame", "");
   this->declare_parameter("lidar_frame", "");
@@ -196,6 +198,14 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("smoother_max_trans_info", smoother_params_.max_trans_info);
   this->declare_parameter("smoother_max_rot_info", smoother_params_.max_rot_info);
   this->declare_parameter("smoother_huber_k", smoother_params_.huber_k);
+  this->declare_parameter("smoother_wheel_odom_enable", smoother_params_.wheel_odom_enable);
+  this->declare_parameter("smoother_wheel_xy_sigma", smoother_params_.wheel_xy_sigma);
+  this->declare_parameter(
+    "smoother_wheel_slip_noise_ratio", smoother_params_.wheel_slip_noise_ratio);
+  this->declare_parameter(
+    "smoother_wheel_lio_mismatch_thresh_m", smoother_params_.wheel_lio_mismatch_thresh_m);
+  this->declare_parameter(
+    "smoother_wheel_lio_mismatch_inflate", smoother_params_.wheel_lio_mismatch_inflate);
 
   // Optional prior-map residual dynamic object filter (default false preserves legacy/reality 100%)
   this->declare_parameter("dynamic_filter_enable", dyn_filter_params_.enable);
@@ -254,6 +264,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("scan_topic", scan_topic_);
   this->get_parameter("odom_topic", odom_topic_);
   this->get_parameter("lifter_state_topic", lifter_state_topic_);
+  this->get_parameter("chassis_twist_topic", chassis_twist_topic_);
+  this->get_parameter("gimbal_rel_yaw_topic", gimbal_rel_yaw_topic_);
   this->get_parameter("base_frame", base_frame_);
   this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("lidar_frame", lidar_frame_);
@@ -293,6 +305,13 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("smoother_max_trans_info", smoother_params_.max_trans_info);
   this->get_parameter("smoother_max_rot_info", smoother_params_.max_rot_info);
   this->get_parameter("smoother_huber_k", smoother_params_.huber_k);
+  this->get_parameter("smoother_wheel_odom_enable", smoother_params_.wheel_odom_enable);
+  this->get_parameter("smoother_wheel_xy_sigma", smoother_params_.wheel_xy_sigma);
+  this->get_parameter("smoother_wheel_slip_noise_ratio", smoother_params_.wheel_slip_noise_ratio);
+  this->get_parameter(
+    "smoother_wheel_lio_mismatch_thresh_m", smoother_params_.wheel_lio_mismatch_thresh_m);
+  this->get_parameter(
+    "smoother_wheel_lio_mismatch_inflate", smoother_params_.wheel_lio_mismatch_inflate);
 
   this->get_parameter("dynamic_filter_enable", dyn_filter_params_.enable);
   this->get_parameter("dynamic_dist_thresh_m", dyn_filter_params_.dist_thresh_m);
@@ -337,6 +356,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   if (use_isam2_smoother_) {
     smoother_ = std::make_unique<LocalizationSmoother>(smoother_params_);
+    WheelOdomIntegratorParams wparams;
+    if (old_lidar_pose_.size() >= 2) {
+      wparams.lever_arm_x_m = old_lidar_pose_[0];
+      wparams.lever_arm_y_m = old_lidar_pose_[1];
+    }
+    wheel_integrator_.setParams(wparams);
   }
 
   accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
@@ -360,6 +385,19 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, 20,
       std::bind(&SmallGicpRelocalizationNode::odometryCallback, this, std::placeholders::_1));
+    if (
+      smoother_params_.wheel_odom_enable && !chassis_twist_topic_.empty() &&
+      !gimbal_rel_yaw_topic_.empty())
+    {
+      chassis_twist_sub_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
+        chassis_twist_topic_, 50,
+        std::bind(
+          &SmallGicpRelocalizationNode::chassisTwistCallback, this, std::placeholders::_1));
+      gimbal_rel_yaw_sub_ = this->create_subscription<std_msgs::msg::Float32>(
+        gimbal_rel_yaw_topic_, 50,
+        std::bind(
+          &SmallGicpRelocalizationNode::gimbalRelYawCallback, this, std::placeholders::_1));
+    }
   }
 
   if (freeze_during_lift_) {
@@ -559,6 +597,28 @@ void SmallGicpRelocalizationNode::odometryCallback(const nav_msgs::msg::Odometry
   latest_odom_body_ = pose;
   latest_odom_stamp_sec_ = rclcpp::Time(msg->header.stamp).seconds();
   has_odom_ = true;
+  const double odom_yaw = std::atan2(pose.linear()(1, 0), pose.linear()(0, 0));
+  wheel_integrator_.pushOdomYaw(latest_odom_stamp_sec_, odom_yaw);
+}
+
+void SmallGicpRelocalizationNode::gimbalRelYawCallback(
+  const std_msgs::msg::Float32::SharedPtr msg)
+{
+  const double stamp_sec = this->now().seconds();
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  wheel_integrator_.pushGimbalRelYaw(stamp_sec, static_cast<double>(msg->data));
+}
+
+void SmallGicpRelocalizationNode::chassisTwistCallback(
+  const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+{
+  double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+  if (stamp_sec <= 0.0) {
+    stamp_sec = this->now().seconds();
+  }
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  wheel_integrator_.pushChassisTwist(
+    stamp_sec, msg->twist.linear.x, msg->twist.linear.y, msg->twist.angular.z);
 }
 
 void SmallGicpRelocalizationNode::lifterStateCallback(
@@ -771,10 +831,15 @@ void SmallGicpRelocalizationNode::performRegistration()
       smoother_reset_pending_ = false;
     }
 
+    const double curr_odom_yaw = std::atan2(odom_body.linear()(1, 0), odom_body.linear()(0, 0));
     if (do_reset || !smoother_->isInitialized()) {
       smoother_->reset(seed_map_to_odom, odom_body, odom_stamp_sec);
       coarse_anchor_map_body_ = seed_map_to_odom * odom_body;
       has_coarse_anchor_ = true;
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      has_prev_smoother_odom_ = true;
+      prev_smoother_odom_stamp_sec_ = odom_stamp_sec;
+      prev_smoother_odom_yaw_rad_ = curr_odom_yaw;
     }
 
     const Eigen::Isometry3d pred_map_body = smoother_->predictMapBody(odom_body);
@@ -866,8 +931,22 @@ void SmallGicpRelocalizationNode::performRegistration()
     const bool is_tilted =
       LocalizationSmoother::isPoseTilted(odom_body, smoother_params_.tilt_threshold_deg);
 
+    WheelOdomMeasurement wheel_meas;
+    {
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      if (has_prev_smoother_odom_ && smoother_params_.wheel_odom_enable) {
+        wheel_meas = wheel_integrator_.consumeWindow(
+          prev_smoother_odom_stamp_sec_, odom_stamp_sec,
+          prev_smoother_odom_yaw_rad_, curr_odom_yaw);
+      }
+      has_prev_smoother_odom_ = true;
+      prev_smoother_odom_stamp_sec_ = odom_stamp_sec;
+      prev_smoother_odom_yaw_rad_ = curr_odom_yaw;
+    }
+
     const auto t_sm0 = std::chrono::steady_clock::now();
-    const auto step = smoother_->update(odom_stamp_sec, odom_body, meas, is_tilted, crossed_lift);
+    const auto step =
+      smoother_->update(odom_stamp_sec, odom_body, meas, is_tilted, crossed_lift, wheel_meas);
     const auto t_sm1 = std::chrono::steady_clock::now();
 
     const bool poor_fit =
@@ -959,6 +1038,12 @@ void SmallGicpRelocalizationNode::performRegistration()
       last_mean_error_ = meas.mean_error;
       last_lambda_min_t_ = step.lambda_min_t;
       last_lambda_max_t_ = step.lambda_max_t;
+      if (step.wheel_factor_attached) {
+        ++wheel_factors_used_;
+      }
+      if (step.wheel_lio_mismatch) {
+        ++wheel_lio_mismatches_;
+      }
       if (step.priorAccepted()) {
         ++reg_accepted_;
         if (step.degenerate_trans_axes > 0) {
@@ -1174,12 +1259,13 @@ void SmallGicpRelocalizationNode::publishDiagnostics()
   RCLCPP_INFO(
     this->get_logger(),
     "[SGR_DIAG] mode=%s regs=%zu acc=%zu odom_only=%zu degen=%zu "
-    "rej(inl=%zu,err=%zu,innov=%zu) drop_lift=%zu coarse=%zu/%zu avg_reg=%.2fms avg_smooth=%.2fms "
+    "rej(inl=%zu,err=%zu,innov=%zu) drop_lift=%zu coarse=%zu/%zu wheel=%zu(lio_mis=%zu) avg_reg=%.2fms avg_smooth=%.2fms "
     "dyn(en=%d,runs=%zu,avg_pts=%.1f,avg_pct=%.1f%%,fb=%zu,avg=%.2fms) "
     "last(inl=%.2f,err=%.3f,lmin=%.0f,lmax=%.0f)",
     use_isam2_smoother_ ? "isam2" : "stateless", reg_total_, reg_accepted_, reg_odom_only_,
     reg_degen_steps_, reg_rej_inlier_, reg_rej_error_, reg_rej_innov_, dropped_lift_scans_,
-    coarse_reloc_successes_, coarse_reloc_attempts_, avg_reg,
+    coarse_reloc_successes_, coarse_reloc_attempts_, wheel_factors_used_, wheel_lio_mismatches_,
+    avg_reg,
     avg_sm, dyn_filter_params_.enable ? 1 : 0, dyn_filter_runs_, avg_dyn_pts, avg_dyn_pct,
     dyn_fallback_count_, avg_dyn_ms, last_inlier_ratio_, last_mean_error_, last_lambda_min_t_,
     last_lambda_max_t_);
@@ -1223,6 +1309,8 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
     {
       std::lock_guard<std::mutex> dlock(data_mtx_);
       scan_window_.clear();
+      wheel_integrator_.reset();
+      has_prev_smoother_odom_ = false;
     }
   } catch (tf2::TransformException & ex) {
     RCLCPP_WARN(

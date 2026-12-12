@@ -238,6 +238,14 @@ small_gicp_relocalization:
     smoother_init_max_trans_innovation_m: 1.80
     smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
+    # Optional real-robot MCU wheel-odom + gimbal_rel_yaw fusion (dormant automatically when topics absent)
+    smoother_wheel_odom_enable: True
+    smoother_wheel_xy_sigma: 0.03
+    smoother_wheel_slip_noise_ratio: 0.10
+    smoother_wheel_lio_mismatch_thresh_m: 0.30
+    smoother_wheel_lio_mismatch_inflate: 5.0
+    chassis_twist_topic: "chassis_odom_twist"
+    gimbal_rel_yaw_topic: "gimbal_rel_yaw"
     scan_topic: "registered_scan_static"
     # Layer 1: prior-map residual + cluster dynamic robot rejection (catches moving AND parked robots)
     dynamic_filter_enable: True
