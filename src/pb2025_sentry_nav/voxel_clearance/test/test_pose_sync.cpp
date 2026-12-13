@@ -192,4 +192,14 @@ TEST(PoseSyncUtilsTest, LookupValidatedPoseAcceptsExactAndSmoothRejectsGapAndBou
   // 5) Extrapolating past history bounds -> rejected!
   EXPECT_FALSE(lookupValidatedPose(history, 10.50, tf, bz));
   EXPECT_FALSE(lookupValidatedPose(history, 9.90, tf, bz));
+
+  // 6) Pure horizontal turret yaw spin (18 deg in 100 ms = 3.14 rad/s, 0 deg tilt) -> accepted!
+  std::deque<TimedPose> spin_history;
+  pushOdomPoseHistory(spin_history, {20.0, makeTransform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0});
+  pushOdomPoseHistory(
+    spin_history, {20.1, makeTransform(0.1, 0.0, 0.0, 0.0, 0.0, 18.0 * kDeg), 0.0});
+  EXPECT_TRUE(lookupValidatedPose(spin_history, 20.05, tf, bz));
+  double r = 0.0, p = 0.0, y = 0.0;
+  tf2::Matrix3x3(tf.getRotation()).getRPY(r, p, y);
+  EXPECT_NEAR(y, 9.0 * kDeg, 1e-4);
 }

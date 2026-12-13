@@ -20,6 +20,7 @@
 #include "nav2_core/exceptions.hpp"
 #include "nav2_util/geometry_utils.hpp"
 #include "nav2_util/node_utils.hpp"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 using nav2_util::declare_parameter_if_not_declared;
 using nav2_util::geometry_utils::euclidean_distance;
@@ -364,10 +365,11 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
 
   // Build O(1) costmap query from robot base frame into local costmap frame
   geometry_msgs::msg::PoseStamped robot_pose_in_costmap;
-  CostQuery cost_query = nullptr;
-  if (transformPose(costmap_ros_->getGlobalFrameID(), pose, robot_pose_in_costmap)) {
-    cost_query = makeRobotFrameCostQuery(robot_pose_in_costmap);
+  if (!transformPose(costmap_ros_->getGlobalFrameID(), pose, robot_pose_in_costmap)) {
+    throw nav2_core::PlannerException(
+      "Unable to transform robot pose into local costmap frame for collision checking.");
   }
+  CostQuery cost_query = makeRobotFrameCostQuery(robot_pose_in_costmap);
 
   // Find velocity-scaled lookahead distance and clamp carrot by chord deviation & costmap LOS
   double lookahead_dist = getLookAheadDistance(velocity);
@@ -536,24 +538,32 @@ nav_msgs::msg::Path OmniPidPursuitController::transformGlobalPlan(
     transformation_begin, global_plan_.poses.end(),
     [&](const auto & pose) { return euclidean_distance(pose, robot_pose) > max_costmap_extent; });
 
-  // Lambda to transform a PoseStamped from global frame to local
-  auto transform_global_pose_to_local = [&](const auto & global_plan_pose) {
-    geometry_msgs::msg::PoseStamped stamped_pose, transformed_pose;
-    stamped_pose.header.frame_id = global_plan_.header.frame_id;
-    stamped_pose.header.stamp = robot_pose.header.stamp;
-    stamped_pose.pose = global_plan_pose.pose;
-    transformPose(costmap_ros_->getBaseFrameID(), stamped_pose, transformed_pose);
-    transformed_pose.pose.position.z = 0.0;
-    return transformed_pose;
-  };
+  // Look up global_plan -> robot base transform ONCE instead of repeating up to ~60 TF lookups
+  // per control tick (eliminates redundant lookups, discarded errors, and multi-second stalls).
+  const std::string base_frame = costmap_ros_->getBaseFrameID();
+  geometry_msgs::msg::TransformStamped tf_base_from_global;
+  try {
+    tf_base_from_global = tf_->lookupTransform(
+      base_frame, global_plan_.header.frame_id, tf2_ros::fromMsg(robot_pose.header.stamp),
+      transform_tolerance_);
+  } catch (const tf2::TransformException & ex) {
+    throw nav2_core::PlannerException(
+      std::string("Unable to transform global plan into base frame: ") + ex.what());
+  }
 
-  // Transform the near part of the global plan into the robot's frame of reference.
+  // Transform the near part of the global plan into the robot's frame of reference in memory.
   nav_msgs::msg::Path transformed_plan;
-  std::transform(
-    transformation_begin, transformation_end, std::back_inserter(transformed_plan.poses),
-    transform_global_pose_to_local);
-  transformed_plan.header.frame_id = costmap_ros_->getBaseFrameID();
+  transformed_plan.header.frame_id = base_frame;
   transformed_plan.header.stamp = robot_pose.header.stamp;
+  transformed_plan.poses.reserve(
+    static_cast<size_t>(std::distance(transformation_begin, transformation_end)));
+  for (auto it = transformation_begin; it != transformation_end; ++it) {
+    geometry_msgs::msg::PoseStamped transformed_pose;
+    transformed_pose.header = transformed_plan.header;
+    tf2::doTransform(it->pose, transformed_pose.pose, tf_base_from_global);
+    transformed_pose.pose.position.z = 0.0;
+    transformed_plan.poses.push_back(std::move(transformed_pose));
+  }
 
   // Remove the portion of the global plan that we've already passed so we don't
   // process it on the next iteration (this is called path pruning)

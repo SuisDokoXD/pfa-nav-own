@@ -275,11 +275,13 @@ small_gicp_relocalization:
 
 prior_pcd_publisher:
   ros__parameters:
+    lidar_frame: "livox_horizontal_link"
     old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
 
 pointcloud_to_laserscan:
   ros__parameters:
     use_sim_time: false
+    transform_tolerance: 0.10
     # Use world-stabilized gimbal_yaw (not spinning base_footprint) so chassis spin
     # never causes timestamp-skew rotational smearing in slam_toolbox /map.
     target_frame: gimbal_yaw
@@ -492,6 +494,7 @@ local_costmap:
       publish_frequency: 1.0
       global_frame: odom
       robot_base_frame: gimbal_yaw_fake
+      transform_tolerance: 0.15
       rolling_window: true
       width: 6
       height: 6
@@ -540,6 +543,7 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
+      transform_tolerance: 0.15
       # 0.27 m topological planning radius keeps genuine 0.795 m doorways open in SmacPlanner2D
       # even under realistic dual-Mid360 range noise + extrinsic/time-skew wall smear (~8-9 cm/side);
       # local_costmap stays strictly at 0.36 m (0.31 m with tunnel override) for spinning-corner safety.
@@ -576,7 +580,7 @@ global_costmap:
         blocked_tunnel_obstacles:
           data_type: PointCloud2
           topic: <robot_namespace>/blocked_tunnel_obstacles
-          sensor_frame: livox_horizontal_link
+          sensor_frame: ""
           marking: True
           clearing: False
           min_obstacle_height: -1.5
@@ -657,6 +661,10 @@ smoother_server:
 behavior_server:
   ros__parameters:
     use_sim_time: false
+    # ROS 2 Humble BehaviorServer reads costmap_topic & footprint_topic (not local/global_*_topic).
+    # Bind them to global_costmap so collision checks match global_frame: map & BackUpFreeSpace!
+    costmap_topic: global_costmap/costmap_raw
+    footprint_topic: global_costmap/published_footprint
     local_costmap_topic: local_costmap/costmap_raw
     global_costmap_topic: global_costmap/costmap_raw
     local_footprint_topic: local_costmap/published_footprint

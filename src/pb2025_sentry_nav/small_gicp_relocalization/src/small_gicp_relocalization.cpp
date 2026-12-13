@@ -357,13 +357,15 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   }
   previous_result_t_ = result_t_;
 
+  if (old_lidar_pose_.size() >= 2) {
+    turret_lever_arm_.x() = old_lidar_pose_[0];
+    turret_lever_arm_.y() = old_lidar_pose_[1];
+  }
   if (use_isam2_smoother_) {
     smoother_ = std::make_unique<LocalizationSmoother>(smoother_params_);
     WheelOdomIntegratorParams wparams;
-    if (old_lidar_pose_.size() >= 2) {
-      wparams.lever_arm_x_m = old_lidar_pose_[0];
-      wparams.lever_arm_y_m = old_lidar_pose_[1];
-    }
+    wparams.lever_arm_x_m = turret_lever_arm_.x();
+    wparams.lever_arm_y_m = turret_lever_arm_.y();
     wheel_integrator_.setParams(wparams);
   }
 
@@ -384,10 +386,14 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     scan_topic_, 10,
     std::bind(&SmallGicpRelocalizationNode::registeredPcdCallback, this, std::placeholders::_1));
 
-  if (use_isam2_smoother_) {
+  // Always subscribe to odom_topic_ so RegistrationThrottle and publish_2d_tf_ lever-arm
+  // compensation work in both iSAM2 and stateless modes.
+  if (!odom_topic_.empty()) {
     odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, 20,
       std::bind(&SmallGicpRelocalizationNode::odometryCallback, this, std::placeholders::_1));
+  }
+  if (use_isam2_smoother_) {
     if (
       smoother_params_.wheel_odom_enable && !chassis_twist_topic_.empty() &&
       !gimbal_rel_yaw_topic_.empty())
@@ -740,11 +746,43 @@ void SmallGicpRelocalizationNode::performRegistration()
       const bool in_warmup = (use_isam2_smoother_ && smoother_) ? smoother_->inWarmup() : (reg_total_ < 3);
       double moved_dist = 0.0;
       double rotated_deg = 0.0;
+      if (!has_turret_lever_arm_tf_ && !robot_base_frame_.empty() && !lidar_frame_.empty()) {
+        try {
+          if (tf_buffer_->canTransform(robot_base_frame_, lidar_frame_, tf2::TimePointZero)) {
+            const auto tf_g_l =
+              tf_buffer_->lookupTransform(robot_base_frame_, lidar_frame_, tf2::TimePointZero);
+            turret_lever_arm_ = Eigen::Vector3d(
+              tf_g_l.transform.translation.x, tf_g_l.transform.translation.y,
+              tf_g_l.transform.translation.z);
+            has_turret_lever_arm_tf_ = true;
+            if (use_isam2_smoother_) {
+              WheelOdomIntegratorParams wparams;
+              wparams.lever_arm_x_m = turret_lever_arm_.x();
+              wparams.lever_arm_y_m = turret_lever_arm_.y();
+              wheel_integrator_.setParams(wparams);
+            }
+          }
+        } catch (const tf2::TransformException &) {
+          // Retry on next cycle
+        }
+      }
       if (has_last_reg_state_) {
+        // Compute displacement at turret spin center (undoing off-center LiDAR lever arm) so
+        // pure in-place gimbal patrol spin does not defeat stationary_register_period_sec.
+        const Eigen::Vector3d lever_arm(turret_lever_arm_.x(), turret_lever_arm_.y(), 0.0);
+        const Eigen::Vector3d p_prev_center = last_reg_odom_body_ * (-lever_arm);
+        const Eigen::Vector3d p_cur_center = odom_body * (-lever_arm);
+        moved_dist = (p_cur_center - p_prev_center).norm();
         const Eigen::Isometry3d delta = last_reg_odom_body_.inverse() * odom_body;
-        moved_dist = delta.translation().norm();
-        const Eigen::AngleAxisd aa(delta.linear());
-        rotated_deg = std::abs(aa.angle()) * (180.0 / M_PI);
+        if (lever_arm.head<2>().norm() > 0.02) {
+          // On off-center turret-mounted LiDAR, ignore pure in-place Z yaw spin for stationary
+          // throttling while still waking immediately on any pitch/roll tilt change.
+          const double cos_tilt = std::clamp(delta.linear()(2, 2), -1.0, 1.0);
+          rotated_deg = std::acos(cos_tilt) * (180.0 / M_PI);
+        } else {
+          const Eigen::AngleAxisd aa(delta.linear());
+          rotated_deg = std::abs(aa.angle()) * (180.0 / M_PI);
+        }
       }
       const double elapsed = now_wall_sec - last_reg_wall_sec_;
       if (shouldSkipRegistrationCycle(
@@ -1023,6 +1061,9 @@ void SmallGicpRelocalizationNode::performRegistration()
       // Preserve any /initialpose reset that arrived while align() was running
       if (!smoother_reset_pending_) {
         result_t_ = previous_result_t_ = final_map_to_odom;
+        if (coarse_recovered) {
+          tf_smooth_reset_pending_ = true;
+        }
       }
     }
     if (coarse_recovered) {
@@ -1238,11 +1279,24 @@ void SmallGicpRelocalizationNode::publishTransform()
     has_odom = has_odom_;
     odom_body = latest_odom_body_;
   }
+  if (stamp.nanoseconds() == 0) {
+    return;
+  }
 
   geometry_msgs::msg::TransformStamped transform_stamped;
   // Post-date slightly (+0.15 s) so 20 Hz map->odom heartbeat never causes future-extrapolation
   // exceptions in controller_server / RViz even across 20-30 ms GICP callbacks.
-  transform_stamped.header.stamp = stamp + rclcpp::Duration::from_seconds(0.15);
+  rclcpp::Time pub_stamp = stamp + rclcpp::Duration::from_seconds(0.15);
+  if (has_last_tf_pub_stamp_) {
+    const int64_t delta_ns = pub_stamp.nanoseconds() - last_tf_pub_stamp_.nanoseconds();
+    // Guard against minor backward jumps (e.g., >2s scan pause) while still allowing sim clock reset
+    if (delta_ns < 0 && delta_ns > -10'000'000'000LL) {
+      pub_stamp = last_tf_pub_stamp_;
+    }
+  }
+  last_tf_pub_stamp_ = pub_stamp;
+  has_last_tf_pub_stamp_ = true;
+  transform_stamped.header.stamp = pub_stamp;
   transform_stamped.header.frame_id = map_frame_;
   transform_stamped.child_frame_id = odom_frame_;
 
@@ -1319,29 +1373,78 @@ void SmallGicpRelocalizationNode::publishDiagnostics()
 void SmallGicpRelocalizationNode::initialPoseCallback(
   const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg)
 {
+  const auto & p = msg->pose.pose.position;
+  const auto & qm = msg->pose.pose.orientation;
+  if (
+    !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+    !std::isfinite(qm.x) || !std::isfinite(qm.y) || !std::isfinite(qm.z) || !std::isfinite(qm.w))
+  {
+    RCLCPP_WARN(this->get_logger(), "Ignoring non-finite /initialpose.");
+    return;
+  }
+
+  Eigen::Quaterniond q_in(qm.w, qm.x, qm.y, qm.z);
+  if (q_in.squaredNorm() < 1e-12) {
+    RCLCPP_WARN(this->get_logger(), "Ignoring /initialpose with zero quaternion.");
+    return;
+  }
+  q_in.normalize();
+
   RCLCPP_INFO(
-    this->get_logger(), "Received initial pose: [x: %f, y: %f, z: %f]", msg->pose.pose.position.x,
-    msg->pose.pose.position.y, msg->pose.pose.position.z);
+    this->get_logger(), "Received initial pose (frame='%s'): [x: %f, y: %f, z: %f]",
+    msg->header.frame_id.c_str(), p.x, p.y, p.z);
 
   Eigen::Isometry3d map_to_robot_base = Eigen::Isometry3d::Identity();
-  map_to_robot_base.translation() << msg->pose.pose.position.x, msg->pose.pose.position.y,
-    msg->pose.pose.position.z;
-  map_to_robot_base.linear() = Eigen::Quaterniond(
-                                 msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
-                                 msg->pose.pose.orientation.y, msg->pose.pose.orientation.z)
-                                 .normalized()
-                                 .toRotationMatrix();
+  map_to_robot_base.translation() << p.x, p.y, p.z;
+  map_to_robot_base.linear() = q_in.toRotationMatrix();
+
+  if (!msg->header.frame_id.empty() && msg->header.frame_id != map_frame_) {
+    try {
+      const auto tf_map_from_src =
+        tf_buffer_->lookupTransform(map_frame_, msg->header.frame_id, tf2::TimePointZero);
+      map_to_robot_base = tf2::transformToEigen(tf_map_from_src.transform) * map_to_robot_base;
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN(
+        this->get_logger(), "Could not transform /initialpose from '%s' to '%s': %s",
+        msg->header.frame_id.c_str(), map_frame_.c_str(), ex.what());
+      return;
+    }
+  }
 
   std::string scan_frame;
+  bool has_odom = false;
+  Eigen::Isometry3d odom_body = Eigen::Isometry3d::Identity();
   {
     std::lock_guard<std::mutex> lock(data_mtx_);
     scan_frame = current_scan_frame_id_.empty() ? odom_frame_ : current_scan_frame_id_;
+    has_odom = has_odom_;
+    odom_body = latest_odom_body_;
   }
+  const std::string target_base =
+    !robot_base_frame_.empty() ? robot_base_frame_ :
+    (!base_frame_.empty() ? base_frame_ : "base_footprint");
 
   try {
-    auto transform = tf_buffer_->lookupTransform(robot_base_frame_, scan_frame, tf2::TimePointZero);
+    auto transform = tf_buffer_->lookupTransform(target_base, scan_frame, tf2::TimePointZero);
     Eigen::Isometry3d robot_base_to_odom = tf2::transformToEigen(transform.transform);
     Eigen::Isometry3d map_to_odom = map_to_robot_base * robot_base_to_odom;
+
+    // Correct Z using 3D Point-LIO odom_body instead of 2D-flattened TF (which injects a -5.7 cm
+    // / -21.4 cm base->gimbal_yaw Z bias and ignores accumulated Point-LIO Z drift).
+    if (has_odom && !base_frame_.empty() && !lidar_frame_.empty()) {
+      try {
+        const auto tf_b_l =
+          tf_buffer_->lookupTransform(base_frame_, lidar_frame_, tf2::TimePointZero);
+        const double z_base_to_lidar = tf_b_l.transform.translation.z;
+        map_to_odom.translation().z() =
+          (map_to_robot_base.translation().z() + z_base_to_lidar) - odom_body.translation().z();
+      } catch (const tf2::TransformException &) {
+        if (old_lidar_pose_.size() >= 3) {
+          map_to_odom.translation().z() =
+            (map_to_robot_base.translation().z() + old_lidar_pose_[2]) - odom_body.translation().z();
+        }
+      }
+    }
 
     {
       std::lock_guard<std::mutex> rlock(result_mtx_);
@@ -1349,11 +1452,11 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
       smoother_reset_pending_ = true;
       tf_smooth_reset_pending_ = true;
     }
-    reg_consec_not_converged_ = 0;
-    reg_consec_poor_fit_ = 0;
-    last_coarse_reloc_wall_sec_ = -1e9;
     {
       std::lock_guard<std::mutex> dlock(data_mtx_);
+      reg_consec_not_converged_ = 0;
+      reg_consec_poor_fit_ = 0;
+      last_coarse_reloc_wall_sec_ = -1e9;
       scan_window_.clear();
       wheel_integrator_.reset();
       has_prev_smoother_odom_ = false;
@@ -1361,7 +1464,7 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
   } catch (tf2::TransformException & ex) {
     RCLCPP_WARN(
       this->get_logger(), "Could not transform initial pose from %s to %s: %s",
-      robot_base_frame_.c_str(), scan_frame.c_str(), ex.what());
+      target_base.c_str(), scan_frame.c_str(), ex.what());
   }
 }
 

@@ -207,6 +207,7 @@ private:
     extra_cloud_max_range_ = declare_parameter<double>("extra_cloud_max_range", 4.5);
     extra_cloud_sync_to_odom_ = declare_parameter<bool>("extra_cloud_sync_to_odom", true);
     extra_cloud_max_wait_sec_ = declare_parameter<double>("extra_cloud_max_wait_sec", 0.35);
+    extra_cloud_stamp_offset_sec_ = declare_parameter<double>("extra_cloud_stamp_offset_sec", 0.0);
 
     publish_rate_hz_ = declare_parameter<double>("publish_rate_hz", 10.0);
     low_clearance_map_rate_hz_ = declare_parameter<double>("low_clearance_map_rate_hz", 10.0);
@@ -222,8 +223,9 @@ private:
       declare_parameter<bool>("treat_low_clearance_as_obstacle", true);
     freeze_during_lift_ = declare_parameter<bool>("freeze_during_lift", true);
     lifter_jam_timeout_sec_ = declare_parameter<double>("lifter_jam_timeout_sec", 6.0);
-    lidar_z_offset_high_ = declare_parameter<double>("lidar_z_offset_high", 0.256);
-    lidar_z_offset_low_ = declare_parameter<double>("lidar_z_offset_low", 0.06421);
+    lidar_z_offset_high_ = declare_parameter<double>("lidar_z_offset_high", 0.3003);
+    lidar_z_offset_low_ = declare_parameter<double>("lidar_z_offset_low", 0.2181);
+    lidar_z_offset_middle_ = declare_parameter<double>("lidar_z_offset_middle", 0.2422);
     current_lidar_z_offset_ = lidar_z_offset_high_;
     publish_markers_ = declare_parameter<bool>("publish_markers", true);
     log_classify_stats_ = declare_parameter<bool>("log_classify_stats", false);
@@ -366,44 +368,60 @@ private:
 
   void odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
   {
+    // Perform non-blocking TF lookups OUTSIDE mtx_ so TF lag never stalls scan/publish threads.
+    bool got_t_l2b = false;
+    tf2::Transform t_l2b_local = tf2::Transform::getIdentity();
+    if (!lidar_frame_.empty() && !base_frame_.empty()) {
+      try {
+        geometry_msgs::msg::TransformStamped tf_l2b;
+        if (tf_buffer_->canTransform(lidar_frame_, base_frame_, msg->header.stamp)) {
+          tf_l2b = tf_buffer_->lookupTransform(lidar_frame_, base_frame_, msg->header.stamp);
+          tf2::fromMsg(tf_l2b.transform, t_l2b_local);
+          got_t_l2b = true;
+        } else if (tf_buffer_->canTransform(lidar_frame_, base_frame_, tf2::TimePointZero)) {
+          tf_l2b = tf_buffer_->lookupTransform(lidar_frame_, base_frame_, tf2::TimePointZero);
+          tf2::fromMsg(tf_l2b.transform, t_l2b_local);
+          got_t_l2b = true;
+        }
+      } catch (const tf2::TransformException &) {
+        got_t_l2b = false;
+      }
+    }
+    bool got_dyn_z = false;
+    double dyn_lidar_z = 0.0;
+    if (use_dynamic_lidar_tf_ && !lidar_frame_.empty()) {
+      try {
+        if (tf_buffer_->canTransform(base_frame_, lidar_frame_, tf2::TimePointZero)) {
+          const auto tf =
+            tf_buffer_->lookupTransform(base_frame_, lidar_frame_, tf2::TimePointZero);
+          if (std::isfinite(tf.transform.translation.z)) {
+            dyn_lidar_z = tf.transform.translation.z;
+            got_dyn_z = true;
+          }
+        }
+      } catch (const tf2::TransformException &) {
+        got_dyn_z = false;
+      }
+    }
+
     std::lock_guard<std::mutex> lock(mtx_);
     tf2::fromMsg(msg->pose.pose, latest_lidar_odom_tf_);
     robot_x_ = msg->pose.pose.position.x;
     robot_y_ = msg->pose.pose.position.y;
-    if (!lidar_frame_.empty() && !base_frame_.empty()) {
-      try {
-        // Center self-filter on chassis (base_footprint) instead of off-center LiDAR optical frame
-        geometry_msgs::msg::TransformStamped tf_l2b;
-        try {
-          tf_l2b = tf_buffer_->lookupTransform(
-            lidar_frame_, base_frame_, msg->header.stamp, tf2::durationFromSec(0.01));
-        } catch (const tf2::ExtrapolationException &) {
-          tf_l2b = tf_buffer_->lookupTransform(
-            lidar_frame_, base_frame_, tf2::TimePointZero, tf2::durationFromSec(0.02));
-        }
-        tf2::Transform t_l2b;
-        tf2::fromMsg(tf_l2b.transform, t_l2b);
-        latest_t_l2b_ = t_l2b;
-        has_latest_t_l2b_ = true;
-        const tf2::Vector3 base_in_odom = (latest_lidar_odom_tf_ * t_l2b).getOrigin();
-        if (std::isfinite(base_in_odom.x()) && std::isfinite(base_in_odom.y())) {
-          robot_x_ = base_in_odom.x();
-          robot_y_ = base_in_odom.y();
-        }
-      } catch (const tf2::TransformException &) {
-        // Fallback to LiDAR XY until TF tree is ready
+    if (got_t_l2b) {
+      latest_t_l2b_ = t_l2b_local;
+      has_latest_t_l2b_ = true;
+    }
+    if (has_latest_t_l2b_) {
+      // Center self-filter on chassis (base_footprint) instead of off-center LiDAR optical frame
+      const tf2::Vector3 base_in_odom = (latest_lidar_odom_tf_ * latest_t_l2b_).getOrigin();
+      if (std::isfinite(base_in_odom.x()) && std::isfinite(base_in_odom.y())) {
+        robot_x_ = base_in_odom.x();
+        robot_y_ = base_in_odom.y();
       }
     }
-    if (use_dynamic_lidar_tf_ && !lidar_frame_.empty()) {
-      try {
-        const auto tf = tf_buffer_->lookupTransform(
-          base_frame_, lidar_frame_, tf2::TimePointZero, tf2::durationFromSec(0.02));
-        if (std::isfinite(tf.transform.translation.z)) {
-          current_lidar_z_offset_ = tf.transform.translation.z;
-        }
-      } catch (const tf2::TransformException &) {
-        // Fallback to lifter_state high/low offset until dynamic TF is ready
-      }
+    if (got_dyn_z) {
+      current_lidar_z_offset_ = dyn_lidar_z;
     }
     latest_lidar_odom_z_ = msg->pose.pose.position.z;
     const double base_z = computeGroundBaseZ(
@@ -507,7 +525,7 @@ private:
     if (pos == 1) {
       current_lidar_z_offset_ = lidar_z_offset_low_;
     } else if (pos == 2) {
-      current_lidar_z_offset_ = 0.5 * (lidar_z_offset_high_ + lidar_z_offset_low_);
+      current_lidar_z_offset_ = lidar_z_offset_middle_;
     } else if (pos == 0) {
       current_lidar_z_offset_ = lidar_z_offset_high_;
     }
@@ -746,7 +764,8 @@ private:
     while (!pending_extra_clouds_.empty()) {
       auto msg = pending_extra_clouds_.front();
       pending_extra_clouds_.pop_front();
-      const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+      const double stamp_sec =
+        rclcpp::Time(msg->header.stamp).seconds() + extra_cloud_stamp_offset_sec_;
       const auto decision = evaluateExtraCloudSync(
         stamp_sec, latest_odom_stamp_sec_, last_scan_stamp_sec_,
         extra_cloud_sync_to_odom_, extra_cloud_max_wait_sec_);
@@ -766,7 +785,8 @@ private:
       return;
     }
     if (!lidar_frame_.empty() && msg->header.frame_id == lidar_frame_) {
-      const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+      const double stamp_sec =
+        rclcpp::Time(msg->header.stamp).seconds() + extra_cloud_stamp_offset_sec_;
       const auto decision = evaluateExtraCloudSync(
         stamp_sec, latest_odom_stamp_sec_, last_scan_stamp_sec_,
         extra_cloud_sync_to_odom_, extra_cloud_max_wait_sec_);
@@ -790,7 +810,8 @@ private:
     // uncompensated high-density extra clouds (e.g. velodyne_points) ONLY enrich near-field
     // walls, low curbs & doorway headers (<= extra_cloud_max_range_) without smearing 6-10m walls
     // or injecting multi-elevation highland floor noise into /map!
-    const double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+    const double stamp_sec =
+      rclcpp::Time(msg->header.stamp).seconds() + extra_cloud_stamp_offset_sec_;
     tf2::Transform pose_tf = latest_lidar_odom_tf_;
     double base_z_at_stamp = latest_base_z_;
     if (!lidar_frame_.empty() && msg->header.frame_id == lidar_frame_ && extra_cloud_sync_to_odom_) {
@@ -884,10 +905,12 @@ private:
         bool tf_ok = (mask_frame == odom_frame_);
         if (!tf_ok) {
           try {
-            auto tf_msg = tf_buffer_->lookupTransform(
-              mask_frame, odom_frame_, tf2::TimePointZero, tf2::durationFromSec(0.02));
-            tf2::fromMsg(tf_msg.transform, tf_mask_from_odom);
-            tf_ok = true;
+            if (tf_buffer_->canTransform(mask_frame, odom_frame_, tf2::TimePointZero)) {
+              auto tf_msg =
+                tf_buffer_->lookupTransform(mask_frame, odom_frame_, tf2::TimePointZero);
+              tf2::fromMsg(tf_msg.transform, tf_mask_from_odom);
+              tf_ok = true;
+            }
           } catch (const tf2::TransformException &) {
             tf_ok = false;
           }
@@ -1223,6 +1246,7 @@ private:
   double extra_cloud_max_range_ = 4.5;
   bool extra_cloud_sync_to_odom_ = true;
   double extra_cloud_max_wait_sec_ = 0.35;
+  double extra_cloud_stamp_offset_sec_ = 0.0;
   double latest_lidar_odom_z_ = 0.0;
   double latest_base_z_ = 0.0;
   double latest_odom_stamp_sec_ = 0.0;
@@ -1253,9 +1277,10 @@ private:
   bool publish_markers_ = true;
   bool log_classify_stats_ = false;
 
-  double lidar_z_offset_high_ = 0.256;
-  double lidar_z_offset_low_ = 0.06421;
-  double current_lidar_z_offset_ = 0.256;
+  double lidar_z_offset_high_ = 0.3003;
+  double lidar_z_offset_low_ = 0.2181;
+  double lidar_z_offset_middle_ = 0.2422;
+  double current_lidar_z_offset_ = 0.3003;
   int lifter_pos_ = 0;
   bool lifter_transformable_ = true;
   bool has_pre_lift_base_z_ = false;

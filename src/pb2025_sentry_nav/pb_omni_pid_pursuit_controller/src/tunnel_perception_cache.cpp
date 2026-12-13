@@ -387,10 +387,12 @@ void TunnelPerceptionCache::refreshMaskTransform()
     ok = true;
   } else if (tf_buffer_) {
     try {
-      const auto tf_msg = tf_buffer_->lookupTransform(
-        mask_frame, cfg_.odom_frame, tf2::TimePointZero, tf2::durationFromSec(0.02));
-      tf2::fromMsg(tf_msg.transform, tf_m2o);
-      ok = true;
+      if (tf_buffer_->canTransform(mask_frame, cfg_.odom_frame, tf2::TimePointZero)) {
+        const auto tf_msg =
+          tf_buffer_->lookupTransform(mask_frame, cfg_.odom_frame, tf2::TimePointZero);
+        tf2::fromMsg(tf_msg.transform, tf_m2o);
+        ok = true;
+      }
     } catch (const tf2::TransformException &) {
       ok = false;
     }
@@ -429,12 +431,14 @@ RobotPoseOdom TunnelPerceptionCache::lookupRobotPoseOdom() const
   RobotPoseOdom out;
   if (tf_buffer_) {
     try {
-      const auto tf_g = tf_buffer_->lookupTransform(
-        cfg_.odom_frame, cfg_.gimbal_frame, tf2::TimePointZero, tf2::durationFromSec(0.03));
-      out.pos.x = tf_g.transform.translation.x;
-      out.pos.y = tf_g.transform.translation.y;
-      out.gimbal_yaw_rad = tf2::getYaw(tf_g.transform.rotation);
-      out.valid = true;
+      if (tf_buffer_->canTransform(cfg_.odom_frame, cfg_.gimbal_frame, tf2::TimePointZero)) {
+        const auto tf_g =
+          tf_buffer_->lookupTransform(cfg_.odom_frame, cfg_.gimbal_frame, tf2::TimePointZero);
+        out.pos.x = tf_g.transform.translation.x;
+        out.pos.y = tf_g.transform.translation.y;
+        out.gimbal_yaw_rad = tf2::getYaw(tf_g.transform.rotation);
+        out.valid = true;
+      }
     } catch (const tf2::TransformException &) {
       out.valid = false;
     }
@@ -474,9 +478,11 @@ RobotPoseOdom TunnelPerceptionCache::lookupRobotPoseOdom() const
   }
   if (!used_direct_rel_yaw && tf_buffer_) {
     try {
-      const auto tf_c = tf_buffer_->lookupTransform(
-        cfg_.odom_frame, cfg_.chassis_frame, tf2::TimePointZero, tf2::durationFromSec(0.03));
-      out.chassis_yaw_rad = tf2::getYaw(tf_c.transform.rotation);
+      if (tf_buffer_->canTransform(cfg_.odom_frame, cfg_.chassis_frame, tf2::TimePointZero)) {
+        const auto tf_c =
+          tf_buffer_->lookupTransform(cfg_.odom_frame, cfg_.chassis_frame, tf2::TimePointZero);
+        out.chassis_yaw_rad = tf2::getYaw(tf_c.transform.rotation);
+      }
     } catch (const tf2::TransformException &) {
       // Fallback to gimbal heading if chassis frame is unavailable.
     }
@@ -836,8 +842,11 @@ bool TunnelPerceptionCache::transformPathToOdom(
       return false;
     }
     try {
-      const auto tf_msg = tf_buffer_->lookupTransform(
-        cfg_.odom_frame, path.header.frame_id, tf2::TimePointZero, tf2::durationFromSec(0.05));
+      if (!tf_buffer_->canTransform(cfg_.odom_frame, path.header.frame_id, tf2::TimePointZero)) {
+        return false;
+      }
+      const auto tf_msg =
+        tf_buffer_->lookupTransform(cfg_.odom_frame, path.header.frame_id, tf2::TimePointZero);
       tf2::fromMsg(tf_msg.transform, tf_p2o);
     } catch (const tf2::TransformException &) {
       return false;

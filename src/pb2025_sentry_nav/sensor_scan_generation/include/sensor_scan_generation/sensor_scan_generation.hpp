@@ -41,9 +41,9 @@ private:
   void processOdometry(const nav_msgs::msg::Odometry::ConstSharedPtr & msg, bool is_fast);
   void laserCloudHandler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
 
-  tf2::Transform getTransform(
+  bool getTransform(
     const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
-    bool fast_nonblocking = false);
+    tf2::Transform & out, bool fast_nonblocking = false);
 
   void publishTransform(
     const tf2::Transform & transform, const std::string & parent_frame,
@@ -51,7 +51,8 @@ private:
 
   void publishOdometry(
     const tf2::Transform & transform, std::string parent_frame, const std::string & child_frame,
-    const rclcpp::Time & stamp);
+    const rclcpp::Time & stamp, const nav_msgs::msg::Odometry & raw_msg,
+    const tf2::Transform & tf_lidar_to_robot_base, bool use_rigid_twist);
 
   // Force transform to 2D plane (z=0, roll=0, pitch=0)
   tf2::Transform flatten2D(const tf2::Transform & transform);
@@ -74,11 +75,17 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr laser_cloud_sub_;
 
   tf2::Transform tf_lidar_to_robot_base_;
+  bool has_cached_lidar_to_robot_base_{false};
+  tf2::Transform cached_lidar_to_robot_base_{tf2::Transform::getIdentity()};
+  bool has_cached_lidar_to_chassis_{false};
+  tf2::Transform cached_lidar_to_chassis_{tf2::Transform::getIdentity()};
+  bool lidar_to_robot_base_is_static_{false};
 
   std::mutex odom_mtx_;
   bool has_latest_odom_{false};
   tf2::Transform latest_tf_odom_to_lidar_{tf2::Transform::getIdentity()};
   bool has_fast_odom_{false};
+  rclcpp::Time last_fast_odom_ros_{0, 0, RCL_ROS_TIME};
   std::chrono::steady_clock::time_point last_fast_odom_steady_;
 
   bool has_prev_odom_{false};

@@ -30,6 +30,7 @@ def generate_launch_description():
 
     # Create the launch configuration variables
     namespace = LaunchConfiguration("namespace")
+    use_sim_time = LaunchConfiguration("use_sim_time")
     rviz_config_file = LaunchConfiguration("rviz_config")
     fixed_frame = LaunchConfiguration("fixed_frame")
 
@@ -41,6 +42,12 @@ def generate_launch_description():
             "Top-level namespace. The value will be used to replace the "
             "<robot_namespace> keyword on the RViz config file."
         ),
+    )
+
+    declare_use_sim_time_cmd = DeclareLaunchArgument(
+        "use_sim_time",
+        default_value="false",
+        description="Use simulation (Gazebo) clock if true",
     )
 
     declare_rviz_config_file_cmd = DeclareLaunchArgument(
@@ -60,6 +67,7 @@ def generate_launch_description():
         package="rviz2",
         executable="rviz2",
         namespace=namespace,
+        parameters=[{"use_sim_time": use_sim_time}],
         arguments=["-d", rviz_config_file, "-f", fixed_frame],
         output="screen",
         remappings=[
@@ -80,6 +88,7 @@ def generate_launch_description():
 
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
+    ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_fixed_frame_cmd)
 

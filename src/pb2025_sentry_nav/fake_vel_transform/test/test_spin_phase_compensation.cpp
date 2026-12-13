@@ -64,3 +64,22 @@ TEST(SpinPhaseCompensationTest, TwistProjectionIsOrthogonalAndAddsSpinWhenEnable
   EXPECT_NEAR(std::hypot(p_no_spin.vx, p_no_spin.vy), std::hypot(1.5, -0.5), 1e-9);
   EXPECT_NEAR(p_no_spin.wz, 0.2, 1e-9);
 }
+
+TEST(TunnelRecoveryGuardTest, FreshTunnelAlignBlocksBlindRecoveryWhenFollowPathIdle)
+{
+  using fake_vel_transform::isTunnelAlignGuardActive;
+  using fake_vel_transform::shouldBlockBlindRecoveryInTunnel;
+
+  EXPECT_TRUE(isTunnelAlignGuardActive(true, 0.05, 1.0));
+  EXPECT_TRUE(isTunnelAlignGuardActive(true, 0.99, 1.0));
+  EXPECT_FALSE(isTunnelAlignGuardActive(true, 1.05, 1.0));   // stale watchdog expiry
+  EXPECT_FALSE(isTunnelAlignGuardActive(false, 0.05, 1.0));  // open field
+  EXPECT_FALSE(isTunnelAlignGuardActive(true, std::numeric_limits<double>::quiet_NaN(), 1.0));
+
+  // Inside tunnel + FollowPath idle (behavior_server BackUpFreeSpace) -> BLOCKED
+  EXPECT_TRUE(shouldBlockBlindRecoveryInTunnel(true, false));
+  // Inside tunnel + FollowPath actively stepping (TunnelAssistController) -> ALLOWED
+  EXPECT_FALSE(shouldBlockBlindRecoveryInTunnel(true, true));
+  // Open field + FollowPath idle (open-field BackUpFreeSpace) -> ALLOWED
+  EXPECT_FALSE(shouldBlockBlindRecoveryInTunnel(false, false));
+}

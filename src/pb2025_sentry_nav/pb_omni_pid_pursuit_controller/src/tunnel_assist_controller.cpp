@@ -107,6 +107,34 @@ WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
   return act;
 }
 
+bool shouldAcceptMidTunnelPlanReversal(bool goal_changed, bool front_blocked_active)
+{
+  return goal_changed || front_blocked_active;
+}
+
+std::vector<tunnel_align::Point2D> filterBlockedObstaclePointsOutsideRobot(
+  const std::vector<tunnel_align::Point2D> & pts,
+  const tunnel_align::Point2D & robot_odom,
+  double min_robot_clearance_m)
+{
+  if (min_robot_clearance_m <= 0.0 ||
+      !std::isfinite(robot_odom.x) || !std::isfinite(robot_odom.y))
+  {
+    return pts;
+  }
+  const double min_r2 = min_robot_clearance_m * min_robot_clearance_m;
+  std::vector<tunnel_align::Point2D> filtered;
+  filtered.reserve(pts.size());
+  for (const auto & p : pts) {
+    const double dx = p.x - robot_odom.x;
+    const double dy = p.y - robot_odom.y;
+    if (dx * dx + dy * dy >= min_r2) {
+      filtered.push_back(p);
+    }
+  }
+  return filtered;
+}
+
 void BlockedTunnelRegistry::recordBlockedTunnel(
   double x, double y, double axis_rad, double now_sec, double ttl_sec,
   double merge_radius_m)
@@ -575,12 +603,17 @@ void TunnelAssistController::tickBlockedTunnelPublisherLocked(
   if (!force_publish && (now_sec - last_blocked_pub_sec_) < 0.40) {
     return;
   }
-  last_blocked_pub_sec_ = now_sec;
 
-  const auto pts = blocked_tunnels_.generateObstaclePoints(now_sec, 0.45, 0.45, 0.10);
+  auto pts = blocked_tunnels_.generateObstaclePoints(now_sec, 0.45, 0.45, 0.10);
+  if (has_last_robot_odom_) {
+    // Never drop virtual lethal obstacle points on top of the robot while it is still inside or
+    // backing out of the doorway (exceeds robot_radius=0.27 m + localization/inflation margin).
+    pts = filterBlockedObstaclePointsOutsideRobot(pts, last_robot_odom_, 0.75);
+  }
   if (pts.empty()) {
     return;
   }
+  last_blocked_pub_sec_ = now_sec;
 
   sensor_msgs::msg::PointCloud2 msg;
   msg.header.stamp = now_t;
@@ -888,6 +921,10 @@ void TunnelAssistController::setStateLocked(
   } else if (next == TunnelState::CORRIDOR_BACK_OUT) {
     back_clear_dist_ = 0.0;
     has_last_back_odom_ = false;
+    back_out_unwedged_ = false;
+    back_out_middle_stalled_ = false;
+    back_out_max_traveled_ = 0.0;
+    back_out_last_progress_time_ = now_t;
     lifter_commanded_lower_ = false;
     ramp_surge_state_ = 0;
     bottom_unstick_surge_ = false;
@@ -972,21 +1009,26 @@ void TunnelAssistController::onNewGlobalPlan(const nav_msgs::msg::Path & path)
     const auto rev = tunnel_align::evaluatePlanReversal(
       path_odom, pose.pos, locked_axis_rad_, locked_goal_odom_, has_locked_goal_,
       reversal_ticks_, cfg_.plan_reversal_confirm_ticks, 0.50, -0.35);
-    reversal_ticks_ = rev.reversal_ticks;
-    if (rev.goal_changed) {
-      locked_goal_odom_ = rev.goal_odom;
-      has_locked_goal_ = true;
-    } else if (!has_locked_goal_) {
+    if (rev.goal_changed || !has_locked_goal_) {
       locked_goal_odom_ = rev.goal_odom;
       has_locked_goal_ = true;
     }
-    if (rev.reversed) {
-      plan_reversal_triggered_ = true;
-      reversal_was_goal_change_ = rev.goal_changed;
-      RCLCPP_INFO(
-        logger_,
-        "TunnelAssistController: mid-tunnel plan reversal confirmed (goal_changed=%s dot=%.2f ticks=%d)",
-        rev.goal_changed ? "true" : "false", rev.alignment_dot, rev.reversal_ticks);
+    if (!shouldAcceptMidTunnelPlanReversal(rev.goal_changed, front_blocked_active_)) {
+      // Transient 2D global_costmap pinch noise inside narrow 0.795 m tunnels must NOT abort
+      // an active crossing when the 3D live front-obstacle gate verifies the corridor is clear.
+      reversal_ticks_ = 0;
+    } else {
+      reversal_ticks_ = rev.reversal_ticks;
+      if (rev.reversed) {
+        plan_reversal_triggered_ = true;
+        reversal_was_goal_change_ = rev.goal_changed;
+        RCLCPP_INFO(
+          logger_,
+          "TunnelAssistController: mid-tunnel plan reversal confirmed "
+          "(goal_changed=%s front_blocked=%s dot=%.2f ticks=%d)",
+          rev.goal_changed ? "true" : "false", front_blocked_active_ ? "true" : "false",
+          rev.alignment_dot, rev.reversal_ticks);
+      }
     }
   } else if (state_ == TunnelState::PRE_ALIGN_APPROACH) {
     const auto rev = tunnel_align::evaluatePlanReversal(
@@ -2144,6 +2186,7 @@ void TunnelAssistController::stepCorridorBackOutLocked(
       return;
     }
     if (!lifter.stationary && (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec) {
+      back_out_last_progress_time_ = now_t;
       out.override_velocity = true;
       out.bypass_local_costmap_collision = true;
       out.vx_odom = 0.0;
@@ -2168,9 +2211,82 @@ void TunnelAssistController::stepCorridorBackOutLocked(
 
   const double back_traveled = std::hypot(
     pose.pos.x - back_out_start_odom_.x, pose.pos.y - back_out_start_odom_.y);
+  if (back_traveled > back_out_max_traveled_ + 0.04) {
+    back_out_max_traveled_ = back_traveled;
+    back_out_last_progress_time_ = now_t;
+  }
+  const double back_stall_sec = (now_t - back_out_last_progress_time_).seconds();
   const double back_elapsed = (now_t - state_enter_time_).seconds();
   const bool rear_blocked =
     tunnel_align::isFrontPathBlocked(live_pts, pose.pos, back_heading, cfg_.estimator);
+
+  // Belly-wedged unwedge rescue during CORRIDOR_BACK_OUT (matches legacy supervisor invariant):
+  // If high-centered on a ramp crest at BOTTOM (< 4 cm motion for >= 1.2 s), raise to TOP
+  // (when overhead and rear are clear) or MIDDLE (on a ramp with medium clearance) so wheels
+  // regain traction cleanly instead of wedging forever in CORRIDOR_BACK_OUT!
+  if (cfg_.enable_lifter_control && lifter.valid && !rear_blocked) {
+    if (!lifter.stationary && (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec) {
+      back_out_last_progress_time_ = now_t;
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("back_out_unwedge_wait");
+      return;
+    }
+    if (!back_out_unwedged_ && lifter.pos == 1 && back_stall_sec >= 1.2) {
+      int roof_ultra = 0;
+      int roof_med = 0;
+      perception_.inspectLiveClearanceTier(
+        pose.pos, locked_axis_rad_, -0.24, 0.24, 0.22, roof_ultra, roof_med);
+      const bool has_live_lc = perception_.hasFreshLiveLowClearance(3.0);
+      const double robot_tilt_rad = perception_.getRobotTiltRad();
+      const bool on_ramp_tilt = perception_.hasLidarOdom() && (robot_tilt_rad >= 4.0 * kPi / 180.0);
+      const bool safe_to_unwedge =
+        !overhead_now || (has_live_lc && roof_ultra == 0) ||
+        (roof_med >= 1 && roof_med >= roof_ultra) ||
+        (on_ramp_tilt &&
+         (!has_live_lc || roof_ultra <= 1 || (roof_med >= 4 && roof_med * 2 >= roof_ultra)));
+      if (safe_to_unwedge) {
+        back_out_unwedged_ = true;
+        const uint8_t rescue_pos = (overhead_now || beam_behind) ? 2U : 0U;
+        target_lower_pos_ = rescue_pos;
+        publishLifterCmd(rescue_pos);
+        lifter_cmd_time_ = now_t;
+        back_out_last_progress_time_ = now_t;
+        RCLCPP_WARN(
+          logger_,
+          "CORRIDOR_BACK_OUT belly-wedged at BOTTOM (moved=%.2fm stall=%.1fs tilt=%.1fdeg "
+          "overhead=%d roof_m=%d roof_u=%d) -> lifting to pos=%u to unwedge!",
+          back_traveled, back_stall_sec, robot_tilt_rad * 180.0 / kPi,
+          overhead_now ? 1 : 0, roof_med, roof_ultra, rescue_pos);
+        out.override_velocity = true;
+        out.bypass_local_costmap_collision = true;
+        out.vx_odom = 0.0;
+        out.vy_odom = 0.0;
+        publishStatus("back_out_unwedge_lift");
+        return;
+      }
+    } else if (back_out_unwedged_ && !back_out_middle_stalled_ && lifter.pos == 2 &&
+               back_stall_sec >= 1.5 && (overhead_now || beam_behind))
+    {
+      // Safety fallback: if MIDDLE contacts a low roof during back-out, drop back to BOTTOM
+      back_out_middle_stalled_ = true;
+      target_lower_pos_ = 1U;
+      publishLifterCmd(1U);
+      lifter_cmd_time_ = now_t;
+      back_out_last_progress_time_ = now_t;
+      RCLCPP_WARN(
+        logger_, "CORRIDOR_BACK_OUT stalled %.1fs at MIDDLE -> dropping back to BOTTOM!",
+        back_stall_sec);
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("back_out_middle_fallback");
+      return;
+    }
+  }
 
   if (clear_for_restore &&
       (back_clear_dist_ >= 0.45 || back_traveled >= 2.5 || rear_blocked || back_elapsed >= 4.5))
@@ -2190,12 +2306,15 @@ void TunnelAssistController::stepCorridorBackOutLocked(
     return;
   }
 
-  // Uphill reverse feedforward so backing up a ramp never stalls
+  // Uphill reverse feedforward + stalled breakaway boost so backing off a ramp crest never stalls
   const double back_climb_sin = perception_.computeClimbSin(back_heading);
   double eff_back_speed = cfg_.back_out_speed;
   if (back_climb_sin >= 0.03) {
     eff_back_speed = std::max(
       eff_back_speed, std::clamp(cfg_.back_out_speed + 5.5 * back_climb_sin, 0.90, 1.85));
+  }
+  if (back_stall_sec >= 0.8) {
+    eff_back_speed = std::max(eff_back_speed, 1.20);
   }
 
   const double v_lat_meas = -pose.vx_odom * s_ax + pose.vy_odom * c_ax;
@@ -2327,6 +2446,8 @@ void TunnelAssistController::watchdogCallback()
     perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
 
   std::lock_guard<std::mutex> lk(state_mtx_);
+  last_robot_odom_ = pose.pos;
+  has_last_robot_odom_ = true;
   tickBlockedTunnelPublisherLocked(now_t, false);
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);

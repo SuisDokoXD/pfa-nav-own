@@ -47,6 +47,9 @@ public:
       declare_parameter<std::string>("gimbal_rel_yaw_topic", "gimbal_rel_yaw");
     joint_states_topic_ = declare_parameter<std::string>("joint_states_topic", "joint_states");
     lifter_joint_name_ = declare_parameter<std::string>("lifter_joint_name", "lifter_joint");
+    publish_four_bar_joints_ = declare_parameter<bool>("publish_four_bar_joints", true);
+    four_bar_q_bottom_rad_ = declare_parameter<double>("four_bar_q_bottom_rad", 0.040);
+    four_bar_q_top_rad_ = declare_parameter<double>("four_bar_q_top_rad", 1.234);
     gimbal_yaw_joint_name_ =
       declare_parameter<std::string>("gimbal_yaw_joint_name", "gimbal_yaw_joint");
     gimbal_yaw_sign_ = declare_parameter<double>("gimbal_yaw_sign", 1.0);
@@ -105,9 +108,24 @@ private:
     if (!std::isfinite(msg->data)) {
       return;
     }
-    std::lock_guard<std::mutex> lk(mtx_);
-    gimbal_rel_yaw_rad_ = gimbal_yaw_sign_ * static_cast<double>(msg->data);
-    has_gimbal_rel_yaw_ = true;
+    bool should_pub = false;
+    const auto steady_now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      gimbal_rel_yaw_rad_ = gimbal_yaw_sign_ * static_cast<double>(msg->data);
+      has_gimbal_rel_yaw_ = true;
+      // Event-driven publish (capped at 200 Hz) eliminates 20 ms timer lag on real-robot spin TF.
+      if (!has_last_pub_steady_ ||
+          std::chrono::duration<double>(steady_now - last_pub_steady_).count() >= 0.005)
+      {
+        last_pub_steady_ = steady_now;
+        has_last_pub_steady_ = true;
+        should_pub = true;
+      }
+    }
+    if (should_pub) {
+      publishJointStates();
+    }
   }
 
   void lifterStateCallback(const std_msgs::msg::Int32MultiArray::ConstSharedPtr msg)
@@ -125,25 +143,50 @@ private:
 
   void publishLoop()
   {
+    publishJointStates();
+  }
+
+  void publishJointStates()
+  {
     const auto stamp = now();
     double z_val = 0.0;
+    double q_four_bar = four_bar_q_top_rad_;
     bool pub_yaw = false;
     double yaw_val = 0.0;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       z_val = mapper_.currentPositionMeters(stamp.seconds());
+      q_four_bar =
+        mapper_.currentFourBarAngleRad(stamp.seconds(), four_bar_q_bottom_rad_, four_bar_q_top_rad_);
       pub_yaw = has_gimbal_rel_yaw_ && !gimbal_yaw_joint_name_.empty();
       yaw_val = gimbal_rel_yaw_rad_;
     }
     sensor_msgs::msg::JointState js;
     js.header.stamp = stamp;
-    js.name.push_back(lifter_joint_name_);
-    js.position.push_back(z_val);
+    if (publish_four_bar_joints_) {
+      // Exact 12 Dongbu 4-bar parallelogram leg joints in new_sentry_robot.sdf.xmacro
+      static constexpr const char * kLegPrefixes[4] = {"fl", "fr", "rl", "rr"};
+      js.name.reserve(13);
+      js.position.reserve(13);
+      for (const char * p : kLegPrefixes) {
+        js.name.emplace_back(std::string(p) + "_lift_joint");
+        js.position.push_back(q_four_bar);
+        js.name.emplace_back(std::string(p) + "_lower_arm_joint");
+        js.position.push_back(q_four_bar);
+        js.name.emplace_back(std::string(p) + "_carrier_joint");
+        js.position.push_back(-q_four_bar);
+      }
+    } else if (!lifter_joint_name_.empty()) {
+      js.name.push_back(lifter_joint_name_);
+      js.position.push_back(z_val);
+    }
     if (pub_yaw) {
       js.name.push_back(gimbal_yaw_joint_name_);
       js.position.push_back(yaw_val);
     }
-    joint_pub_->publish(js);
+    if (!js.name.empty()) {
+      joint_pub_->publish(js);
+    }
   }
 
   std::string lifter_state_topic_;
@@ -151,6 +194,9 @@ private:
   std::string gimbal_rel_yaw_topic_;
   std::string joint_states_topic_;
   std::string lifter_joint_name_;
+  bool publish_four_bar_joints_{true};
+  double four_bar_q_bottom_rad_{0.040};
+  double four_bar_q_top_rad_{1.234};
   std::string gimbal_yaw_joint_name_;
   double gimbal_yaw_sign_{1.0};
   double publish_rate_hz_{50.0};
@@ -159,6 +205,8 @@ private:
   LifterHeightMapper mapper_;
   bool has_gimbal_rel_yaw_{false};
   double gimbal_rel_yaw_rad_{0.0};
+  bool has_last_pub_steady_{false};
+  std::chrono::steady_clock::time_point last_pub_steady_{};
 
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr state_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr hip_sub_;

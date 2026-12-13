@@ -47,14 +47,18 @@ loop_closure_3d:
     min_source_points: 80
     min_target_points: 150
 
-    # 4-bar lifter isolation & ground-reference Z normalization (new_sentry_robot stroke: -91.2 mm)
+    # 4-bar lifter isolation & ground-reference Z normalization (new_sentry_robot CAD)
     freeze_during_lift: true
     lift_settle_sec: 0.15
-    lidar_z_offset_high: 0.3048
-    lidar_z_offset_low: 0.2136
+    lidar_z_offset_high: 0.3003
+    lidar_z_offset_low: 0.2181
+    lidar_z_offset_middle: 0.2422
     hip_q_min_rad: -1.2602
     hip_q_max_rad: 0.0
     hip_angle_timeout_sec: 0.5
+    robot_base_frame: "gimbal_yaw"
+    wheel_lever_arm_x_m: 0.0768
+    wheel_lever_arm_y_m: -0.1900
 
     # Optional real-robot MCU wheel-odom + gimbal_rel_yaw BetweenFactor (dormant when topics absent)
     wheel_odom_enable: true
@@ -113,8 +117,10 @@ loop_closure_3d:
     clear_global_costmap_on_reproject: true
 
     # Closed-loop 3D PCD export (overridden by slam_launch.py to point_lio/PCD/scans_isam2.pcd)
+    # Export in lidar_init frame so scans_isam2.pcd is 100% frame-compatible with Point-LIO scans.pcd
+    # and small_gicp_relocalization's old_lidar_pose transform (prevents double-applying 20.5 cm offset).
     save_on_shutdown: true
-    export_in_lidar_init_frame: false
+    export_in_lidar_init_frame: true
     output_pcd_path: ""
     open_loop_pcd_path: ""
     trajectory_dump_path: ""

@@ -125,6 +125,7 @@ def generate_launch_description():
         respawn_delay=2.0,
         parameters=[
             configured_params,
+            {"use_sim_time": use_sim_time},
             {"prior_pcd.prior_pcd_map_path": prior_pcd_file},
         ],
         arguments=["--ros-args", "--log-level", log_level],
@@ -142,7 +143,6 @@ def generate_launch_description():
             {"frame_id": "map"},
             # Match small_gicp's prior map transform so RViz shows the same map used for relocalization.
             {"base_frame": "base_footprint"},
-            {"lidar_frame": "front_mid360"},
             {"publish_period_sec": 0.0},
             {"display_voxel_size": 0.25},
         ],
@@ -179,7 +179,7 @@ def generate_launch_description():
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=[configured_params, {"use_sim_time": use_sim_time}],
                 arguments=["--ros-args", "--log-level", log_level],
             ),
             Node(
@@ -229,7 +229,7 @@ def generate_launch_description():
                 package="nav2_map_server",
                 plugin="nav2_map_server::MapServer",
                 name="map_server",
-                parameters=[configured_params],
+                parameters=[configured_params, {"use_sim_time": use_sim_time}],
             ),
             ComposableNode(
                 package="small_gicp_relocalization",

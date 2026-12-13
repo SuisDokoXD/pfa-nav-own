@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+
 #include "pb_omni_pid_pursuit_controller/tunnel_assist_controller.hpp"
 
 namespace pb_omni_pid_pursuit_controller
@@ -186,6 +189,41 @@ TEST(BlockedTunnelRegistryTest, PrunesExpiredEntriesCleanly)
   const auto pts = reg.generateObstaclePoints(117.1);
   EXPECT_TRUE(pts.empty());
   EXPECT_EQ(reg.activeCount(), 0U);
+}
+
+TEST(MidTunnelReversalGateTest, IgnoresSameGoalReversalWhenCorridorIsClear)
+{
+  EXPECT_FALSE(shouldAcceptMidTunnelPlanReversal(/*goal_changed=*/false, /*front_blocked=*/false));
+  EXPECT_TRUE(shouldAcceptMidTunnelPlanReversal(/*goal_changed=*/true, /*front_blocked=*/false));
+  EXPECT_TRUE(shouldAcceptMidTunnelPlanReversal(/*goal_changed=*/false, /*front_blocked=*/true));
+  EXPECT_TRUE(shouldAcceptMidTunnelPlanReversal(/*goal_changed=*/true, /*front_blocked=*/true));
+}
+
+TEST(BlockedTunnelObstacleFilterTest, StripsPointsWithinRobotClearanceBubble)
+{
+  BlockedTunnelRegistry reg;
+  reg.recordBlockedTunnel(4.0, -2.0, 0.0, 10.0, 20.0);
+  const auto raw_pts = reg.generateObstaclePoints(11.0, 0.45, 0.45, 0.10);
+  ASSERT_EQ(raw_pts.size(), 100U);
+
+  // Robot standing directly on doorway center: entire 0.90x0.90 m patch lies within 0.64 m < 0.75 m.
+  const auto on_doorway = filterBlockedObstaclePointsOutsideRobot(
+    raw_pts, tunnel_align::Point2D{4.0, -2.0}, 0.75);
+  EXPECT_TRUE(on_doorway.empty());
+
+  // Robot halfway backed out (0.60 m from doorway center): near points stripped, far points kept.
+  const auto backing_out = filterBlockedObstaclePointsOutsideRobot(
+    raw_pts, tunnel_align::Point2D{3.4, -2.0}, 0.75);
+  EXPECT_FALSE(backing_out.empty());
+  EXPECT_LT(backing_out.size(), raw_pts.size());
+  for (const auto & p : backing_out) {
+    EXPECT_GE(std::hypot(p.x - 3.4, p.y - (-2.0)), 0.75 - 1e-9);
+  }
+
+  // Robot safely clear (>= 1.5 m away): full 100-point doorway plug is published.
+  const auto clear_away = filterBlockedObstaclePointsOutsideRobot(
+    raw_pts, tunnel_align::Point2D{2.2, -2.0}, 0.75);
+  EXPECT_EQ(clear_away.size(), raw_pts.size());
 }
 
 }  // namespace pb_omni_pid_pursuit_controller

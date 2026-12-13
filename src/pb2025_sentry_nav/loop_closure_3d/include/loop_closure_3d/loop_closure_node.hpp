@@ -155,6 +155,7 @@ private:
   std::string map_frame_;
   std::string odom_frame_;
   std::string base_frame_;
+  std::string robot_base_frame_;
   std::string lidar_frame_;
 
   // Keyframe & loop search parameters
@@ -184,9 +185,12 @@ private:
   double lift_settle_sec_;
   double lidar_z_offset_high_;
   double lidar_z_offset_low_;
+  double lidar_z_offset_middle_;
   double hip_q_min_rad_ = -1.2602;
   double hip_q_max_rad_ = 0.0;
   double hip_angle_timeout_sec_ = 0.5;
+  double wheel_lever_arm_x_m_ = 0.0768;
+  double wheel_lever_arm_y_m_ = -0.1900;
 
   // Stage 3: Live 2D TF publishing & asynchronous 2D /map re-rasterization
   bool publish_map_to_odom_tf_;

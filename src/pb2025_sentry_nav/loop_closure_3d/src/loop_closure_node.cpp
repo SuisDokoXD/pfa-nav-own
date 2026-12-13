@@ -260,6 +260,7 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   map_frame_ = this->declare_parameter<std::string>("map_frame", "map");
   odom_frame_ = this->declare_parameter<std::string>("odom_frame", "odom");
   base_frame_ = this->declare_parameter<std::string>("base_frame", "base_footprint");
+  robot_base_frame_ = this->declare_parameter<std::string>("robot_base_frame", "gimbal_yaw");
   lidar_frame_ = this->declare_parameter<std::string>("lidar_frame", "livox_horizontal_link");
 
   // Keyframe & loop search parameters (map-agnostic defaults calibrated for 180-deg symmetric arenas)
@@ -288,11 +289,20 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
   // Lifter ground-reference normalization
   freeze_during_lift_ = this->declare_parameter<bool>("freeze_during_lift", true);
   lift_settle_sec_ = this->declare_parameter<double>("lift_settle_sec", 0.15);
-  lidar_z_offset_high_ = this->declare_parameter<double>("lidar_z_offset_high", 0.3048);
-  lidar_z_offset_low_ = this->declare_parameter<double>("lidar_z_offset_low", 0.2136);
+  lidar_z_offset_high_ = this->declare_parameter<double>("lidar_z_offset_high", 0.3003);
+  lidar_z_offset_low_ = this->declare_parameter<double>("lidar_z_offset_low", 0.2181);
+  lidar_z_offset_middle_ = this->declare_parameter<double>("lidar_z_offset_middle", 0.2422);
   hip_q_min_rad_ = this->declare_parameter<double>("hip_q_min_rad", -1.2602);
   hip_q_max_rad_ = this->declare_parameter<double>("hip_q_max_rad", 0.0);
   hip_angle_timeout_sec_ = this->declare_parameter<double>("hip_angle_timeout_sec", 0.5);
+  wheel_lever_arm_x_m_ = this->declare_parameter<double>("wheel_lever_arm_x_m", 0.0768);
+  wheel_lever_arm_y_m_ = this->declare_parameter<double>("wheel_lever_arm_y_m", -0.1900);
+  {
+    WheelOdomIntegratorParams wparams;
+    wparams.lever_arm_x_m = wheel_lever_arm_x_m_;
+    wparams.lever_arm_y_m = wheel_lever_arm_y_m_;
+    wheel_integrator_.setParams(wparams);
+  }
   current_lidar_z_offset_ = lidar_z_offset_high_;
   hip_lidar_z_offset_ = lidar_z_offset_high_;
 
@@ -552,11 +562,32 @@ void LoopClosureNode::odometryCallback(const nav_msgs::msg::Odometry::ConstShare
   const rclcpp::Time stamp_time(msg->header.stamp, this->get_clock()->get_clock_type());
 
   std::lock_guard<std::mutex> lock(data_mtx_);
-  if (export_in_lidar_init_frame_ && !has_init_lidar_tf_) {
+  if (!has_init_lidar_tf_) {
     try {
-      const auto tf = tf_buffer_->lookupTransform(
-        base_frame_, lidar_frame_, tf2::TimePointZero);
-      const Eigen::Isometry3d base_to_lidar = tf2::transformToEigen(tf.transform);
+      Eigen::Isometry3d base_to_lidar = Eigen::Isometry3d::Identity();
+      if (!robot_base_frame_.empty() && robot_base_frame_ != base_frame_) {
+        // Spin-immune zero-yaw composition (matches loam_interface::composeSpinImmuneBaseToLidar):
+        // strip revolute gimbal_yaw_joint rotation between base_frame and robot_base_frame so
+        // non-zero startup turret yaw is never baked into exported scans_isam2.pcd.
+        const auto tf_b_g =
+          tf_buffer_->lookupTransform(base_frame_, robot_base_frame_, tf2::TimePointZero);
+        const auto tf_g_l =
+          tf_buffer_->lookupTransform(robot_base_frame_, lidar_frame_, tf2::TimePointZero);
+        const Eigen::Isometry3d t_b_g = tf2::transformToEigen(tf_b_g.transform);
+        const Eigen::Isometry3d t_g_l = tf2::transformToEigen(tf_g_l.transform);
+        Eigen::Isometry3d t_b_g_no_rot = Eigen::Isometry3d::Identity();
+        t_b_g_no_rot.translation() = t_b_g.translation();
+        base_to_lidar = t_b_g_no_rot * t_g_l;
+        // Also lock wheel integrator lever arm to exact static turret->LiDAR offset from URDF/SDF
+        WheelOdomIntegratorParams wparams;
+        wparams.lever_arm_x_m = t_g_l.translation().x();
+        wparams.lever_arm_y_m = t_g_l.translation().y();
+        wheel_integrator_.setParams(wparams);
+      } else {
+        const auto tf =
+          tf_buffer_->lookupTransform(base_frame_, lidar_frame_, tf2::TimePointZero);
+        base_to_lidar = tf2::transformToEigen(tf.transform);
+      }
       init_lidar_to_base_ = base_to_lidar.inverse();
       has_init_lidar_tf_ = true;
     } catch (const tf2::TransformException &) {
@@ -741,7 +772,7 @@ void LoopClosureNode::lifterStateCallback(const std_msgs::msg::Int32MultiArray::
   if (pos == 1) {
     current_lidar_z_offset_ = lidar_z_offset_low_;
   } else if (pos == 2) {
-    current_lidar_z_offset_ = 0.5 * (lidar_z_offset_high_ + lidar_z_offset_low_);
+    current_lidar_z_offset_ = lidar_z_offset_middle_;
   } else if (pos == 0) {
     current_lidar_z_offset_ = lidar_z_offset_high_;
   }
@@ -754,7 +785,11 @@ void LoopClosureNode::lifterJointRadCallback(const std_msgs::msg::Float32::Const
   if (!std::isfinite(hip_rad) || std::abs(span) < 1e-6) {
     return;
   }
-  const double lift = std::clamp((hip_rad - hip_q_max_rad_) / span, 0.0, 1.0);
+  // Exact 4-bar parallelogram sinusoidal height mapping: height scales with sin(q), not linear q.
+  const double frac = std::clamp((hip_rad - hip_q_max_rad_) / span, 0.0, 1.0);
+  const double q_abs = frac * std::abs(span);
+  const double sin_max = std::max(1e-6, std::sin(std::abs(span)));
+  const double lift = std::clamp(std::sin(q_abs) / sin_max, 0.0, 1.0);
   const double now_sec = this->now().seconds();
   std::lock_guard<std::mutex> lock(data_mtx_);
   hip_lidar_z_offset_ = lidar_z_offset_low_ + lift * (lidar_z_offset_high_ - lidar_z_offset_low_);

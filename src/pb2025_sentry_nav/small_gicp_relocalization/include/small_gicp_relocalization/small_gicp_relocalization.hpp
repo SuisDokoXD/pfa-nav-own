@@ -139,12 +139,16 @@ private:
   bool has_smoothed_tf_ = false;
   Eigen::Isometry3d smoothed_tf_ = Eigen::Isometry3d::Identity();
   std::chrono::steady_clock::time_point last_tf_pub_steady_{};
+  bool has_last_tf_pub_stamp_ = false;
+  rclcpp::Time last_tf_pub_stamp_{0, 0, RCL_ROS_TIME};
 
   bool has_last_reg_state_ = false;
   bool last_reg_converged_ = false;
   double last_reg_wall_sec_ = 0.0;
   Eigen::Isometry3d last_reg_odom_body_ = Eigen::Isometry3d::Identity();
   std::size_t reg_skipped_throttle_ = 0;
+  bool has_turret_lever_arm_tf_ = false;
+  Eigen::Vector3d turret_lever_arm_ = Eigen::Vector3d::Zero();
 
   SmootherParams smoother_params_;
   std::unique_ptr<LocalizationSmoother> smoother_;

@@ -14,6 +14,9 @@ voxel_clearance:
     # Include dense -37 deg tilted-LiDAR floor points (down to -0.30 m relative to base_z) within
     # 4.0 m so true same-column hollow voxels (ground + overhead beam) resolve directly AND solid
     # walls/slopes receive continuous vertical coverage all the way to the floor.
+    # livox_ros_driver2 stamps PointCloud2 at scan START (t0), while Point-LIO lidar_odometry is
+    # stamped at scan END (t0 + 0.10 s). Shift lookup by +0.05 s to align to scan midpoint!
+    extra_cloud_stamp_offset_sec: 0.05
     extra_cloud_min_rel_z: -0.30
     extra_cloud_max_range: 4.0
 
@@ -95,6 +98,7 @@ voxel_clearance:
     # (verify on real chassis at TOP & BOTTOM lifter stops during initial shakedown)
     lidar_z_offset_high: 0.3003
     lidar_z_offset_low: 0.2181
+    lidar_z_offset_middle: 0.2422
     # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
     # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
     # dense non-repetitive 0.6 deg pitch spacing so 0.242..0.259 m gantries pass cleanly.

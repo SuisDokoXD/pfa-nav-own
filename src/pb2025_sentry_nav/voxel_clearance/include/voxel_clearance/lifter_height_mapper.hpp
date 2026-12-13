@@ -74,6 +74,7 @@ public:
     }
     const double lift = std::clamp((hip_rad - cfg_.hip_q_max_rad) / span, 0.0, 1.0);
     hip_z_m_ = cfg_.pos_bottom_m + lift * (cfg_.pos_top_m - cfg_.pos_bottom_m);
+    last_hip_rad_ = hip_rad;
     last_hip_sec_ = now_sec;
     has_hip_ = true;
   }
@@ -127,6 +128,35 @@ public:
     return current_z_m_;
   }
 
+  /// Return normalized lift in [0.0 (BOTTOM), 1.0 (TOP)] at `now_sec`.
+  double currentNormalizedLift(double now_sec) const
+  {
+    const double span = cfg_.pos_top_m - cfg_.pos_bottom_m;
+    if (std::abs(span) < 1e-9) {
+      return 1.0;
+    }
+    return std::clamp((currentPositionMeters(now_sec) - cfg_.pos_bottom_m) / span, 0.0, 1.0);
+  }
+
+  /// Return Dongbu 4-bar leg joint angle +q (rad) in [q_bottom_rad, q_top_rad] (e.g. [0.04, 1.234]
+  /// matching new_sentry_robot.sdf.xmacro). Uses direct measured hip angle when fresh.
+  double currentFourBarAngleRad(
+    double now_sec, double q_bottom_rad = 0.040, double q_top_rad = 1.234) const
+  {
+    if (usingHipAngle(now_sec)) {
+      const double span = cfg_.hip_q_min_rad - cfg_.hip_q_max_rad;
+      if (std::abs(span) > 1e-6) {
+        const double frac = std::clamp((last_hip_rad_ - cfg_.hip_q_max_rad) / span, 0.0, 1.0);
+        return q_bottom_rad + frac * (q_top_rad - q_bottom_rad);
+      }
+    }
+    const double lift = currentNormalizedLift(now_sec);
+    // Invert sinusoidal 4-bar height relation h(q) ~ sin(q) -> q = asin(sin_lo + lift*(sin_hi-sin_lo))
+    const double s_lo = std::sin(q_bottom_rad);
+    const double s_hi = std::sin(q_top_rad);
+    return std::asin(std::clamp(s_lo + lift * (s_hi - s_lo), -1.0, 1.0));
+  }
+
   bool usingHipAngle(double now_sec) const
   {
     return has_hip_ && std::isfinite(now_sec) &&
@@ -143,6 +173,7 @@ private:
 
   bool has_hip_{false};
   double hip_z_m_{0.0};
+  double last_hip_rad_{0.0};
   double last_hip_sec_{-1e9};
 };
 

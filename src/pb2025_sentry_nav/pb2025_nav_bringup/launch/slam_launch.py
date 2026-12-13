@@ -218,7 +218,7 @@ def generate_launch_description():
         respawn=use_respawn,
         respawn_delay=2.0,
         arguments=["--ros-args", "--log-level", log_level],
-        parameters=[configured_params],
+        parameters=[configured_params, {"use_sim_time": use_sim_time}],
     )
 
     start_lifecycle_manager_cmd = Node(
@@ -254,7 +254,7 @@ def generate_launch_description():
         condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params],
+        parameters=[configured_params, {"use_sim_time": use_sim_time}],
         arguments=["--ros-args", "--log-level", log_level],
         remappings=[
             ("cloud_in", "terrain_map_ext"),
@@ -270,7 +270,7 @@ def generate_launch_description():
         condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params],
+        parameters=[configured_params, {"use_sim_time": use_sim_time}],
         arguments=["--ros-args", "--log-level", log_level],
         remappings=[
             ("/map", "map"),
@@ -288,6 +288,7 @@ def generate_launch_description():
         respawn_delay=2.0,
         parameters=[
             configured_params,
+            {"use_sim_time": use_sim_time},
             {"prior_pcd.enable": False},
             {
                 "pcd_save.pcd_save_en": ParameterValue(
@@ -309,6 +310,7 @@ def generate_launch_description():
         name="static_transform_publisher_map2odom",
         output="screen",
         condition=UnlessCondition(use_isam2_tf),
+        parameters=[{"use_sim_time": use_sim_time}],
         arguments=[
             "--x",
             "0.0",
@@ -338,7 +340,7 @@ def generate_launch_description():
         output="screen",
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params],
+        parameters=[configured_params, {"use_sim_time": use_sim_time}],
         arguments=["--ros-args", "--log-level", log_level],
     )
 
@@ -350,7 +352,7 @@ def generate_launch_description():
         output="screen",
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params],
+        parameters=[configured_params, {"use_sim_time": use_sim_time}],
         arguments=["--ros-args", "--log-level", log_level],
     )
 
@@ -362,14 +364,14 @@ def generate_launch_description():
                 package="loam_interface",
                 plugin="loam_interface::LoamInterfaceNode",
                 name="loam_interface",
-                parameters=[configured_params],
+                parameters=[configured_params, {"use_sim_time": use_sim_time}],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
             ComposableNode(
                 package="sensor_scan_generation",
                 plugin="sensor_scan_generation::SensorScanGenerationNode",
                 name="sensor_scan_generation",
-                parameters=[configured_params],
+                parameters=[configured_params, {"use_sim_time": use_sim_time}],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
         ],

@@ -135,8 +135,10 @@ inline bool lookupInterpolatedPose(
 
 /// Validated SLERP/LERP lookup of a 3D LiDAR odometry pose for projecting uncompensated extra
 /// LiDAR clouds: accepts exact matches (within exact_tol_sec) unconditionally, and rejects
-/// interpolated lookups across dropped-odometry gaps (> max_bracket_dt_sec) or violent nonlinear
-/// tilt/rotation transients (> max_interp_angle_rad) where linear SLERP would tilt the floor.
+/// interpolated lookups across dropped-odometry gaps (> max_bracket_dt_sec), violent nonlinear
+/// roll/pitch tilt transients (> max_interp_angle_rad) where linear SLERP would tilt the floor,
+/// or extreme horizontal yaw discontinuities (> max_interp_yaw_rad). Pure horizontal turret yaw
+/// rotation (e.g. 3.14 rad/s = 18 deg / 100 ms) is preserved without dropping clouds.
 inline bool lookupValidatedPose(
   const std::deque<TimedPose> & history,
   double target_stamp_sec,
@@ -144,7 +146,8 @@ inline bool lookupValidatedPose(
   double & out_base_z,
   double max_bracket_dt_sec = 0.125,
   double max_interp_angle_rad = 0.05236,
-  double exact_tol_sec = 0.005)
+  double exact_tol_sec = 0.005,
+  double max_interp_yaw_rad = 0.65)
 {
   if (history.empty()) {
     return false;
@@ -172,6 +175,15 @@ inline bool lookupValidatedPose(
       if (dt <= 1e-6 || dt > max_bracket_dt_sec) {
         return false;
       }
+      // Separate roll/pitch tilt change (gravity Z-axis deflection) from horizontal turret yaw spin
+      const tf2::Matrix3x3 & ra = a.tf.getBasis();
+      const tf2::Matrix3x3 & rb = b.tf.getBasis();
+      const double za_dot_zb = std::clamp(
+        ra[0][2] * rb[0][2] + ra[1][2] * rb[1][2] + ra[2][2] * rb[2][2], -1.0, 1.0);
+      const double tilt_delta = std::acos(za_dot_zb);
+      if (tilt_delta > max_interp_angle_rad) {
+        return false;
+      }
       tf2::Quaternion qa = a.tf.getRotation().normalized();
       tf2::Quaternion qb = b.tf.getRotation().normalized();
       double dot = qa.dot(qb);
@@ -179,8 +191,8 @@ inline bool lookupValidatedPose(
         qb.setValue(-qb.x(), -qb.y(), -qb.z(), -qb.w());
         dot = -dot;
       }
-      const double angle = 2.0 * std::acos(std::clamp(dot, -1.0, 1.0));
-      if (angle > max_interp_angle_rad) {
+      const double total_angle = 2.0 * std::acos(std::clamp(dot, -1.0, 1.0));
+      if (total_angle > max_interp_yaw_rad) {
         return false;
       }
       const double u = std::clamp((target_stamp_sec - a.stamp_sec) / dt, 0.0, 1.0);

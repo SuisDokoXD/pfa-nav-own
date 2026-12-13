@@ -94,3 +94,27 @@ TEST(LifterHeightMapperTest, LegacyTransitionProgressModePreserved)
   mapper.updateLifterState(1, true, true, 10000);
   EXPECT_NEAR(mapper.currentPositionMeters(1.2), -0.19179, 1e-5);
 }
+
+TEST(LifterHeightMapperTest, FourBarAngleMappingTracksHipAndSinusoidalFallback)
+{
+  LifterHeightMapperConfig cfg;
+  cfg.pos_top_m = 0.0;
+  cfg.pos_bottom_m = -0.1109;
+  cfg.hip_q_min_rad = -1.2602;
+  cfg.hip_q_max_rad = 0.0;
+  cfg.hip_angle_timeout_sec = 0.5;
+  cfg.transform_state_is_absolute_height = true;
+  LifterHeightMapper mapper(cfg);
+
+  // Direct hip angle TOP (-1.2602) -> 1.234 rad; BOTTOM (0.0) -> 0.040 rad
+  mapper.updateHipAngle(-1.2602, 1.0);
+  EXPECT_NEAR(mapper.currentFourBarAngleRad(1.1), 1.234, 1e-4);
+  mapper.updateHipAngle(0.0, 1.2);
+  EXPECT_NEAR(mapper.currentFourBarAngleRad(1.3), 0.040, 1e-4);
+
+  // After hip timeout, falls back to sinusoidal inverse of /lifter_state (50% height -> q ~ 0.514 rad)
+  mapper.updateLifterState(2, true, true, 5000);
+  const double q_mid = mapper.currentFourBarAngleRad(2.5);
+  EXPECT_GT(q_mid, 0.45);
+  EXPECT_LT(q_mid, 0.60);
+}

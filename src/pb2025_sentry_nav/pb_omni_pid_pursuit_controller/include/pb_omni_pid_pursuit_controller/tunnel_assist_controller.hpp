@@ -177,6 +177,21 @@ struct BlockedTunnelEntry
   double expire_sec = 0.0;
 };
 
+/// Determine whether a mid-tunnel global plan reversal (during ENTRY_GATE or CORRIDOR_TRAVERSE)
+/// should abort the active crossing. Always accepts genuine goal changes; same-goal reversals are
+/// accepted ONLY when the 3D live front-obstacle gate confirms the corridor ahead is blocked
+/// (ignoring transient 2D global_costmap pinch noise on narrow clear tunnels).
+bool shouldAcceptMidTunnelPlanReversal(bool goal_changed, bool front_blocked_active);
+
+/// Filter virtual blocked-tunnel obstacle points so no point falls within `min_robot_clearance_m`
+/// of the robot's current odom position. Prevents global_costmap from marking the robot's own
+/// footprint LETHAL (`Starting point in lethal space!`) while the robot is still backing out of
+/// the blocked tunnel.
+std::vector<tunnel_align::Point2D> filterBlockedObstaclePointsOutsideRobot(
+  const std::vector<tunnel_align::Point2D> & pts,
+  const tunnel_align::Point2D & robot_odom,
+  double min_robot_clearance_m = 0.75);
+
 /// TTL-managed registry of temporarily blocked tunnels used to inject virtual lethal obstacles
 /// into global_costmap (triggering SmacPlanner2D detour around an enemy-occupied tunnel).
 class BlockedTunnelRegistry
@@ -392,6 +407,10 @@ private:
   double back_clear_dist_ = 0.0;
   tunnel_align::Point2D last_back_odom_{0.0, 0.0};
   bool has_last_back_odom_ = false;
+  bool back_out_unwedged_ = false;
+  bool back_out_middle_stalled_ = false;
+  double back_out_max_traveled_ = 0.0;
+  rclcpp::Time back_out_last_progress_time_{0, 0, RCL_ROS_TIME};
 
   // Watchdog idle raise timer
   rclcpp::Time watchdog_raise_start_time_{0, 0, RCL_ROS_TIME};

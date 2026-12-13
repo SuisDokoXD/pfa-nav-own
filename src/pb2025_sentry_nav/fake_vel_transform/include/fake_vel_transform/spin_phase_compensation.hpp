@@ -69,6 +69,26 @@ inline SpinTwist2D projectTwistToChassisFrame(
   return out;
 }
 
+/// Determine whether tunnel alignment is actively guarding the chassis inside/near a narrow
+/// tunnel based on the TunnelAssistController `tunnel_align` Vector3 contract (`y > 0.5` = active)
+/// and freshness relative to the ROS clock (`dt in [-0.25, timeout_sec]`).
+inline bool isTunnelAlignGuardActive(
+  bool tunnel_align_active, double dt_since_msg_sec, double timeout_sec = 1.0)
+{
+  if (!tunnel_align_active || !std::isfinite(dt_since_msg_sec) || timeout_sec <= 0.0) {
+    return false;
+  }
+  return dt_since_msg_sec >= -0.25 && dt_since_msg_sec <= timeout_sec;
+}
+
+/// Suppress blind Nav2 behavior_server recovery velocities (when FollowPath/local_plan is idle)
+/// while tunnel alignment is actively guarding the chassis inside/near a narrow tunnel.
+inline bool shouldBlockBlindRecoveryInTunnel(
+  bool tunnel_align_guard_active, bool controller_fresh)
+{
+  return tunnel_align_guard_active && !controller_fresh;
+}
+
 }  // namespace fake_vel_transform
 
 #endif  // FAKE_VEL_TRANSFORM__SPIN_PHASE_COMPENSATION_HPP_

@@ -182,6 +182,7 @@ small_gicp_relocalization:
 
 prior_pcd_publisher:
   ros__parameters:
+    lidar_frame: "front_mid360"
     old_lidar_pose: [0.16, 0.0, 0.18, 0.523599, 0.0, 1.570796]
 
 pointcloud_to_laserscan:

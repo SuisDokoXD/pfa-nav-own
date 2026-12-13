@@ -74,10 +74,15 @@ void SensorScanGenerationNode::odometryHandler(const nav_msgs::msg::Odometry::Co
     latest_tf_odom_to_lidar_ = tf_odom_to_lidar;
     has_latest_odom_ = true;
     if (has_fast_odom_) {
-      const double age =
+      const rclcpp::Time msg_stamp(msg->header.stamp, this->get_clock()->get_clock_type());
+      const double ros_age = (msg_stamp - last_fast_odom_ros_).seconds();
+      const double wall_age =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - last_fast_odom_steady_)
           .count();
-      fast_active = (age < 0.15);
+      // Tolerate brief sim pause / RTF dip by checking ROS-time freshness first.
+      fast_active =
+        (last_fast_odom_ros_.nanoseconds() > 0 && ros_age >= -0.25 && ros_age < 0.15) ||
+        (wall_age < 0.15);
     }
   }
   if (!fast_active) {
@@ -91,6 +96,7 @@ void SensorScanGenerationNode::fastOdometryHandler(
   {
     std::lock_guard<std::mutex> lock(odom_mtx_);
     has_fast_odom_ = true;
+    last_fast_odom_ros_ = rclcpp::Time(msg->header.stamp, this->get_clock()->get_clock_type());
     last_fast_odom_steady_ = std::chrono::steady_clock::now();
   }
   processOdometry(msg, true);
@@ -111,14 +117,48 @@ void SensorScanGenerationNode::processOdometry(
   tf2::Transform tf_odom_to_lidar;
   tf2::fromMsg(msg->pose.pose, tf_odom_to_lidar);
 
-  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, stamp, is_fast);
-  const tf2::Transform tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, stamp, is_fast);
+  tf2::Transform tf_l_to_rb;
+  if (getTransform(lidar_frame_, robot_base_frame_, stamp, tf_l_to_rb, is_fast)) {
+    if (has_cached_lidar_to_robot_base_) {
+      const double dp = (tf_l_to_rb.getOrigin() - cached_lidar_to_robot_base_.getOrigin()).length();
+      const double dq = std::abs(tf_l_to_rb.getRotation().angleShortestPath(
+        cached_lidar_to_robot_base_.getRotation()));
+      lidar_to_robot_base_is_static_ = (dp < 1e-4 && dq < 1e-4);
+    }
+    cached_lidar_to_robot_base_ = tf_l_to_rb;
+    has_cached_lidar_to_robot_base_ = true;
+  } else if (has_cached_lidar_to_robot_base_) {
+    tf_l_to_rb = cached_lidar_to_robot_base_;
+  } else {
+    // Never fabricate Identity() on uninitialized TF (would teleport base_footprint by 20.5 cm).
+    return;
+  }
 
-  const tf2::Transform tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
+  tf2::Transform tf_lidar_to_chassis;
+  if (getTransform(lidar_frame_, base_frame_, stamp, tf_lidar_to_chassis, is_fast)) {
+    cached_lidar_to_chassis_ = tf_lidar_to_chassis;
+    has_cached_lidar_to_chassis_ = true;
+  } else if (has_cached_lidar_to_chassis_) {
+    tf_lidar_to_chassis = cached_lidar_to_chassis_;
+  } else {
+    return;
+  }
+
+  tf_lidar_to_robot_base_ = tf_l_to_rb;
   const tf2::Transform tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
+  tf2::Transform tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
+  if (force_2d_mode_) {
+    // Flatten odom->robot_base first, then apply planar robot_base->base_footprint so 30-deg
+    // ramp ZYX Euler coupling never causes odom->gimbal_yaw TF yaw to diverge from /odometry yaw.
+    const tf2::Transform tf_rb_to_chassis = tf_lidar_to_robot_base_.inverse() * tf_lidar_to_chassis;
+    tf_odom_to_chassis = flatten2D(tf_odom_to_robot_base) * flatten2D(tf_rb_to_chassis);
+  }
 
   publishTransform(tf_odom_to_chassis, msg->header.frame_id, base_frame_, stamp);
-  publishOdometry(tf_odom_to_robot_base, msg->header.frame_id, robot_base_frame_, stamp);
+  const bool use_rigid_twist = is_fast && lidar_to_robot_base_is_static_;
+  publishOdometry(
+    tf_odom_to_robot_base, msg->header.frame_id, robot_base_frame_, stamp, *msg,
+    tf_lidar_to_robot_base_, use_rigid_twist);
 }
 
 void SensorScanGenerationNode::laserCloudHandler(
@@ -142,49 +182,46 @@ void SensorScanGenerationNode::laserCloudHandler(
   pub_laser_cloud_->publish(std::move(out));
 }
 
-tf2::Transform SensorScanGenerationNode::getTransform(
+bool SensorScanGenerationNode::getTransform(
   const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
-  bool fast_nonblocking)
+  tf2::Transform & out, bool fast_nonblocking)
 {
   if (fast_nonblocking) {
     try {
       if (tf_buffer_->canTransform(target_frame, source_frame, time)) {
         auto tf_exact = tf_buffer_->lookupTransform(target_frame, source_frame, time);
-        tf2::Transform transform;
-        tf2::fromMsg(tf_exact.transform, transform);
-        return transform;
+        tf2::fromMsg(tf_exact.transform, out);
+        return true;
       }
       auto latest = tf_buffer_->lookupTransform(
         target_frame, source_frame, tf2::TimePointZero);
-      tf2::Transform transform;
-      tf2::fromMsg(latest.transform, transform);
-      return transform;
+      tf2::fromMsg(latest.transform, out);
+      return true;
     } catch (const tf2::TransformException &) {
-      return tf2::Transform::getIdentity();
+      return false;
     }
   }
   try {
     auto transform_stamped = tf_buffer_->lookupTransform(
       target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.5));
-    tf2::Transform transform;
-    tf2::fromMsg(transform_stamped.transform, transform);
-    return transform;
+    tf2::fromMsg(transform_stamped.transform, out);
+    return true;
   } catch (tf2::TransformException & ex) {
     try {
       auto latest = tf_buffer_->lookupTransform(
         target_frame, source_frame, tf2::TimePointZero, tf2::durationFromSec(0.05));
-      tf2::Transform transform;
-      tf2::fromMsg(latest.transform, transform);
+      tf2::fromMsg(latest.transform, out);
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 2000,
         "Exact TF lookup (%s->%s) failed (%s); falling back to latest TF.",
         target_frame.c_str(), source_frame.c_str(), ex.what());
-      return transform;
+      return true;
     } catch (tf2::TransformException &) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 2000,
-        "TF lookup failed: %s. Returning identity.", ex.what());
-      return tf2::Transform::getIdentity();
+        "TF lookup failed (%s->%s): %s. Skipping publish until TF ready.",
+        target_frame.c_str(), source_frame.c_str(), ex.what());
+      return false;
     }
   }
 }
@@ -222,7 +259,8 @@ void SensorScanGenerationNode::publishTransform(
 
 void SensorScanGenerationNode::publishOdometry(
   const tf2::Transform & transform, std::string parent_frame, const std::string & child_frame,
-  const rclcpp::Time & stamp)
+  const rclcpp::Time & stamp, const nav_msgs::msg::Odometry & raw_msg,
+  const tf2::Transform & tf_lidar_to_robot_base, bool use_rigid_twist)
 {
   tf2::Transform tf_out = force_2d_mode_ ? flatten2D(transform) : transform;
 
@@ -237,6 +275,17 @@ void SensorScanGenerationNode::publishOdometry(
   out->pose.pose.position.z = origin.z();
   out->pose.pose.orientation = tf2::toMsg(tf_out.getRotation());
 
+  const tf2::Vector3 w_l(
+    raw_msg.twist.twist.angular.x, raw_msg.twist.twist.angular.y, raw_msg.twist.twist.angular.z);
+  const bool raw_omega_finite =
+    std::isfinite(w_l.x()) && std::isfinite(w_l.y()) && std::isfinite(w_l.z());
+  const bool use_rigid_omega = use_rigid_twist && raw_omega_finite;
+
+  // Compute drift-free linear velocity via filtered pose finite-difference (open-loop IMU
+  // linear velocity from ImuOdomPredictor can drift ~0.15 m/s on tilted ramps while stationary,
+  // corrupting tunnel lateral PD damping). For angular velocity, directly transport the 200 Hz
+  // IMU gyroscope across the static lidar->robot_base rotation to eliminate 50x finite-diff
+  // noise into fake_vel_transform spin compensation.
   if (has_prev_odom_) {
     const double dt = (stamp - prev_odom_stamp_).seconds();
     if (dt > 1e-4 && dt < 1.0) {
@@ -281,6 +330,14 @@ void SensorScanGenerationNode::publishOdometry(
     } else if (dt < -0.5) {
       has_filt_twist_ = false;
     }
+  }
+  if (use_rigid_omega) {
+    const tf2::Quaternion q_rb_from_l = tf_lidar_to_robot_base.getRotation().normalized().inverse();
+    const tf2::Vector3 w_rb = tf2::quatRotate(q_rb_from_l, w_l);
+    filt_body_ang_vel_ = force_2d_mode_ ? tf2::Vector3(0.0, 0.0, w_rb.z()) : w_rb;
+    out->twist.twist.angular.x = filt_body_ang_vel_.x();
+    out->twist.twist.angular.y = filt_body_ang_vel_.y();
+    out->twist.twist.angular.z = filt_body_ang_vel_.z();
   }
 
   prev_odom_tf_ = tf_out;
