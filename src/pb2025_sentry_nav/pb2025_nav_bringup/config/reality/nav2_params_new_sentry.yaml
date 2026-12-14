@@ -20,11 +20,11 @@ point_lio:
     prop_at_freq_of_imu: True
     check_satu: True
     init_map_size: 10
-    point_filter_num: 3                                 # Denser ray retention (matches sim new_sentry)
+    point_filter_num: 4                                 # Real dual Mid-360 (~19k valid pts/fr) -> ~4.8k rays/fr
     space_down_sample: True
-    filter_size_surf: 0.15                              # Finer surface voxel (0.20->0.15m) enabled by CPU headroom
-    filter_size_map: 0.15                               # Finer local iVox map density (0.20->0.15m)
-    ivox_nearby_type: 18                                # Options: 0, 6, 18, 26
+    filter_size_surf: 0.20                              # Real-time 20cm surface voxel (prevents single-core 100% saturation on mini-PC)
+    filter_size_map: 0.20                               # Real-time 20cm local iVox map density
+    ivox_nearby_type: 6                                 # 6-neighbor iVox lookup (3x faster than 18, zero backlog on real dual Mid-360)
     runtime_pos_log_enable: False                       # Option: True
 
     common:
@@ -63,9 +63,9 @@ point_lio:
       satu_acc: 4.0                                     # Mid-360 IMU acceleration saturation (in g)
       satu_gyro: 35.0                                   # Mid-360 IMU gyro saturation (rad/s)
       acc_norm: 1.0                                     # Real Mid-360 IMU outputs acceleration in g (scaled by G_m_s2 / acc_norm -> m/s^2)
-      lidar_meas_cov: 0.001                             # Full plane-constraint stiffness so floor locks Z during lifts/ramps
-      acc_cov_output: 120.0                             # Moderated vs 500 to smooth lift-stop Z spikes without losing agility
-      gyr_cov_output: 250.0
+      lidar_meas_cov: 0.005                             # Matches real Mid-360 2cm range noise (stops EKF chasing laser speckle)
+      acc_cov_output: 15.0                              # Damps stationary velocity bounce while keeping agile acceleration tracking
+      gyr_cov_output: 25.0                              # Tracks fast spin cleanly without amplifying 9.4 Hz real gimbal vibration
       b_acc_cov: 0.0001
       b_gyr_cov: 0.0001
       imu_meas_acc_cov: 0.1
