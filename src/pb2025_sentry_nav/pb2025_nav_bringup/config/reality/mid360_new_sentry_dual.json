@@ -25,7 +25,7 @@
   },
   "lidar_configs" : [
     {
-      "ip" : "192.168.2.113",
+      "ip" : "192.168.2.114",
       "pcl_data_type" : 1,
       "pattern_mode" : 0,
       "extrinsic_parameter" : {
@@ -38,16 +38,16 @@
       }
     },
     {
-      "ip" : "192.168.2.114",
+      "ip" : "192.168.2.113",
       "pcl_data_type" : 1,
       "pattern_mode" : 0,
       "extrinsic_parameter" : {
-        "roll": -30.0,
-        "pitch": 0.0,
-        "yaw": 0.0,
-        "x": -247,
-        "y": 329,
-        "z": -5
+        "roll": -0.75,
+        "pitch": 30.33,
+        "yaw": 88.96,
+        "x": -238,
+        "y": 354,
+        "z": 10
       }
     }
   ]
