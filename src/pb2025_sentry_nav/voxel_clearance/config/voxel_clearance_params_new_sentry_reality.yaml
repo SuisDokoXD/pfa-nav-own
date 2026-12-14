@@ -94,10 +94,10 @@ voxel_clearance:
     clearance_margin_low: 0.005
     treat_low_clearance_as_obstacle: true
     freeze_during_lift: true
-    # Fallback static offsets matching new_sentry_robot CAD optical height of livox_horizontal_link
-    # (verify on real chassis at TOP & BOTTOM lifter stops during initial shakedown)
+    # Fallback static offsets of livox_horizontal_link optical height above floor:
+    # low verified on real chassis (~20 cm horiz / ~21 cm tilted); re-verify high at TOP stop.
     lidar_z_offset_high: 0.3003
-    lidar_z_offset_low: 0.2181
+    lidar_z_offset_low: 0.2000
     lidar_z_offset_middle: 0.2422
     # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
     # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
