@@ -16,9 +16,15 @@ USE_ROBOT_STATE_PUB="${USE_ROBOT_STATE_PUB:-True}"
 USE_LIVOX_DRIVER="${USE_LIVOX_DRIVER:-True}"
 USE_VOXEL_CLEARANCE="${USE_VOXEL_CLEARANCE:-False}"
 USE_TUNNEL_ALIGN="${USE_TUNNEL_ALIGN:-False}"
-TUNNEL_MODE="${TUNNEL_MODE:-supervisor}"
+TUNNEL_MODE="${TUNNEL_MODE:-controller}"
 USE_GIMBAL_BRIDGE="${USE_GIMBAL_BRIDGE:-False}"
-GIMBAL_PORT="${GIMBAL_PORT:-/dev/ttyACM0}"
+if [[ -z "${GIMBAL_PORT:-}" ]]; then
+  if [[ -e /dev/gimbal ]]; then
+    GIMBAL_PORT="/dev/gimbal"
+  else
+    GIMBAL_PORT="/dev/ttyACM0"
+  fi
+fi
 AUTO_SAVE_MAP="${AUTO_SAVE_MAP:-False}"
 if [[ "${SLAM_MODE,,}" == "true" ]]; then
   AUTO_SAVE_PCD="${AUTO_SAVE_PCD:-True}"
@@ -54,6 +60,31 @@ fi
 mkdir -p "$ROS_LOG_DIR"
 export ROS_LOG_DIR
 
+# Sanitize interactive shell environment before sourcing ROS 2:
+# Robot mini-PC shells may export Hikrobot MVS library paths (conflicting libusb/PCL)
+# and Qt5 plugin paths (causing Qt5/Qt6 crashes in RViz2). Strip them cleanly.
+if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+  _clean_ld_parts=()
+  IFS=':' read -r -a _raw_ld_parts <<< "$LD_LIBRARY_PATH"
+  for _p in "${_raw_ld_parts[@]}"; do
+    case "$_p" in
+      ""|/opt/MVS/lib|/opt/MVS/lib/*)
+        ;;
+      *)
+        _clean_ld_parts+=("$_p")
+        ;;
+    esac
+  done
+  if (( ${#_clean_ld_parts[@]} > 0 )); then
+    LD_LIBRARY_PATH="$(IFS=':'; echo "${_clean_ld_parts[*]}")"
+    export LD_LIBRARY_PATH
+  else
+    unset LD_LIBRARY_PATH
+  fi
+  unset _clean_ld_parts _raw_ld_parts _p
+fi
+unset QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORM
+
 set +u
 # shellcheck source=/dev/null
 source /opt/ros/humble/setup.bash
@@ -63,7 +94,7 @@ set -u
 
 cd "$WORKSPACE"
 echo "[pfa_navigation] workspace: $WORKSPACE"
-echo "[pfa_navigation] robot_model: $ROBOT_MODEL (slam=$SLAM_MODE, voxel_clearance=$USE_VOXEL_CLEARANCE, tunnel_align=$USE_TUNNEL_ALIGN[$TUNNEL_MODE], gimbal_bridge=$USE_GIMBAL_BRIDGE)"
+echo "[pfa_navigation] robot_model: $ROBOT_MODEL (slam=$SLAM_MODE, voxel_clearance=$USE_VOXEL_CLEARANCE, tunnel_align=$USE_TUNNEL_ALIGN[$TUNNEL_MODE], gimbal_bridge=$USE_GIMBAL_BRIDGE[$GIMBAL_PORT])"
 echo "[pfa_navigation] map: $MAP_FILE"
 echo "[pfa_navigation] point cloud: $PCD_FILE"
 echo "[pfa_navigation] namespace: ${NAMESPACE:-<empty>}"

@@ -91,7 +91,9 @@ tunnel_align_supervisor:
     wall_z_max_rel: 0.23
     lidar_z_offset: 0.3003
     lidar_z_offset_high: 0.3003
-    lidar_z_offset_low: 0.2181
+    # Real-hardware measured low-posture horizontal Mid-360 height above ground (20.0 cm).
+    # Keep simulation YAML (tunnel_align_params_new_sentry.yaml) at CAD 0.2181 m.
+    lidar_z_offset_low: 0.2000
     wall_cloud_decay_sec: 3.0
     front_obstacle_decay_sec: 0.5
     wall_voxel_size: 0.02

@@ -31,6 +31,7 @@ point_lio:
       cut_frame: False                                  # True: if you need to cut one LiDAR frame into several subframes
       cut_frame_time_interval: 0.05                     # should be integral fraction of 1 / LiDAR frequency
       time_diff_lidar_to_imu: 0.0                       # Time offset between LiDAR and IMU calibrated by other algorithms, e.g., LI-Init (find in Readme)
+      max_lidar_buffer_size: 2                          # Drop oldest pending LiDAR scans beyond 2 frames to prevent permanent stall backlog
 
     prior_pcd:
       enable: False

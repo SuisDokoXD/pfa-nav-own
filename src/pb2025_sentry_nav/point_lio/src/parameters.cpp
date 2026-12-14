@@ -17,7 +17,7 @@ bool use_imu_as_input = false, space_down_sample = true,
      publish_odometry_without_downsample = false;
 bool fast_odom_enable = true;
 double fast_odom_rate_hz = 50.0;
-int init_map_size = 10, con_frame_num = 1;
+int init_map_size = 10, con_frame_num = 1, max_lidar_buffer_size = 0;
 double match_s = 81, satu_acc, satu_gyro, cut_frame_time_interval = 0.1;
 float plane_thr = 0.1f;
 double max_plane_search_dist = 0.0, plane_huber_thresh = 0.0;
@@ -130,6 +130,21 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<double>("common.time_diff_lidar_to_imu", 0.0);
     nh->get_parameter("common.time_diff_lidar_to_imu", time_diff_lidar_to_imu);
+
+    nh->declare_parameter<int>("common.max_lidar_buffer_size", 0);
+    nh->get_parameter("common.max_lidar_buffer_size", max_lidar_buffer_size);
+    if (max_lidar_buffer_size < 0) {
+      RCLCPP_WARN(
+        nh->get_logger(),
+        "common.max_lidar_buffer_size (%d) < 0; clamping to 0 (disabled)",
+        max_lidar_buffer_size);
+      max_lidar_buffer_size = 0;
+    } else if (max_lidar_buffer_size > 0) {
+      RCLCPP_INFO(
+        nh->get_logger(),
+        "point_lio lidar_buffer backlog guard enabled: max_pending_frames=%d",
+        max_lidar_buffer_size);
+    }
 
     nh->declare_parameter<bool>("prior_pcd.enable", false);
     nh->get_parameter("prior_pcd.enable", enable_prior_pcd);

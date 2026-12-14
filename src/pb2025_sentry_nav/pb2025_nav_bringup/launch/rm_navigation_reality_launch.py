@@ -425,7 +425,7 @@ def generate_launch_description():
         default_value=PythonExpression(
             [
                 "'",
-                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_controller_override_new_sentry.yaml"),
+                os.path.join(tunnel_align_dir, "config", "nav2_tunnel_controller_override_new_sentry_reality.yaml"),
                 "' if ('",
                 robot_model,
                 "' == 'new_sentry_robot' and '",

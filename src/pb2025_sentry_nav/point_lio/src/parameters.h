@@ -50,7 +50,7 @@ extern bool use_imu_as_input, space_down_sample;
 extern bool extrinsic_est_en, publish_odometry_without_downsample;
 extern bool fast_odom_enable;
 extern double fast_odom_rate_hz;
-extern int init_map_size, con_frame_num;
+extern int init_map_size, con_frame_num, max_lidar_buffer_size;
 extern double match_s, satu_acc, satu_gyro, cut_frame_time_interval;
 extern float plane_thr;
 extern double max_plane_search_dist, plane_huber_thresh;

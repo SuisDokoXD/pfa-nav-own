@@ -36,6 +36,7 @@
 
 #include "comm/comm.h"
 #include "comm/ldq.h"
+#include "comm/multi_lidar_fusion.hpp"
 #include "driver_node.h"
 
 namespace livox_ros
@@ -174,7 +175,7 @@ void Lddc::DistributeMergedPointCloudData(void)
         continue;
       }
       const uint64_t head_time = p_queue->storage_packet[p_queue->rd_idx & p_queue->mask].base_time;
-      if (head_time <= min_base_time + merge_window_ns) {
+      if (ShouldMergePacketWithWindow(head_time, min_base_time, merge_window_ns)) {
         StoragePacket pkg;
         if (QueuePop(p_queue, &pkg) && !pkg.points.empty()) {
           if (!has_primary || i == 0) {
@@ -199,16 +200,7 @@ void Lddc::DistributeMergedPointCloudData(void)
     // Fuse simultaneous multi-LiDAR frames into one chronologically sorted packet so
     // Point-LIO receives a single monotonic 10 Hz scan with exact IMU deskewing across
     // all radars (no back-to-back overlapping timestamps / "lidar loop back" drops).
-    StoragePacket merged;
-    merged.points.reserve(total_points);
-    for (const auto & pkg : popped) {
-      merged.points.insert(merged.points.end(), pkg.points.begin(), pkg.points.end());
-    }
-    std::sort(
-      merged.points.begin(), merged.points.end(),
-      [](const PointXyzlt & a, const PointXyzlt & b) { return a.offset_time < b.offset_time; });
-    merged.base_time = merged.points.front().offset_time;
-    merged.points_num = static_cast<uint32_t>(merged.points.size());
+    StoragePacket merged = MergeSynchronizedPackets(popped);
     PublishStoragePacket(merged, primary_index);
   }
 }
@@ -478,9 +470,7 @@ void Lddc::FillPointsToCustomMsg(CustomMsg & livox_msg, const StoragePacket & pk
     point.reflectivity = points[i].intensity;
     point.tag = points[i].tag;
     point.line = points[i].line;
-    point.offset_time = (points[i].offset_time >= pkg.base_time)
-      ? static_cast<uint32_t>(points[i].offset_time - pkg.base_time)
-      : 0U;
+    point.offset_time = ComputeSafeOffsetTimeNs(points[i].offset_time, pkg.base_time);
 
     livox_msg.points.push_back(point);
   }

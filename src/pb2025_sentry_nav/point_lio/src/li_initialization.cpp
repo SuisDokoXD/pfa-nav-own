@@ -1,4 +1,7 @@
 #include "li_initialization.h"
+#include "point_lio/lidar_buffer_guard.hpp"
+
+#include <algorithm>
 bool data_accum_finished = false, data_accum_start = false, online_calib_finish = false,
      refine_print = false;
 int frame_num_init = 0;
@@ -23,6 +26,35 @@ bool lidar_pushed = false, imu_pushed = false;
 std::deque<PointCloudXYZI::Ptr> lidar_buffer;
 std::deque<double> time_buffer;
 std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu_deque;
+
+namespace
+{
+
+void trimLidarBacklogIfEnabled()
+{
+  if (max_lidar_buffer_size <= 0) {
+    return;
+  }
+  const std::size_t configured_limit = static_cast<std::size_t>(max_lidar_buffer_size);
+  const std::size_t effective_limit =
+    cut_frame_init
+      ? std::max<std::size_t>(configured_limit, static_cast<std::size_t>(std::max(1, cut_frame_num)))
+      : configured_limit;
+  const std::size_t dropped =
+    point_lio::trimLidarBacklog(lidar_buffer, time_buffer, lidar_pushed, effective_limit);
+  if (dropped > 0U) {
+    static std::size_t total_dropped = 0U;
+    static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+    total_dropped += dropped;
+    RCLCPP_WARN_THROTTLE(
+      rclcpp::get_logger("li_initialization"), steady_clock, 2000,
+      "lidar_buffer backlog guard dropped %zu stale scan(s) (total_dropped=%zu, remaining=%zu, "
+      "max_pending=%zu, in_flight=%d)",
+      dropped, total_dropped, lidar_buffer.size(), effective_limit, lidar_pushed ? 1 : 0);
+  }
+}
+
+}  // namespace
 
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg)
 {
@@ -82,6 +114,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg)
       }
     }
   }
+  trimLidarBacklogIfEnabled();
   s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
   // mtx_buffer.unlock();
   // sig_buffer.notify_all();
@@ -145,6 +178,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::SharedPtr & msg)
       }
     }
   }
+  trimLidarBacklogIfEnabled();
   s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
   // mtx_buffer.unlock();
   // sig_buffer.notify_all();

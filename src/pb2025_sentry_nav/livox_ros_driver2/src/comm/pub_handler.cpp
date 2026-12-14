@@ -23,6 +23,7 @@
 //
 
 #include "pub_handler.h"
+#include "multi_lidar_fusion.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -449,7 +450,7 @@ void LidarPubHandler::ProcessCartesianHighPoint(RawPacket & pkt)
   for (uint32_t i = 0; i < pkt.point_num; i++) {
     // Skip invalid/no-return zero points so non-zero extrinsic translation does not
     // turn thousands of Mid-360 empty returns into phantom obstacles at the sensor origin.
-    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z)) {
       continue;
     }
     if (pkt.extrinsic_enable) {
@@ -481,7 +482,7 @@ void LidarPubHandler::ProcessCartesianLowPoint(RawPacket & pkt)
   LivoxLidarCartesianLowRawPoint * raw = (LivoxLidarCartesianLowRawPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z)) {
       continue;
     }
     if (pkt.extrinsic_enable) {
@@ -513,7 +514,7 @@ void LidarPubHandler::ProcessSphericalPoint(RawPacket & pkt)
   LivoxLidarSpherPoint * raw = (LivoxLidarSpherPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (raw[i].depth == 0) {
+    if (IsZeroSphericalDepth(raw[i].depth)) {
       continue;
     }
     double radius = raw[i].depth / 1000.0;

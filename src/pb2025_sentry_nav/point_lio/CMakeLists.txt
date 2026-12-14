@@ -181,6 +181,12 @@ if(BUILD_TESTING)
   target_include_directories(test_voxel_pcd_accumulator PRIVATE
     include
   )
+  ament_add_gtest(test_lidar_buffer_guard
+    test/test_lidar_buffer_guard.cpp
+  )
+  target_include_directories(test_lidar_buffer_guard PRIVATE
+    include
+  )
 endif()
 
 ament_package()
