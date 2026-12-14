@@ -49,9 +49,9 @@ point_lio:
       blind: 0.45
       # Shared gimbal_yaw-axis wheel/leg cylinder self-filter (handles BOTTOM extended omni-wheels
       # seen by the rear-left 30-deg tilted Mid-360 at r=0.45..0.565 m from livox_horizontal_link).
-      # Matches new_sentry_robot.sdf.xmacro mount; re-measure center_xy if real bracket differs.
+      # Live spin-pivot calibrated real chassis center in livox_horizontal_link frame (2026-12-14).
       self_filter_cyl_radius: 0.365
-      self_filter_cyl_center_xy: [-0.0768, 0.1900]
+      self_filter_cyl_center_xy: [-0.1440, 0.1381]
       self_filter_cyl_z_min: -0.190
       self_filter_cyl_z_max: -0.030
 
@@ -269,14 +269,14 @@ small_gicp_relocalization:
     base_frame: "base_footprint"
     robot_base_frame: "gimbal_yaw"
     lidar_frame: "livox_horizontal_link"
-    # Matches new_sentry_robot.sdf.xmacro zero-yaw base_footprint -> livox_horizontal_link (update if real mount changes)
-    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
+    # Matches live spin-pivot calibrated base_footprint -> livox_horizontal_link in new_sentry_robot_reality.sdf.xmacro
+    old_lidar_pose: [0.1440, -0.1381, 0.1402, 0.0, 0.0, 0.0]
     init_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   # [x, y, z, roll, pitch, yaw]
 
 prior_pcd_publisher:
   ros__parameters:
     lidar_frame: "livox_horizontal_link"
-    old_lidar_pose: [0.0768, -0.1900, 0.1402, 0.0, 0.0, 0.0]
+    old_lidar_pose: [0.1440, -0.1381, 0.1402, 0.0, 0.0, 0.0]
 
 pointcloud_to_laserscan:
   ros__parameters:

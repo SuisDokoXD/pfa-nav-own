@@ -485,7 +485,15 @@ def generate_launch_description():
         launch_arguments={
             "namespace": namespace,
             "use_sim_time": use_sim_time,
-            "robot_name": robot_model,
+            "robot_name": PythonExpression(
+                [
+                    "'new_sentry_robot_reality' if '",
+                    robot_model,
+                    "' == 'new_sentry_robot' else '",
+                    robot_model,
+                    "'",
+                ]
+            ),
         }.items(),
     )
 
