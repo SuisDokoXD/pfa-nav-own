@@ -235,6 +235,7 @@ small_gicp_relocalization:
     lift_settle_sec: 0.15
     use_isam2_smoother: True
     smoother_lag_sec: 5.0
+    smoother_max_mean_error: 0.20                       # Reject false-yaw/Z-drifted local minima (err~0.24-0.48 vs true~0.012) so 30ms coarse recovery triggers cleanly
     smoother_init_max_trans_innovation_m: 1.80
     smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
