@@ -164,6 +164,7 @@ void Lds::StoragePointData(PointFrame * frame)
   }
 
   uint8_t lidar_number = frame->lidar_num;
+  bool any_pushed = false;
   for (uint i = 0; i < lidar_number; ++i) {
     PointPacket & lidar_point = frame->lidar_point[i];
     //printf("StoragePointData, lidar_type:%u, point_num:%lu.\n", lidar_point.lidar_type, lidar_point.points_num);
@@ -178,11 +179,18 @@ void Lds::StoragePointData(PointFrame * frame)
         lidar_point.handle);
       continue;
     }
-    PushLidarData(&lidar_point, index, base_time);
+    PushLidarData(&lidar_point, index, base_time, false);
+    any_pushed = true;
+  }
+  // Signal once after all lidars in the synchronized PointFrame are enqueued so
+  // multi_topic=0 single-frame fusion consumes them together without splitting frames.
+  if (any_pushed && pcd_semaphore_.GetCount() <= 0) {
+    pcd_semaphore_.Signal();
   }
 }
 
-void Lds::PushLidarData(PointPacket * lidar_data, const uint8_t index, const uint64_t base_time)
+void Lds::PushLidarData(
+  PointPacket * lidar_data, const uint8_t index, const uint64_t base_time, bool signal_semaphore)
 {
   if (lidar_data == nullptr) {
     return;
@@ -199,13 +207,13 @@ void Lds::PushLidarData(PointPacket * lidar_data, const uint8_t index, const uin
 
   if (!QueueIsFull(queue)) {
     QueuePushAny(queue, (uint8_t *)lidar_data, base_time);
-    if (!QueueIsEmpty(queue)) {
+    if (signal_semaphore && !QueueIsEmpty(queue)) {
       if (pcd_semaphore_.GetCount() <= 0) {
         pcd_semaphore_.Signal();
       }
     }
   } else {
-    if (pcd_semaphore_.GetCount() <= 0) {
+    if (signal_semaphore && pcd_semaphore_.GetCount() <= 0) {
       pcd_semaphore_.Signal();
     }
   }

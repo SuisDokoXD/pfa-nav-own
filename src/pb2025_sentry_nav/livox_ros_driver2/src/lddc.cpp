@@ -28,8 +28,11 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <vector>
 
 #include "comm/comm.h"
 #include "comm/ldq.h"
@@ -81,6 +84,10 @@ void Lddc::DistributePointCloudData(void)
   }
 
   lds_->pcd_semaphore_.Wait();
+  if (!use_multi_topic_) {
+    DistributeMergedPointCloudData();
+    return;
+  }
   for (uint32_t i = 0; i < lds_->lidar_count_; i++) {
     uint32_t lidar_id = i;
     LidarDevice * lidar = &lds_->lidars_[lidar_id];
@@ -89,6 +96,120 @@ void Lddc::DistributePointCloudData(void)
       continue;
     }
     PollingLidarPointCloudData(lidar_id, lidar);
+  }
+}
+
+void Lddc::PublishStoragePacket(const StoragePacket & pkg, uint8_t index)
+{
+  if (pkg.points.empty()) {
+    return;
+  }
+  if (kPointCloud2Msg == transfer_format_) {
+    PointCloud2 cloud;
+    uint64_t timestamp = 0;
+    InitPointcloud2Msg(pkg, cloud, timestamp);
+    PublishPointcloud2Data(index, timestamp, cloud);
+  } else if (kLivoxCustomMsg == transfer_format_) {
+    CustomMsg livox_msg;
+    InitCustomMsg(livox_msg, pkg, index);
+    FillPointsToCustomMsg(livox_msg, pkg);
+    PublishCustomPointData(livox_msg, index);
+  } else if (kAllMsg == transfer_format_) {
+    PointCloud2 cloud;
+    uint64_t timestamp = 0;
+    InitPointcloud2Msg(pkg, cloud, timestamp);
+    PublishPointcloud2Data(index, timestamp, cloud);
+
+    CustomMsg livox_msg;
+    InitCustomMsg(livox_msg, pkg, index);
+    FillPointsToCustomMsg(livox_msg, pkg);
+    PublishCustomPointData(livox_msg, index);
+  } else if (kPclPxyziMsg == transfer_format_) {
+    PointCloud cloud;
+    uint64_t timestamp = 0;
+    InitPclMsg(pkg, cloud, timestamp);
+    FillPointsToPclMsg(pkg, cloud);
+    PublishPclData(index, timestamp, cloud);
+  }
+}
+
+void Lddc::DistributeMergedPointCloudData(void)
+{
+  const uint64_t merge_window_ns = static_cast<uint64_t>(publish_period_ns_) / 2ULL;
+
+  while (!lds_->IsRequestExit()) {
+    uint64_t min_base_time = std::numeric_limits<uint64_t>::max();
+    uint32_t ready_count = 0;
+
+    for (uint32_t i = 0; i < lds_->lidar_count_; ++i) {
+      LidarDevice * lidar = &lds_->lidars_[i];
+      LidarDataQueue * p_queue = &lidar->data;
+      if (
+        kConnectStateSampling != lidar->connect_state || p_queue == nullptr ||
+        p_queue->storage_packet == nullptr || QueueIsEmpty(p_queue)) {
+        continue;
+      }
+      const uint64_t head_time = p_queue->storage_packet[p_queue->rd_idx & p_queue->mask].base_time;
+      if (head_time < min_base_time) {
+        min_base_time = head_time;
+      }
+      ++ready_count;
+    }
+    if (ready_count == 0) {
+      break;
+    }
+
+    std::vector<StoragePacket> popped;
+    popped.reserve(ready_count);
+    uint8_t primary_index = 0;
+    bool has_primary = false;
+    size_t total_points = 0;
+
+    for (uint32_t i = 0; i < lds_->lidar_count_; ++i) {
+      LidarDevice * lidar = &lds_->lidars_[i];
+      LidarDataQueue * p_queue = &lidar->data;
+      if (
+        kConnectStateSampling != lidar->connect_state || p_queue == nullptr ||
+        p_queue->storage_packet == nullptr || QueueIsEmpty(p_queue)) {
+        continue;
+      }
+      const uint64_t head_time = p_queue->storage_packet[p_queue->rd_idx & p_queue->mask].base_time;
+      if (head_time <= min_base_time + merge_window_ns) {
+        StoragePacket pkg;
+        if (QueuePop(p_queue, &pkg) && !pkg.points.empty()) {
+          if (!has_primary || i == 0) {
+            primary_index = static_cast<uint8_t>(i);
+            has_primary = true;
+          }
+          total_points += pkg.points.size();
+          popped.push_back(std::move(pkg));
+        }
+      }
+    }
+
+    if (popped.empty() || total_points == 0) {
+      continue;
+    }
+
+    if (popped.size() == 1) {
+      PublishStoragePacket(popped[0], primary_index);
+      continue;
+    }
+
+    // Fuse simultaneous multi-LiDAR frames into one chronologically sorted packet so
+    // Point-LIO receives a single monotonic 10 Hz scan with exact IMU deskewing across
+    // all radars (no back-to-back overlapping timestamps / "lidar loop back" drops).
+    StoragePacket merged;
+    merged.points.reserve(total_points);
+    for (const auto & pkg : popped) {
+      merged.points.insert(merged.points.end(), pkg.points.begin(), pkg.points.end());
+    }
+    std::sort(
+      merged.points.begin(), merged.points.end(),
+      [](const PointXyzlt & a, const PointXyzlt & b) { return a.offset_time < b.offset_time; });
+    merged.base_time = merged.points.front().offset_time;
+    merged.points_num = static_cast<uint32_t>(merged.points.size());
+    PublishStoragePacket(merged, primary_index);
   }
 }
 
@@ -292,6 +413,7 @@ void Lddc::InitPointcloud2Msg(const StoragePacket & pkg, PointCloud2 & cloud, ui
   cloud.header.stamp = rclcpp::Time(timestamp);
 
   std::vector<LivoxPointXyzrtlt> points;
+  points.reserve(pkg.points_num);
   for (size_t i = 0; i < pkg.points_num; ++i) {
     LivoxPointXyzrtlt point;
     point.x = pkg.points[i].x;
@@ -347,6 +469,7 @@ void Lddc::FillPointsToCustomMsg(CustomMsg & livox_msg, const StoragePacket & pk
 {
   uint32_t points_num = pkg.points_num;
   const std::vector<PointXyzlt> & points = pkg.points;
+  livox_msg.points.reserve(points_num);
   for (uint32_t i = 0; i < points_num; ++i) {
     CustomPoint point;
     point.x = points[i].x;
@@ -355,7 +478,9 @@ void Lddc::FillPointsToCustomMsg(CustomMsg & livox_msg, const StoragePacket & pk
     point.reflectivity = points[i].intensity;
     point.tag = points[i].tag;
     point.line = points[i].line;
-    point.offset_time = static_cast<uint32_t>(points[i].offset_time - pkg.base_time);
+    point.offset_time = (points[i].offset_time >= pkg.base_time)
+      ? static_cast<uint32_t>(points[i].offset_time - pkg.base_time)
+      : 0U;
 
     livox_msg.points.push_back(point);
   }

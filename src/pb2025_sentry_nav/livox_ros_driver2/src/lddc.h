@@ -88,6 +88,8 @@ public:
   Lds * lds_;
 
 private:
+  void DistributeMergedPointCloudData(void);
+  void PublishStoragePacket(const StoragePacket & pkg, uint8_t index);
   void PollingLidarPointCloudData(uint8_t index, LidarDevice * lidar);
   void PollingLidarImuData(uint8_t index, LidarDevice * lidar);
 

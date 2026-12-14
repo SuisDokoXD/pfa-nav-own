@@ -447,6 +447,11 @@ void LidarPubHandler::ProcessCartesianHighPoint(RawPacket & pkt)
   LivoxLidarCartesianHighRawPoint * raw = (LivoxLidarCartesianHighRawPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
+    // Skip invalid/no-return zero points so non-zero extrinsic translation does not
+    // turn thousands of Mid-360 empty returns into phantom obstacles at the sensor origin.
+    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+      continue;
+    }
     if (pkt.extrinsic_enable) {
       point.x = raw[i].x / 1000.0;
       point.y = raw[i].y / 1000.0;
@@ -476,6 +481,9 @@ void LidarPubHandler::ProcessCartesianLowPoint(RawPacket & pkt)
   LivoxLidarCartesianLowRawPoint * raw = (LivoxLidarCartesianLowRawPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
+    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+      continue;
+    }
     if (pkt.extrinsic_enable) {
       point.x = raw[i].x / 100.0;
       point.y = raw[i].y / 100.0;
@@ -505,6 +513,9 @@ void LidarPubHandler::ProcessSphericalPoint(RawPacket & pkt)
   LivoxLidarSpherPoint * raw = (LivoxLidarSpherPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
+    if (raw[i].depth == 0) {
+      continue;
+    }
     double radius = raw[i].depth / 1000.0;
     double theta = raw[i].theta / 100.0 / 180 * PI;
     double phi = raw[i].phi / 100.0 / 180 * PI;
