@@ -14,6 +14,14 @@ gimbal_bridge:
     tunnel_align_timeout_sec: 1.0
     # auto-reconnect interval when C-board USB is absent at startup or resets mid-run
     reconnect_interval_sec: 1.0
+    # anti-chatter debounce for C-board is_transformable during wheel vibration (<=0 disables)
+    lifter_chatter_debounce_sec: 0.30
+    # immediately report moving (xfm=0) if transform_state shifts >= this many % from settled value
+    lifter_move_pct_thresh: 6.0
+    # require raw xfm==1 for this long before declaring a real lift stroke settled
+    lifter_settle_confirm_sec: 0.05
+    # auto-unfreeze to xfm=1 if raw xfm==0 while transform_state stays motionless (stowed/RC off)
+    lifter_stationary_unfreeze_sec: 2.0
     # mode used before /gimbal_aim arrives. 0 = do not take over the gimbal.
     default_mode: 0
     # log the first few outgoing frames (useful when bringing the link up)

@@ -115,9 +115,10 @@ controller_server:
         # Wall cloud filtering
         wall_z_min_rel: 0.08
         wall_z_max_rel: 0.23
-        lidar_z_offset_high: 0.3003
-        # Real-hardware measured low-posture horizontal Mid-360 height above ground (20.0 cm).
-        lidar_z_offset_low: 0.2000
+        # Real-hardware bag-calibrated livox_horizontal_link optical origin heights above floor
+        # (2026-12-15: TOP=0.2434 m, BOTTOM=0.1540 m, stroke=0.0894 m).
+        lidar_z_offset_high: 0.2434
+        lidar_z_offset_low: 0.1540
         wall_cloud_decay_sec: 3.0
         front_obstacle_decay_sec: 0.5
         wall_voxel_size: 0.02

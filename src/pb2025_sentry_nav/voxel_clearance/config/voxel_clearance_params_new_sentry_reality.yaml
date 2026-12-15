@@ -99,11 +99,13 @@ voxel_clearance:
     clearance_margin_low: 0.005
     treat_low_clearance_as_obstacle: true
     freeze_during_lift: true
-    # Fallback static offsets of livox_horizontal_link optical height above floor:
-    # low verified on real chassis (~20 cm horiz / ~21 cm tilted); re-verify high at TOP stop.
-    lidar_z_offset_high: 0.3003
-    lidar_z_offset_low: 0.2000
-    lidar_z_offset_middle: 0.2422
+    # Fallback static offsets of livox_horizontal_link optical origin height above floor
+    # (bag-calibrated directly from real Mid-360 open-floor plane peaks on 2026-12-15:
+    #  TOP=0.2434 m, BOTTOM=0.1540 m, physical stroke=0.0894 m matching CAD 91.2 mm;
+    #  ~4.7 cm below Mid-360 top cap housing height ~20 cm at BOTTOM / ~29 cm at TOP).
+    lidar_z_offset_high: 0.2434
+    lidar_z_offset_low: 0.1540
+    lidar_z_offset_middle: 0.1987
     # Primary horizontal Mid-360 has -7 deg lower vertical FOV on the side opposite the tilted
     # lidar's -30 deg roll, so keep -7.0 deg ray-horizon rejection for close solid walls while using
     # dense non-repetitive 0.6 deg pitch spacing so 0.242..0.259 m gantries pass cleanly.

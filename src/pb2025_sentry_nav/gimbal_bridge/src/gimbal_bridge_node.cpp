@@ -44,6 +44,16 @@ public:
       declare_parameter<double>("tunnel_align_timeout_sec", 1.0);
     reconnect_interval_sec_ =
       std::max(0.1, declare_parameter<double>("reconnect_interval_sec", 1.0));
+    LifterFilterConfig lifter_cfg;
+    lifter_cfg.chatter_debounce_sec =
+      declare_parameter<double>("lifter_chatter_debounce_sec", 0.30);
+    lifter_cfg.move_pct_thresh =
+      static_cast<float>(std::max(0.5, declare_parameter<double>("lifter_move_pct_thresh", 6.0)));
+    lifter_cfg.settle_confirm_sec =
+      std::max(0.0, declare_parameter<double>("lifter_settle_confirm_sec", 0.05));
+    lifter_cfg.stationary_unfreeze_sec =
+      declare_parameter<double>("lifter_stationary_unfreeze_sec", 2.0);
+    lifter_filter_.setConfig(lifter_cfg);
     default_mode_ = static_cast<uint8_t>(
       std::clamp<int64_t>(declare_parameter<int>("default_mode", 0), 0, 255));
     print_tx_ = declare_parameter<bool>("print_tx", false);
@@ -132,10 +142,11 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "gimbal_bridge starting on %s @ %d (tx=%.1fHz pub=%.1fHz vel_to=%.2fs align_to=%.2fs "
-      "reconnect=%.2fs frame=%zu/%zuB)",
+      "reconnect=%.2fs lifter_deb=%.2fs/%.1f%% still=%.1fs frame=%zu/%zuB)",
       port_.c_str(), baud_, tx_rate_, ros_pub_rate_, safety_cfg_.cmd_vel_timeout_sec,
       safety_cfg_.tunnel_align_timeout_sec, reconnect_interval_sec_,
-      sizeof(VisionToGimbal), sizeof(GimbalToVision));
+      lifter_cfg.chatter_debounce_sec, lifter_cfg.move_pct_thresh,
+      lifter_cfg.stationary_unfreeze_sec, sizeof(VisionToGimbal), sizeof(GimbalToVision));
 
     io_thread_ = std::thread(&GimbalBridge::ioLoop, this);
   }
@@ -225,6 +236,7 @@ private:
     }
     closeSerial();
     acc.clear();
+    lifter_filter_.reset();
     has_prev_state = false;
     consecutive_tx_eagain = 0;
     {
@@ -371,23 +383,27 @@ private:
           if (parsed > 0U) {
             frames_since += static_cast<int>(parsed);
             const auto rx_now = Clock::now();
+            const double rx_sec = std::chrono::duration<double>(rx_now.time_since_epoch()).count();
             for (const auto & frame : rx_frames) {
+              const uint8_t filtered_xfm = lifter_filter_.update(
+                rx_sec, frame.lifter_current_pos, frame.is_transformable != 0U,
+                frame.transform_state) ? 1U : 0U;
               const bool state_edge = !has_prev_state ||
                 frame.mode != prev_mode ||
                 frame.lifter_current_pos != prev_lifter_pos ||
-                frame.is_transformable != prev_transformable ||
+                filtered_xfm != prev_transformable ||
                 frame.tunnel_yaw_aligned != prev_aligned ||
                 frame.flags != prev_flags;
               const double since_pub = has_prev_state
                 ? std::chrono::duration<double>(rx_now - last_pub).count()
                 : 1e9;
               if (state_edge || since_pub >= min_pub_period_sec) {
-                publishState(frame);
+                publishState(frame, filtered_xfm);
                 last_pub = rx_now;
                 has_prev_state = true;
                 prev_mode = frame.mode;
                 prev_lifter_pos = frame.lifter_current_pos;
-                prev_transformable = frame.is_transformable;
+                prev_transformable = filtered_xfm;
                 prev_aligned = frame.tunnel_yaw_aligned;
                 prev_flags = frame.flags;
               }
@@ -475,7 +491,7 @@ private:
     }
   }
 
-  void publishState(const GimbalToVision & f)
+  void publishState(const GimbalToVision & f, uint8_t filtered_transformable)
   {
     if (!rclcpp::ok()) {
       return;
@@ -497,7 +513,7 @@ private:
     std_msgs::msg::Int32MultiArray lift;
     lift.data.resize(4);
     lift.data[0] = static_cast<int32_t>(f.lifter_current_pos);
-    lift.data[1] = static_cast<int32_t>(f.is_transformable);
+    lift.data[1] = static_cast<int32_t>(filtered_transformable);
     lift.data[2] = sanitizeTransformStateCenti(f.transform_state);
     lift.data[3] = static_cast<int32_t>(f.tunnel_yaw_aligned);
     pub_lifter_->publish(lift);
@@ -529,6 +545,7 @@ private:
   double ros_pub_rate_ = 100.0;
   double reconnect_interval_sec_ = 1.0;
   TxSafetyConfig safety_cfg_{};
+  LifterTransformableFilter lifter_filter_{};
   uint8_t default_mode_ = 0U;
   bool print_tx_ = false;
   int fd_ = -1;

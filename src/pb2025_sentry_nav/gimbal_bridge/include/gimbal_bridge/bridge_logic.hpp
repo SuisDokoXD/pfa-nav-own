@@ -182,4 +182,129 @@ inline std::size_t extractValidRxFrames(
   return parsed;
 }
 
+struct LifterFilterConfig
+{
+  /// Suppress same-posture vibration dropouts shorter than this (<=0 disables filter completely).
+  double chatter_debounce_sec = 0.30;
+  /// Immediately report moving (xfm=0) if transform_state shifts >= this many % from settled value.
+  float move_pct_thresh = 6.0F;
+  /// Require raw_xfm==1 continuously for this long before declaring a real lift settled.
+  double settle_confirm_sec = 0.05;
+  /// Auto-unlock to xfm=1 if raw_xfm==0 while transform_state stays motionless for this long (<=0 disables).
+  double stationary_unfreeze_sec = 2.0;
+  /// Max transform_state fluctuation (%) considered motionless for stationary_unfreeze_sec.
+  float still_pct_band = 2.0F;
+};
+
+/// Suppresses high-frequency wheel-vibration chatter on C-board `is_transformable` while
+/// preserving zero-latency detection of real lift strokes (posture change or >=6% travel)
+/// and preventing permanent perception freeze when stowed/unpowered at startup.
+class LifterTransformableFilter
+{
+public:
+  explicit LifterTransformableFilter(const LifterFilterConfig & cfg = {}) : cfg_(cfg) {}
+
+  void setConfig(const LifterFilterConfig & cfg) { cfg_ = cfg; }
+
+  void reset()
+  {
+    initialized_ = false;
+    filtered_xfm_ = true;
+    settled_pos_ = LIFTER_NO_CHANGE;
+    settled_pct_ = 0.0F;
+    zero_since_sec_ = -1.0;
+    one_since_sec_ = -1.0;
+    still_since_sec_ = -1.0;
+    still_anchor_pct_ = 0.0F;
+  }
+
+  bool update(double now_sec, uint8_t raw_pos, bool raw_xfm, float raw_pct)
+  {
+    if (cfg_.chatter_debounce_sec <= 0.0) {
+      filtered_xfm_ = raw_xfm;
+      return raw_xfm;
+    }
+
+    const float pct = std::isfinite(raw_pct) ? raw_pct : settled_pct_;
+
+    if (!initialized_) {
+      initialized_ = true;
+      filtered_xfm_ = raw_xfm;
+      settled_pos_ = raw_pos;
+      settled_pct_ = pct;
+      zero_since_sec_ = raw_xfm ? -1.0 : now_sec;
+      one_since_sec_ = -1.0;
+      still_since_sec_ = now_sec;
+      still_anchor_pct_ = pct;
+      return filtered_xfm_;
+    }
+
+    if (filtered_xfm_) {
+      if (raw_xfm) {
+        settled_pos_ = raw_pos;
+        settled_pct_ = pct;
+        zero_since_sec_ = -1.0;
+      } else {
+        if (zero_since_sec_ < 0.0 || now_sec < zero_since_sec_) {
+          zero_since_sec_ = now_sec;
+        }
+        const bool pos_changed = (raw_pos != settled_pos_);
+        const bool pct_moved = std::fabs(pct - settled_pct_) >= cfg_.move_pct_thresh;
+        const bool held_long = (now_sec - zero_since_sec_) >= cfg_.chatter_debounce_sec;
+        if (pos_changed || pct_moved || held_long) {
+          filtered_xfm_ = false;
+          one_since_sec_ = -1.0;
+          still_since_sec_ = now_sec;
+          still_anchor_pct_ = pct;
+          settled_pos_ = raw_pos;
+        }
+      }
+    } else {
+      if (raw_xfm) {
+        if (one_since_sec_ < 0.0 || now_sec < one_since_sec_) {
+          one_since_sec_ = now_sec;
+        }
+        if ((now_sec - one_since_sec_) >= std::max(0.0, cfg_.settle_confirm_sec)) {
+          filtered_xfm_ = true;
+          settled_pos_ = raw_pos;
+          settled_pct_ = pct;
+          zero_since_sec_ = -1.0;
+          one_since_sec_ = -1.0;
+        }
+      } else {
+        one_since_sec_ = -1.0;
+        if (
+          still_since_sec_ < 0.0 || now_sec < still_since_sec_ ||
+          std::fabs(pct - still_anchor_pct_) > cfg_.still_pct_band ||
+          raw_pos != settled_pos_)
+        {
+          still_anchor_pct_ = pct;
+          still_since_sec_ = now_sec;
+          settled_pos_ = raw_pos;
+        } else if (
+          cfg_.stationary_unfreeze_sec > 0.0 &&
+          (now_sec - still_since_sec_) >= cfg_.stationary_unfreeze_sec)
+        {
+          filtered_xfm_ = true;
+          settled_pos_ = raw_pos;
+          settled_pct_ = pct;
+          zero_since_sec_ = -1.0;
+        }
+      }
+    }
+    return filtered_xfm_;
+  }
+
+private:
+  LifterFilterConfig cfg_{};
+  bool initialized_ = false;
+  bool filtered_xfm_ = true;
+  uint8_t settled_pos_ = LIFTER_NO_CHANGE;
+  float settled_pct_ = 0.0F;
+  double zero_since_sec_ = -1.0;
+  double one_since_sec_ = -1.0;
+  double still_since_sec_ = -1.0;
+  float still_anchor_pct_ = 0.0F;
+};
+
 }  // namespace gimbal_bridge

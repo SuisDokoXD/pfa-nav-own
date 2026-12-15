@@ -21,8 +21,11 @@ using gimbal_bridge::extractValidRxFrames;
 using gimbal_bridge::finalizeTx;
 using gimbal_bridge::GimbalToVision;
 using gimbal_bridge::LIFTER_BOTTOM;
+using gimbal_bridge::LIFTER_MIDDLE;
 using gimbal_bridge::LIFTER_NO_CHANGE;
 using gimbal_bridge::LIFTER_TOP;
+using gimbal_bridge::LifterFilterConfig;
+using gimbal_bridge::LifterTransformableFilter;
 using gimbal_bridge::sanitizeModeByte;
 using gimbal_bridge::sanitizeTransformStateCenti;
 using gimbal_bridge::TxSafetyConfig;
@@ -242,6 +245,58 @@ TEST(GimbalBridgeTest, TxSafetySanitizesNaNInfEnableAndReconnectReset)
   EXPECT_EQ(sanitizeModeByte(300.0, 0U), 255U);
   EXPECT_EQ(sanitizeTransformStateCenti(nan_f), 0);
   EXPECT_EQ(sanitizeTransformStateCenti(75.5F), 7550);
+}
+
+TEST(GimbalBridgeTest, LifterFilterSuppressesVibrationChatterAndPassesRealLifts)
+{
+  LifterTransformableFilter filt;
+  // Initial settled state at BOTTOM (pct=6.8%).
+  EXPECT_TRUE(filt.update(1.00, LIFTER_BOTTOM, true, 6.8F));
+
+  // Rapid 20ms..250ms vibration chatter with +-2% bounce must stay filtered=true.
+  for (int i = 1; i <= 24; ++i) {
+    const double t = 1.00 + i * 0.01;  // up to 240 ms < 300 ms
+    const float pct = 6.8F + ((i % 2 == 0) ? 1.5F : -0.5F);
+    EXPECT_TRUE(filt.update(t, LIFTER_BOTTOM, false, pct)) << "Chatter leaked at i=" << i;
+  }
+  // Brief return to raw=true resets debounce timer.
+  EXPECT_TRUE(filt.update(1.25, LIFTER_BOTTOM, true, 7.0F));
+  EXPECT_TRUE(filt.update(1.40, LIFTER_BOTTOM, false, 9.5F));
+  EXPECT_TRUE(filt.update(1.45, LIFTER_BOTTOM, true, 7.2F));
+
+  // Real lift starts: pct moves >= 6% from settled (7.2 -> 14.0%) -> IMMEDIATE false (zero lag)!
+  EXPECT_FALSE(filt.update(1.50, LIFTER_BOTTOM, false, 14.0F));
+  EXPECT_FALSE(filt.update(1.60, LIFTER_MIDDLE, false, 45.0F));
+  EXPECT_FALSE(filt.update(1.80, LIFTER_TOP, false, 82.0F));
+
+  // Single 10ms raw=true glitch mid-settle (< 50 ms settle_confirm_sec) must stay false.
+  EXPECT_FALSE(filt.update(1.85, LIFTER_TOP, true, 84.0F));
+  EXPECT_FALSE(filt.update(1.87, LIFTER_TOP, false, 83.5F));
+
+  // Continuous raw=true for >= 50 ms cleanly settles to true.
+  EXPECT_FALSE(filt.update(1.90, LIFTER_TOP, true, 84.5F));
+  EXPECT_FALSE(filt.update(1.94, LIFTER_TOP, true, 84.6F));
+  EXPECT_TRUE(filt.update(1.96, LIFTER_TOP, true, 84.7F));
+
+  // Immediate false on posture enum change even if pct delta is small.
+  EXPECT_FALSE(filt.update(2.00, LIFTER_MIDDLE, false, 82.0F));
+}
+
+TEST(GimbalBridgeTest, LifterFilterUnfreezesWhenStowedStationaryAndSupportsDisable)
+{
+  LifterTransformableFilter filt;
+  // Robot boots stowed/RC-off: MCU reports raw_xfm=0 continuously at pct=7.39%.
+  EXPECT_FALSE(filt.update(10.0, LIFTER_BOTTOM, false, 7.39F));
+  EXPECT_FALSE(filt.update(11.5, LIFTER_BOTTOM, false, 7.45F));
+  // After 2.0 s stationary within +-2%, auto-unfreezes to true so perception never locks up.
+  EXPECT_TRUE(filt.update(12.1, LIFTER_BOTTOM, false, 7.40F));
+
+  // Disabling debounce passes raw_xfm straight through untouched.
+  LifterFilterConfig raw_cfg;
+  raw_cfg.chatter_debounce_sec = 0.0;
+  filt.setConfig(raw_cfg);
+  EXPECT_FALSE(filt.update(12.2, LIFTER_BOTTOM, false, 7.40F));
+  EXPECT_TRUE(filt.update(12.21, LIFTER_BOTTOM, true, 7.40F));
 }
 
 }  // namespace
