@@ -211,6 +211,67 @@ std::vector<tunnel_align::Point2D> BlockedTunnelRegistry::generateObstaclePoints
   return pts;
 }
 
+void updateTraverseBeamPhase(
+  bool overhead_now,
+  bool beam_under_or_near,
+  bool beam_immediately_ahead,
+  bool beam_ahead_for_raise,
+  double traveled_m,
+  BeamPhase & beam_phase,
+  double & last_beam_s)
+{
+  if (overhead_now || beam_under_or_near) {
+    beam_phase = BeamPhase::UNDER_BEAM;
+    last_beam_s = traveled_m;
+  } else if (beam_phase == BeamPhase::UNDER_BEAM &&
+             !beam_immediately_ahead && !beam_ahead_for_raise &&
+             (traveled_m - last_beam_s) >= 0.20)
+  {
+    beam_phase = BeamPhase::PAST_BEAM;
+  }
+}
+
+MidTraverseLowerAction evaluateMidTraverseLower(
+  const MidTraverseLiftInputs & in, MidTraverseLiftFlags & flags)
+{
+  if (in.lifter_pos == 0 && in.beam_phase != BeamPhase::PAST_BEAM && in.beam_entering) {
+    // Always cancel any prior mid_traverse_raise latch so completing this lower NEVER stalls
+    // for lifter_timeout_sec inside mid_traverse_raise_wait.
+    flags.commanded_top = false;
+    if (!flags.commanded_lower) {
+      flags.commanded_lower = true;
+      flags.cmd_time_sec = in.now_sec;
+      return MidTraverseLowerAction::COMMAND_LOWER;
+    }
+    return MidTraverseLowerAction::HOLD_LOWER_PENDING;
+  }
+  if (in.lifter_pos != 0 || !in.beam_entering) {
+    flags.commanded_lower = false;
+  }
+  return MidTraverseLowerAction::NONE;
+}
+
+MidTraverseRaiseAction evaluateMidTraverseRaise(
+  const MidTraverseLiftInputs & in, MidTraverseLiftFlags & flags)
+{
+  if (in.lifter_pos != 0 && in.beam_phase == BeamPhase::PAST_BEAM &&
+      !in.overhead_now && !in.beam_immediately_ahead && !in.beam_ahead_for_raise &&
+      !flags.commanded_top)
+  {
+    flags.commanded_top = true;
+    flags.commanded_lower = false;
+    flags.cmd_time_sec = in.now_sec;
+    return MidTraverseRaiseAction::COMMAND_RAISE_TOP;
+  }
+  const double elapsed = in.now_sec - flags.cmd_time_sec;
+  if (flags.commanded_top && in.lifter_pos != 0 && in.stop_for_mid_traverse_raise &&
+      elapsed >= 0.0 && elapsed < in.lifter_timeout_sec)
+  {
+    return MidTraverseRaiseAction::HOLD_RAISE_WAIT;
+  }
+  return MidTraverseRaiseAction::NONE;
+}
+
 void TunnelAssistController::loadParameters(
   const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
   const std::string & prefix)
@@ -304,6 +365,8 @@ void TunnelAssistController::loadParameters(
     declareAndGetParam(node, p("trigger_only_on_tunnel_mask"), true);
   cfg_.lifter_timeout_sec = declareAndGetParam(node, p("lifter_timeout_sec"), 4.5);
   cfg_.raise_clearance_radius_m = declareAndGetParam(node, p("raise_clearance_radius_m"), 0.32);
+  cfg_.mid_traverse_raise_lookahead_m = std::max(
+    0.45, declareAndGetParam(node, p("mid_traverse_raise_lookahead_m"), 0.95));
 
   // Rolling pre-align & approach
   cfg_.rolling_pre_align = declareAndGetParam(node, p("rolling_pre_align"), true);
@@ -915,6 +978,7 @@ void TunnelAssistController::setStateLocked(
     ramp_surge_state_ = 0;
     ramp_surge_attempts_ = 0;
     bottom_unstick_surge_ = false;
+    lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
     reversal_ticks_ = 0;
     plan_reversal_triggered_ = false;
@@ -1687,17 +1751,17 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   // Beam phase tracking: BEFORE_BEAM -> UNDER_BEAM -> PAST_BEAM
   const bool overhead_now =
     perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const bool beam_under_or_near =
+    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1);
   const bool beam_immediately_ahead =
     perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.45, 0.24, 1);
+  const bool beam_ahead_for_raise =
+    perception_.hasLowClearanceAlongAxis(
+      pose.pos, locked_axis_rad_, -0.20, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1);
 
-  if (overhead_now || perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1)) {
-    beam_phase_ = BeamPhase::UNDER_BEAM;
-    last_beam_s_ = traveled;
-  } else if (beam_phase_ == BeamPhase::UNDER_BEAM && !beam_immediately_ahead &&
-             (traveled - last_beam_s_) >= 0.20)
-  {
-    beam_phase_ = BeamPhase::PAST_BEAM;
-  }
+  updateTraverseBeamPhase(
+    overhead_now, beam_under_or_near, beam_immediately_ahead, beam_ahead_for_raise,
+    traveled, beam_phase_, last_beam_s_);
 
   // Evaluate corridor walls strictly along locked_axis_rad_ (restrict ROI after clearing beam
   // so distant highland walls 1.5-3.5 m ahead never prevent tunnel exit!).
@@ -1780,6 +1844,9 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   if (cfg_.enable_lifter_control && lifter.valid) {
     // 1. Mid-stroke pause: hold forward velocity at 0 while 4-bar lifter is actively moving
     if (!lifter.stationary) {
+      if (lifter.pos != 0) {
+        lifter_commanded_lower_ = false;
+      }
       last_progress_time_ = now_t;  // Do not count lift stroke time as stall!
       out.override_velocity = true;
       out.bypass_local_costmap_collision = true;
@@ -1794,7 +1861,25 @@ void TunnelAssistController::stepCorridorTraverseLocked(
     const bool beam_entering =
       overhead_now ||
       perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, lower_lookahead_m, 0.24, 1);
-    if (lifter.pos == 0 && beam_phase_ != BeamPhase::PAST_BEAM && beam_entering) {
+    MidTraverseLiftFlags lift_flags{
+      lifter_commanded_top_,
+      lifter_commanded_lower_,
+      (lifter_cmd_time_.nanoseconds() > 0) ? lifter_cmd_time_.seconds() : 0.0};
+    MidTraverseLiftInputs lift_in;
+    lift_in.now_sec = now_t.seconds();
+    lift_in.lifter_pos = lifter.pos;
+    lift_in.beam_phase = beam_phase_;
+    lift_in.overhead_now = overhead_now;
+    lift_in.beam_immediately_ahead = beam_immediately_ahead;
+    lift_in.beam_ahead_for_raise = beam_ahead_for_raise;
+    lift_in.beam_entering = beam_entering;
+    lift_in.stop_for_mid_traverse_raise = cfg_.stop_for_mid_traverse_raise;
+    lift_in.lifter_timeout_sec = cfg_.lifter_timeout_sec;
+
+    const auto lower_act = evaluateMidTraverseLower(lift_in, lift_flags);
+    lifter_commanded_top_ = lift_flags.commanded_top;
+    lifter_commanded_lower_ = lift_flags.commanded_lower;
+    if (lower_act == MidTraverseLowerAction::COMMAND_LOWER) {
       target_lower_pos_ = chooseLowerPostureLocked(pose.pos, locked_axis_rad_);
       publishLifterCmd(target_lower_pos_);
       lifter_cmd_time_ = now_t;
@@ -1802,6 +1887,14 @@ void TunnelAssistController::stepCorridorTraverseLocked(
       RCLCPP_INFO(
         logger_, "CORRIDOR_TRAVERSE: beam entering within %.2fm -> lowering TOP -> pos=%u",
         lower_lookahead_m, target_lower_pos_);
+      out.override_velocity = true;
+      out.bypass_local_costmap_collision = true;
+      out.vx_odom = 0.0;
+      out.vy_odom = 0.0;
+      publishStatus("mid_traverse_lower");
+      return;
+    } else if (lower_act == MidTraverseLowerAction::HOLD_LOWER_PENDING) {
+      last_progress_time_ = now_t;
       out.override_velocity = true;
       out.bypass_local_costmap_collision = true;
       out.vx_odom = 0.0;
@@ -1830,6 +1923,8 @@ void TunnelAssistController::stepCorridorTraverseLocked(
       if (tunnel_align::shouldProactivelyLiftBottomToMiddle(pin)) {
         tried_middle_this_traverse_ = true;
         target_lower_pos_ = 2U;
+        lifter_commanded_top_ = false;
+        lifter_commanded_lower_ = false;
         publishLifterCmd(2U);
         lifter_cmd_time_ = now_t;
         last_progress_time_ = now_t;
@@ -1846,11 +1941,11 @@ void TunnelAssistController::stepCorridorTraverseLocked(
     }
 
     // 4. Mid-traverse raise back to TOP once strictly PAST_BEAM (before steep exit ramps)
-    if (lifter.pos != 0 && beam_phase_ == BeamPhase::PAST_BEAM &&
-        !overhead_now && !beam_immediately_ahead && !lifter_commanded_top_)
-    {
+    const auto raise_act = evaluateMidTraverseRaise(lift_in, lift_flags);
+    lifter_commanded_top_ = lift_flags.commanded_top;
+    lifter_commanded_lower_ = lift_flags.commanded_lower;
+    if (raise_act == MidTraverseRaiseAction::COMMAND_RAISE_TOP) {
       publishLifterCmd(0U);
-      lifter_commanded_top_ = true;
       lifter_cmd_time_ = now_t;
       last_progress_time_ = now_t;
       RCLCPP_INFO(
@@ -1864,10 +1959,7 @@ void TunnelAssistController::stepCorridorTraverseLocked(
         publishStatus("mid_traverse_raise");
         return;
       }
-    }
-    if (lifter_commanded_top_ && lifter.pos != 0 && cfg_.stop_for_mid_traverse_raise &&
-        (now_t - lifter_cmd_time_).seconds() < cfg_.lifter_timeout_sec)
-    {
+    } else if (raise_act == MidTraverseRaiseAction::HOLD_RAISE_WAIT) {
       last_progress_time_ = now_t;
       out.override_velocity = true;
       out.bypass_local_costmap_collision = true;
@@ -1951,6 +2043,7 @@ void TunnelAssistController::stepCorridorTraverseLocked(
         stall_unstick_count_++;
         stall_unstick_active_ = true;
         stall_unstick_odom_ = pose.pos;
+        lifter_commanded_lower_ = false;
         publishLifterCmd(0U);
         lifter_cmd_time_ = now_t;
         last_progress_time_ = now_t;
@@ -1982,6 +2075,8 @@ void TunnelAssistController::stepCorridorTraverseLocked(
       if (tunnel_align::shouldUnstickLiftBottomToMiddle(uin)) {
         tried_middle_this_traverse_ = true;
         target_lower_pos_ = 2U;
+        lifter_commanded_top_ = false;
+        lifter_commanded_lower_ = false;
         publishLifterCmd(2U);
         lifter_cmd_time_ = now_t;
         last_progress_time_ = now_t;
@@ -2013,6 +2108,8 @@ void TunnelAssistController::stepCorridorTraverseLocked(
       // Stalled at MIDDLE under low roof -> drop back to BOTTOM
       middle_stalled_this_traverse_ = true;
       target_lower_pos_ = 1U;
+      lifter_commanded_top_ = false;
+      lifter_commanded_lower_ = false;
       publishLifterCmd(1U);
       lifter_cmd_time_ = now_t;
       last_progress_time_ = now_t;

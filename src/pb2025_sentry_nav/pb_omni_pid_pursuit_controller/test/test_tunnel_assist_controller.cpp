@@ -226,4 +226,92 @@ TEST(BlockedTunnelObstacleFilterTest, StripsPointsWithinRobotClearanceBubble)
   EXPECT_EQ(clear_away.size(), raw_pts.size());
 }
 
+TEST(MidTraverseLiftTest, BeamPhaseHoldsUnderBeamAcrossShortRoofGap)
+{
+  BeamPhase phase = BeamPhase::BEFORE_BEAM;
+  double last_beam_s = 0.0;
+
+  // Enter under the first beam segment at traveled=0.80 m.
+  updateTraverseBeamPhase(
+    /*overhead_now=*/true, /*beam_under_or_near=*/true,
+    /*beam_immediately_ahead=*/true, /*beam_ahead_for_raise=*/true,
+    0.80, phase, last_beam_s);
+  EXPECT_EQ(phase, BeamPhase::UNDER_BEAM);
+  EXPECT_DOUBLE_EQ(last_beam_s, 0.80);
+
+  // Brief roof gap at traveled=1.25 m: 0.45 m ahead is clear, but a beam still exists within 0.95 m.
+  // Must stay UNDER_BEAM so the chassis does NOT raise to TOP and immediately slam back to BOTTOM.
+  updateTraverseBeamPhase(
+    /*overhead_now=*/false, /*beam_under_or_near=*/false,
+    /*beam_immediately_ahead=*/false, /*beam_ahead_for_raise=*/true,
+    1.25, phase, last_beam_s);
+  EXPECT_EQ(phase, BeamPhase::UNDER_BEAM);
+
+  MidTraverseLiftFlags flags;
+  MidTraverseLiftInputs in;
+  in.now_sec = 10.0;
+  in.lifter_pos = 1;
+  in.beam_phase = phase;
+  in.beam_ahead_for_raise = true;
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::NONE);
+
+  // Once strictly past the full roof (0.95 m ahead clear and >= 0.20 m past last_beam_s) -> PAST_BEAM!
+  updateTraverseBeamPhase(
+    /*overhead_now=*/false, /*beam_under_or_near=*/false,
+    /*beam_immediately_ahead=*/false, /*beam_ahead_for_raise=*/false,
+    1.50, phase, last_beam_s);
+  EXPECT_EQ(phase, BeamPhase::PAST_BEAM);
+
+  in.beam_phase = phase;
+  in.beam_ahead_for_raise = false;
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::COMMAND_RAISE_TOP);
+  EXPECT_TRUE(flags.commanded_top);
+}
+
+TEST(MidTraverseLiftTest, MidTraverseLowerClearsTopLatchAndPreventsRaiseWaitDeadlock)
+{
+  // Regression (2026-12-15 tunnel_v2_verify Crossings #2 & #3):
+  // 1) Robot raised to TOP after clearing first beam (commanded_top=true).
+  MidTraverseLiftFlags flags;
+  MidTraverseLiftInputs in;
+  in.now_sec = 14.33;
+  in.lifter_pos = 1;
+  in.beam_phase = BeamPhase::PAST_BEAM;
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::COMMAND_RAISE_TOP);
+  EXPECT_TRUE(flags.commanded_top);
+
+  // While waiting for C-board to start moving, holds in HOLD_RAISE_WAIT.
+  in.now_sec = 14.37;
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::HOLD_RAISE_WAIT);
+
+  // 2) Reaches TOP (pos=0), then encounters a second low beam -> mid_traverse_lower fires ONCE.
+  in.now_sec = 16.13;
+  in.lifter_pos = 0;
+  in.beam_phase = BeamPhase::UNDER_BEAM;
+  in.beam_entering = true;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::COMMAND_LOWER);
+  EXPECT_FALSE(flags.commanded_top);
+  EXPECT_TRUE(flags.commanded_lower);
+  EXPECT_DOUBLE_EQ(flags.cmd_time_sec, 16.13);
+
+  // Subsequent ticks while waiting 0.17s for C-board actuation hold cleanly without re-commanding.
+  in.now_sec = 16.17;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::HOLD_LOWER_PENDING);
+  EXPECT_DOUBLE_EQ(flags.cmd_time_sec, 16.13);
+
+  // 3) Lower completes at pos=1 -> must resume traversing immediately (NO 4.0s HOLD_RAISE_WAIT!).
+  in.now_sec = 16.80;
+  in.lifter_pos = 1;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::NONE);
+  EXPECT_FALSE(flags.commanded_lower);
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::NONE);
+
+  // 4) After genuinely clearing the second beam, raising to TOP works cleanly again.
+  in.now_sec = 19.50;
+  in.beam_phase = BeamPhase::PAST_BEAM;
+  in.beam_entering = false;
+  EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::COMMAND_RAISE_TOP);
+  EXPECT_TRUE(flags.commanded_top);
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

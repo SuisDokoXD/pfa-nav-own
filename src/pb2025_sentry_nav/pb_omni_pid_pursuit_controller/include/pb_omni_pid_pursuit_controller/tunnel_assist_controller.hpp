@@ -89,6 +89,7 @@ struct TunnelAssistConfig
   bool trigger_only_on_tunnel_mask = true;
   double lifter_timeout_sec = 4.5;
   double raise_clearance_radius_m = 0.32;
+  double mid_traverse_raise_lookahead_m = 0.95;
 
   // Rolling pre-align & approach
   bool rolling_pre_align = true;
@@ -168,6 +169,66 @@ struct WatchdogSafetyAction
 /// Guarantees the robot NEVER raises into a low overhead beam and NEVER resumes chassis spin
 /// inside a tight gap, while safely finishing TOP-raise + spin-restore once clear.
 WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in);
+
+/// Mutable lifter-command handshake flags tracked during CORRIDOR_TRAVERSE.
+struct MidTraverseLiftFlags
+{
+  bool commanded_top = false;
+  bool commanded_lower = false;
+  double cmd_time_sec = 0.0;
+};
+
+/// Pure snapshot of beam/lifter perception inputs for mid-traverse raise/lower decisions.
+struct MidTraverseLiftInputs
+{
+  double now_sec = 0.0;
+  int lifter_pos = 1;  // 0=TOP, 1=BOTTOM, 2=MIDDLE
+  BeamPhase beam_phase = BeamPhase::BEFORE_BEAM;
+  bool overhead_now = false;
+  bool beam_immediately_ahead = false;
+  bool beam_ahead_for_raise = false;
+  bool beam_entering = false;
+  bool stop_for_mid_traverse_raise = true;
+  double lifter_timeout_sec = 4.5;
+};
+
+enum class MidTraverseLowerAction
+{
+  NONE = 0,
+  COMMAND_LOWER = 1,       // First tick: publish lower cmd & log once, hold velocity 0
+  HOLD_LOWER_PENDING = 2,  // Subsequent ticks while waiting for C-board actuation: hold velocity 0
+};
+
+enum class MidTraverseRaiseAction
+{
+  NONE = 0,
+  COMMAND_RAISE_TOP = 1,   // First tick PAST_BEAM with clear raise lookahead: publish TOP cmd
+  HOLD_RAISE_WAIT = 2,     // Waiting for commanded TOP raise to reach pos=0 before timeout
+};
+
+/// Advance CORRIDOR_TRAVERSE beam phase (BEFORE_BEAM -> UNDER_BEAM -> PAST_BEAM).
+/// Transitioning to PAST_BEAM strictly requires `!beam_ahead_for_raise` so brief roof gaps
+/// or upcoming beams within braking distance never trigger premature mid-traverse TOP raises.
+void updateTraverseBeamPhase(
+  bool overhead_now,
+  bool beam_under_or_near,
+  bool beam_immediately_ahead,
+  bool beam_ahead_for_raise,
+  double traveled_m,
+  BeamPhase & beam_phase,
+  double & last_beam_s);
+
+/// Decide whether a TOP chassis inside CORRIDOR_TRAVERSE must lower for an incoming low beam.
+/// Always clears `flags.commanded_top` on lowering so completing the lower NEVER deadlocks in
+/// `mid_traverse_raise_wait`, and deduplicates commands/logs while waiting for C-board motion.
+MidTraverseLowerAction evaluateMidTraverseLower(
+  const MidTraverseLiftInputs & in, MidTraverseLiftFlags & flags);
+
+/// Decide whether a lowered chassis inside CORRIDOR_TRAVERSE should raise back to TOP once
+/// strictly PAST_BEAM and clear beyond `mid_traverse_raise_lookahead_m`, or wait for a pending
+/// commanded TOP raise to complete.
+MidTraverseRaiseAction evaluateMidTraverseRaise(
+  const MidTraverseLiftInputs & in, MidTraverseLiftFlags & flags);
 
 struct BlockedTunnelEntry
 {

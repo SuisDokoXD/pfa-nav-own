@@ -84,6 +84,7 @@ controller_server:
         trigger_only_on_tunnel_mask: true
         lifter_timeout_sec: 4.5
         raise_clearance_radius_m: 0.32
+        mid_traverse_raise_lookahead_m: 0.95
         # Rolling pre-align & doorway approach
         rolling_pre_align: true
         pre_lower_du_max_m: 0.55

@@ -210,6 +210,7 @@ public:
   {
     initialized_ = false;
     filtered_xfm_ = true;
+    stationary_unfrozen_ = false;
     settled_pos_ = LIFTER_NO_CHANGE;
     settled_pct_ = 0.0F;
     zero_since_sec_ = -1.0;
@@ -222,6 +223,7 @@ public:
   {
     if (cfg_.chatter_debounce_sec <= 0.0) {
       filtered_xfm_ = raw_xfm;
+      stationary_unfrozen_ = false;
       return raw_xfm;
     }
 
@@ -230,6 +232,7 @@ public:
     if (!initialized_) {
       initialized_ = true;
       filtered_xfm_ = raw_xfm;
+      stationary_unfrozen_ = false;
       settled_pos_ = raw_pos;
       settled_pct_ = pct;
       zero_since_sec_ = raw_xfm ? -1.0 : now_sec;
@@ -244,15 +247,20 @@ public:
         settled_pos_ = raw_pos;
         settled_pct_ = pct;
         zero_since_sec_ = -1.0;
+        stationary_unfrozen_ = false;
       } else {
         if (zero_since_sec_ < 0.0 || now_sec < zero_since_sec_) {
           zero_since_sec_ = now_sec;
         }
         const bool pos_changed = (raw_pos != settled_pos_);
         const bool pct_moved = std::fabs(pct - settled_pct_) >= cfg_.move_pct_thresh;
-        const bool held_long = (now_sec - zero_since_sec_) >= cfg_.chatter_debounce_sec;
+        // Once auto-unfrozen while parked/stowed with raw_xfm=0 continuously, do NOT re-freeze
+        // on held_long (which would create a 2.0s/0.3s sawtooth); only real motion re-arms freeze.
+        const bool held_long =
+          !stationary_unfrozen_ && (now_sec - zero_since_sec_) >= cfg_.chatter_debounce_sec;
         if (pos_changed || pct_moved || held_long) {
           filtered_xfm_ = false;
+          stationary_unfrozen_ = false;
           one_since_sec_ = -1.0;
           still_since_sec_ = now_sec;
           still_anchor_pct_ = pct;
@@ -266,6 +274,7 @@ public:
         }
         if ((now_sec - one_since_sec_) >= std::max(0.0, cfg_.settle_confirm_sec)) {
           filtered_xfm_ = true;
+          stationary_unfrozen_ = false;
           settled_pos_ = raw_pos;
           settled_pct_ = pct;
           zero_since_sec_ = -1.0;
@@ -286,6 +295,7 @@ public:
           (now_sec - still_since_sec_) >= cfg_.stationary_unfreeze_sec)
         {
           filtered_xfm_ = true;
+          stationary_unfrozen_ = true;
           settled_pos_ = raw_pos;
           settled_pct_ = pct;
           zero_since_sec_ = -1.0;
@@ -299,6 +309,7 @@ private:
   LifterFilterConfig cfg_{};
   bool initialized_ = false;
   bool filtered_xfm_ = true;
+  bool stationary_unfrozen_ = false;
   uint8_t settled_pos_ = LIFTER_NO_CHANGE;
   float settled_pct_ = 0.0F;
   double zero_since_sec_ = -1.0;

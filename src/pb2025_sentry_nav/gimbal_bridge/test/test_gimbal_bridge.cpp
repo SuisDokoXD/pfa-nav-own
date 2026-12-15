@@ -291,12 +291,31 @@ TEST(GimbalBridgeTest, LifterFilterUnfreezesWhenStowedStationaryAndSupportsDisab
   // After 2.0 s stationary within +-2%, auto-unfreezes to true so perception never locks up.
   EXPECT_TRUE(filt.update(12.1, LIFTER_BOTTOM, false, 7.40F));
 
+  // Regression (2026-12-15 tunnel_v2_verify t+173..199s): staying parked with raw_xfm=0 for 30 s
+  // must NEVER oscillate in a 2.0s/0.3s sawtooth!
+  for (int i = 1; i <= 3000; ++i) {
+    const double t = 12.1 + i * 0.01;
+    const float pct = 7.40F + ((i % 2 == 0) ? 0.3F : -0.3F);
+    EXPECT_TRUE(filt.update(t, LIFTER_BOTTOM, false, pct))
+      << "Stationary unfreeze sawtooth re-froze at i=" << i;
+  }
+
+  // Genuine lift motion while stationary-unfrozen must STILL drop to false with zero lag.
+  EXPECT_FALSE(filt.update(42.11, LIFTER_BOTTOM, false, 15.0F));
+  EXPECT_FALSE(filt.update(42.20, LIFTER_MIDDLE, false, 48.0F));
+  EXPECT_FALSE(filt.update(42.50, LIFTER_TOP, true, 90.0F));  // < 50 ms settle_confirm_sec
+  EXPECT_TRUE(filt.update(42.56, LIFTER_TOP, true, 90.0F));
+
+  // After normal raw_xfm=1 resumes, sustained raw_xfm=0 (>= 0.30s) re-arms normally again.
+  EXPECT_TRUE(filt.update(43.00, LIFTER_TOP, false, 90.0F));
+  EXPECT_FALSE(filt.update(43.35, LIFTER_TOP, false, 90.0F));
+
   // Disabling debounce passes raw_xfm straight through untouched.
   LifterFilterConfig raw_cfg;
   raw_cfg.chatter_debounce_sec = 0.0;
   filt.setConfig(raw_cfg);
-  EXPECT_FALSE(filt.update(12.2, LIFTER_BOTTOM, false, 7.40F));
-  EXPECT_TRUE(filt.update(12.21, LIFTER_BOTTOM, true, 7.40F));
+  EXPECT_FALSE(filt.update(43.40, LIFTER_BOTTOM, false, 7.40F));
+  EXPECT_TRUE(filt.update(43.41, LIFTER_BOTTOM, true, 7.40F));
 }
 
 }  // namespace
