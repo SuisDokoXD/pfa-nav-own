@@ -9,6 +9,9 @@ livox_ros_driver2:
     data_src: 0                                         # 0-lidar, others-Invalid data src
     publish_freq: 10.0                                  # 10 Hz matches Point-LIO lidar_time_inte=0.1 & sim Mid-360
     output_data_type: 0
+    # 0x3F (63): strip Mid-360 spatial (0x03), intensity/dust (0x0C), and near-drag/self-reflection
+    # (0x30: tag=16/32) noise at the driver source while keeping bit 6 (tag=64) dark tunnel returns.
+    tag_filter_mask: 63
     frame_id: livox_horizontal_link
     user_config_path: $(find-pkg-share pb2025_nav_bringup)/config/reality/mid360_new_sentry_dual.json
     cmdline_input_bd_code: livox0000000001
@@ -295,7 +298,9 @@ pointcloud_to_laserscan:
     angle_max: 3.1415926
     angle_increment: 0.00872665                 # M_PI/360.0 = 0.50 deg (matches 0.05m obstacle sub-cells)
     scan_time: 0.05
-    range_min: 0.1
+    # Matches voxel_clearance self_filter_half (0.34 m) in gimbal_yaw frame while staying strictly
+    # < 0.3975 m real tunnel half-width so near-body noise never burns into slam_toolbox /map.
+    range_min: 0.34
     # Strictly < voxel_clearance.ext_radius (10.0 m) so use_inf never raytraces free space through
     # real walls/buildings sitting in the 10-12 m truncation ring!
     range_max: 9.5

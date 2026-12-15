@@ -12,6 +12,19 @@
 namespace livox_ros
 {
 
+/// Default Livox Mid-360 noise tag filter mask (0x3F = 63):
+///   bits [1:0] (0x03): spatial position noise / flying-pixel dragging
+///   bits [3:2] (0x0C): atmospheric / intensity noise (dust/rain/stray light)
+///   bits [5:4] (0x30): near-field dragging / self-reflection blooming (tag=16/32)
+/// Bit 6 (0x40, tag=64) is intentionally preserved: real-robot measurements confirmed
+/// tag=64 carries genuine dark-surface tunnel wall & ceiling points.
+constexpr uint8_t kMid360NoiseTagMask = 0x3FU;
+
+inline bool IsNoisyMid360Tag(uint8_t tag, uint8_t noise_mask = kMid360NoiseTagMask)
+{
+  return (tag & noise_mask) != 0U;
+}
+
 template <typename CoordT>
 inline bool IsZeroCartesianPoint(CoordT x, CoordT y, CoordT z)
 {

@@ -19,6 +19,9 @@ voxel_clearance:
     extra_cloud_stamp_offset_sec: 0.05
     extra_cloud_min_rel_z: -0.30
     extra_cloud_max_range: 4.0
+    # Defense-in-depth Mid-360 tag filter (0x3F=63: drops spatial/intensity/near-drag bits [5:0],
+    # keeps bit 6 tag=64 dark tunnel returns). Also cleans offline replays of older raw rosbags.
+    extra_cloud_tag_filter_mask: 63
 
     # Output rates & ranges matching terrain_map / terrain_map_ext consumers
     publish_rate_hz: 10.0
@@ -73,7 +76,9 @@ voxel_clearance:
     despeckle_isolated_obstacles: true
     despeckle_two_cell_open_islands: true
     min_plane_fit_neighbors: 5
-    min_obstacle_confirm_frames: 4
+    # Real-hardware persistence (0.50 s) suppresses transient wheel-vibration wobble specks without
+    # delaying real wall/tunnel registration (keep simulation YAML at 4).
+    min_obstacle_confirm_frames: 5
     require_distinct_scan_confirm: true
     confirm_min_scan_dt: 0.04
     min_low_clearance_confirm_frames: 3

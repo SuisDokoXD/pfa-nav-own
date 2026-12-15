@@ -70,6 +70,21 @@ bool findFloat32XYZOffsets(
          step >= 12U && ox + 4U <= step && oy + 4U <= step && oz + 4U <= step;
 }
 
+bool findUint8TagOffset(const sensor_msgs::msg::PointCloud2 & msg, uint32_t & otag)
+{
+  const uint32_t step = msg.point_step;
+  for (const auto & f : msg.fields) {
+    if (
+      f.name == "tag" && f.datatype == sensor_msgs::msg::PointField::UINT8 &&
+      f.count >= 1U && f.offset < step)
+    {
+      otag = f.offset;
+      return true;
+    }
+  }
+  return false;
+}
+
 void initXYZIHeader(sensor_msgs::msg::PointCloud2 & msg)
 {
   msg.height = 1;
@@ -185,9 +200,10 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "voxel_clearance started: xy_res=%.2fm z_res=%.2fm max_slope=%.1fdeg "
-      "max_step=%.2fm project_output_z=%s",
+      "max_step=%.2fm project_output_z=%s extra_tag_mask=0x%02X",
       params_.xy_resolution, params_.z_resolution, params_.max_traversable_slope_deg,
-      params_.max_step_height, project_output_z_ ? "true" : "false");
+      params_.max_step_height, project_output_z_ ? "true" : "false",
+      static_cast<unsigned>(extra_cloud_tag_filter_mask_));
   }
 
 private:
@@ -208,6 +224,9 @@ private:
     extra_cloud_sync_to_odom_ = declare_parameter<bool>("extra_cloud_sync_to_odom", true);
     extra_cloud_max_wait_sec_ = declare_parameter<double>("extra_cloud_max_wait_sec", 0.35);
     extra_cloud_stamp_offset_sec_ = declare_parameter<double>("extra_cloud_stamp_offset_sec", 0.0);
+    const int64_t extra_tag_mask = std::clamp<int64_t>(
+      declare_parameter<int>("extra_cloud_tag_filter_mask", 0), 0, 255);
+    extra_cloud_tag_filter_mask_ = static_cast<uint8_t>(extra_tag_mask);
 
     publish_rate_hz_ = declare_parameter<double>("publish_rate_hz", 10.0);
     low_clearance_map_rate_hz_ = declare_parameter<double>("low_clearance_map_rate_hz", 10.0);
@@ -357,6 +376,9 @@ private:
         output_projected_z_ = p.as_double();
       } else if (name == "log_classify_stats") {
         log_classify_stats_ = p.as_bool();
+      } else if (name == "extra_cloud_tag_filter_mask") {
+        extra_cloud_tag_filter_mask_ =
+          static_cast<uint8_t>(std::clamp<int64_t>(p.as_int(), 0, 255));
       }
     }
     grid_.setParams(params_);
@@ -553,7 +575,8 @@ private:
     double max_r2,
     double ref_rx,
     double ref_ry,
-    bool range_in_src_frame)
+    bool range_in_src_frame,
+    uint8_t tag_filter_mask = 0U)
   {
     pts_buf_.clear();
     const size_t n_pts = static_cast<size_t>(cloud_msg.width) * static_cast<size_t>(cloud_msg.height);
@@ -573,7 +596,8 @@ private:
       r20 = b[2][0]; r21 = b[2][1]; r22 = b[2][2]; tz = o.z();
     }
 
-    uint32_t ox = 0, oy = 0, oz = 0;
+    uint32_t ox = 0, oy = 0, oz = 0, otag = 0;
+    const bool use_tag_filter = (tag_filter_mask != 0U) && findUint8TagOffset(cloud_msg, otag);
     const size_t step = cloud_msg.point_step;
     if (findFloat32XYZOffsets(cloud_msg, ox, oy, oz) && cloud_msg.data.size() >= n_pts * step) {
       if (pts_buf_.capacity() < n_pts) {
@@ -581,6 +605,9 @@ private:
       }
       const uint8_t * ptr = cloud_msg.data.data();
       for (size_t i = 0; i < n_pts; ++i, ptr += step) {
+        if (use_tag_filter && ((ptr[otag] & tag_filter_mask) != 0U)) {
+          continue;
+        }
         float fx, fy, fz;
         std::memcpy(&fx, ptr + ox, sizeof(float));
         std::memcpy(&fy, ptr + oy, sizeof(float));
@@ -696,9 +723,10 @@ private:
 
   void insertPointCloudMsg(
     const sensor_msgs::msg::PointCloud2 & cloud_msg, bool update_output_stamp = true,
-    double min_world_z = -1e9, const tf2::Transform * opt_tf = nullptr)
+    double min_world_z = -1e9, const tf2::Transform * opt_tf = nullptr,
+    uint8_t tag_filter_mask = 0U)
   {
-    extractPointsLocked(cloud_msg, opt_tf, min_world_z, 1e18, 0.0, 0.0, false);
+    extractPointsLocked(cloud_msg, opt_tf, min_world_z, 1e18, 0.0, 0.0, false, tag_filter_mask);
     const double stamp_sec = rclcpp::Time(cloud_msg.header.stamp).seconds();
     if (params_.sensor_blind_radius > 0.0 && !sensor_blind_frames_.empty()) {
       tf2::Transform pose_tf = latest_lidar_odom_tf_;
@@ -830,7 +858,7 @@ private:
     if (msg->header.frame_id == odom_frame_) {
       extractPointsLocked(
         *msg, nullptr, min_world_z, max_r2,
-        pose_tf.getOrigin().x(), pose_tf.getOrigin().y(), false);
+        pose_tf.getOrigin().x(), pose_tf.getOrigin().y(), false, extra_cloud_tag_filter_mask_);
       resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
       grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
       if (!has_cloud_) {
@@ -843,7 +871,8 @@ private:
     if (!lidar_frame_.empty() && msg->header.frame_id == lidar_frame_) {
       // Transform directly with timestamp-interpolated 3D Point-LIO lidar_odometry (matches
       // registered_scan to 0.000 m, avoiding 2D-flattened TF offset and async motion lag!).
-      extractPointsLocked(*msg, &pose_tf, min_world_z, max_r2, 0.0, 0.0, true);
+      extractPointsLocked(
+        *msg, &pose_tf, min_world_z, max_r2, 0.0, 0.0, true, extra_cloud_tag_filter_mask_);
       resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
       grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
       if (!has_cloud_) {
@@ -866,7 +895,7 @@ private:
       }
       tf2::Transform t_odom_from_src;
       tf2::fromMsg(tf.transform, t_odom_from_src);
-      insertPointCloudMsg(*msg, false, min_world_z, &t_odom_from_src);
+      insertPointCloudMsg(*msg, false, min_world_z, &t_odom_from_src, extra_cloud_tag_filter_mask_);
     } catch (const tf2::TransformException & ex) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "Failed to transform extra cloud (%s) to %s: %s",
@@ -1247,6 +1276,7 @@ private:
   bool extra_cloud_sync_to_odom_ = true;
   double extra_cloud_max_wait_sec_ = 0.35;
   double extra_cloud_stamp_offset_sec_ = 0.0;
+  uint8_t extra_cloud_tag_filter_mask_ = 0U;
   double latest_lidar_odom_z_ = 0.0;
   double latest_base_z_ = 0.0;
   double latest_odom_stamp_sec_ = 0.0;

@@ -13,16 +13,29 @@ namespace
 {
 
 using livox_ros::ComputeSafeOffsetTimeNs;
+using livox_ros::IsNoisyMid360Tag;
 using livox_ros::IsZeroCartesianPoint;
 using livox_ros::IsZeroSphericalDepth;
+using livox_ros::kMid360NoiseTagMask;
 using livox_ros::LidarExtParameter;
 using livox_ros::LidarProtoType;
 using livox_ros::LidarPubHandler;
 using livox_ros::MergeSynchronizedPackets;
 using livox_ros::PointXyzlt;
+using livox_ros::PubHandler;
 using livox_ros::RawPacket;
 using livox_ros::ShouldMergePacketWithWindow;
 using livox_ros::StoragePacket;
+
+struct ScopedNoiseTagMask
+{
+  uint8_t prev;
+  explicit ScopedNoiseTagMask(uint8_t mask) : prev(PubHandler::GetNoiseTagMask())
+  {
+    PubHandler::SetNoiseTagMask(mask);
+  }
+  ~ScopedNoiseTagMask() { PubHandler::SetNoiseTagMask(prev); }
+};
 
 LidarExtParameter makeTiltedExtrinsic()
 {
@@ -81,13 +94,13 @@ TEST(MultiLidarFusionTest, CartesianHighSkipsZeroReturnsWithNonZeroExtrinsic)
   raw_points[1].y = 0;
   raw_points[1].z = 0;
   raw_points[1].reflectivity = 80U;
-  raw_points[1].tag = 1U;
+  raw_points[1].tag = 0U;
 
   raw_points[3].x = 0;
   raw_points[3].y = 2000;
   raw_points[3].z = 500;
   raw_points[3].reflectivity = 120U;
-  raw_points[3].tag = 2U;
+  raw_points[3].tag = 64U;  // Bit 6 (0x40): valid dark-surface tunnel wall/ceiling return
 
   RawPacket pkt;
   pkt.lidar_type = LidarProtoType::kLivoxLidarType;
@@ -293,4 +306,73 @@ TEST(MultiLidarFusionTest, MergeEmptyPacketsReturnsEmptyPacket)
   EXPECT_EQ(merged_empty.points_num, 0U);
   EXPECT_TRUE(merged_empty.points.empty());
   EXPECT_EQ(merged_empty.base_time, 0U);
+}
+
+TEST(MultiLidarFusionTest, Mid360NoiseTagMaskStripsNoiseBitsAndPreservesBit6)
+{
+  // Clean returns (tag=0) and bit-6 dark tunnel returns (tag=64) must pass.
+  EXPECT_FALSE(IsNoisyMid360Tag(0U));
+  EXPECT_FALSE(IsNoisyMid360Tag(64U));
+  EXPECT_FALSE(IsNoisyMid360Tag(128U));
+  EXPECT_FALSE(IsNoisyMid360Tag(192U));
+
+  // Spatial noise (1,2), intensity/dust noise (4,8), near-field drag/self-reflection (16,32),
+  // and combinations with bit 6 (65, 80, 96) must be rejected by default mask 0x3F.
+  const uint8_t noisy_tags[] = {1U, 2U, 3U, 4U, 8U, 16U, 32U, 48U, 65U, 80U, 96U};
+  for (uint8_t t : noisy_tags) {
+    EXPECT_TRUE(IsNoisyMid360Tag(t)) << "Expected tag=" << static_cast<int>(t) << " to be noisy";
+  }
+
+  // Mask=0 disables tag filtering completely.
+  EXPECT_FALSE(IsNoisyMid360Tag(16U, 0U));
+  EXPECT_FALSE(IsNoisyMid360Tag(32U, 0U));
+  EXPECT_FALSE(IsNoisyMid360Tag(1U, 0U));
+}
+
+TEST(MultiLidarFusionTest, PubHandlerFiltersMid360NoisyTagsEndToEnd)
+{
+  ScopedNoiseTagMask guard(kMid360NoiseTagMask);
+  LidarPubHandler handler;
+  handler.SetLidarsExtParam(makeTiltedExtrinsic());
+
+  // 7 valid non-zero points with diverse Mid-360 tags; only tag=0 and tag=64 should survive.
+  const uint8_t tags[7] = {0U, 1U, 4U, 16U, 32U, 64U, 65U};
+  std::vector<LivoxLidarCartesianHighRawPoint> raw_points(7);
+  std::memset(raw_points.data(), 0, raw_points.size() * sizeof(LivoxLidarCartesianHighRawPoint));
+  for (std::size_t i = 0; i < 7; ++i) {
+    raw_points[i].x = static_cast<int32_t>(1000 + i * 100);
+    raw_points[i].y = 500;
+    raw_points[i].z = 100;
+    raw_points[i].reflectivity = 30U;
+    raw_points[i].tag = tags[i];
+  }
+
+  RawPacket pkt;
+  pkt.lidar_type = LidarProtoType::kLivoxLidarType;
+  pkt.handle = 113U;
+  pkt.extrinsic_enable = true;
+  pkt.point_num = static_cast<uint32_t>(raw_points.size());
+  pkt.data_type = kLivoxLidarCartesianCoordinateHighData;
+  pkt.line_num = 4U;
+  pkt.time_stamp = 4000000000ULL;
+  pkt.point_interval = 1000ULL;
+  pkt.raw_data.resize(raw_points.size() * sizeof(LivoxLidarCartesianHighRawPoint));
+  std::memcpy(pkt.raw_data.data(), raw_points.data(), pkt.raw_data.size());
+
+  handler.PointCloudProcess(pkt);
+  std::vector<PointXyzlt> cloud;
+  handler.GetLidarPointClouds(cloud);
+
+  ASSERT_EQ(cloud.size(), 2U);
+  EXPECT_EQ(cloud[0].tag, 0U);
+  EXPECT_NEAR(cloud[0].x, 1.0f, 1e-4f);
+  EXPECT_EQ(cloud[1].tag, 64U);
+  EXPECT_NEAR(cloud[1].x, 1.5f, 1e-4f);
+
+  // Disabling mask (0) lets all 7 non-zero points through.
+  PubHandler::SetNoiseTagMask(0U);
+  handler.PointCloudProcess(pkt);
+  cloud.clear();
+  handler.GetLidarPointClouds(cloud);
+  EXPECT_EQ(cloud.size(), 7U);
 }

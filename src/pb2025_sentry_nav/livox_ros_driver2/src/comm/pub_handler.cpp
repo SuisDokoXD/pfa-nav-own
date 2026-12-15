@@ -34,6 +34,17 @@ namespace livox_ros
 {
 
 std::atomic<bool> PubHandler::is_timestamp_sync_;
+std::atomic<uint8_t> PubHandler::noise_tag_mask_{kMid360NoiseTagMask};
+
+void PubHandler::SetNoiseTagMask(uint8_t mask)
+{
+  noise_tag_mask_.store(mask);
+}
+
+uint8_t PubHandler::GetNoiseTagMask()
+{
+  return noise_tag_mask_.load();
+}
 
 PubHandler & pub_handler()
 {
@@ -446,11 +457,12 @@ void LidarPubHandler::SetLidarsExtParam(LidarExtParameter lidar_param)
 void LidarPubHandler::ProcessCartesianHighPoint(RawPacket & pkt)
 {
   LivoxLidarCartesianHighRawPoint * raw = (LivoxLidarCartesianHighRawPoint *)pkt.raw_data.data();
+  const uint8_t noise_mask = PubHandler::GetNoiseTagMask();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    // Skip invalid/no-return zero points so non-zero extrinsic translation does not
-    // turn thousands of Mid-360 empty returns into phantom obstacles at the sensor origin.
-    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z)) {
+    // Skip invalid/no-return zero points (preventing phantom origin clusters under extrinsic
+    // translation) and Mid-360 hardware-flagged noise/near-drag returns.
+    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z) || IsNoisyMid360Tag(raw[i].tag, noise_mask)) {
       continue;
     }
     if (pkt.extrinsic_enable) {
@@ -480,9 +492,10 @@ void LidarPubHandler::ProcessCartesianHighPoint(RawPacket & pkt)
 void LidarPubHandler::ProcessCartesianLowPoint(RawPacket & pkt)
 {
   LivoxLidarCartesianLowRawPoint * raw = (LivoxLidarCartesianLowRawPoint *)pkt.raw_data.data();
+  const uint8_t noise_mask = PubHandler::GetNoiseTagMask();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z)) {
+    if (IsZeroCartesianPoint(raw[i].x, raw[i].y, raw[i].z) || IsNoisyMid360Tag(raw[i].tag, noise_mask)) {
       continue;
     }
     if (pkt.extrinsic_enable) {
@@ -512,9 +525,10 @@ void LidarPubHandler::ProcessCartesianLowPoint(RawPacket & pkt)
 void LidarPubHandler::ProcessSphericalPoint(RawPacket & pkt)
 {
   LivoxLidarSpherPoint * raw = (LivoxLidarSpherPoint *)pkt.raw_data.data();
+  const uint8_t noise_mask = PubHandler::GetNoiseTagMask();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (IsZeroSphericalDepth(raw[i].depth)) {
+    if (IsZeroSphericalDepth(raw[i].depth) || IsNoisyMid360Tag(raw[i].tag, noise_mask)) {
       continue;
     }
     double radius = raw[i].depth / 1000.0;

@@ -30,6 +30,8 @@
 #include <thread>
 #include <vector>
 
+#include "comm/multi_lidar_fusion.hpp"
+#include "comm/pub_handler.h"
 #include "driver_node.h"
 #include "include/ros_headers.h"
 #include "lddc.h"
@@ -51,6 +53,7 @@ DriverNode::DriverNode(const rclcpp::NodeOptions & node_options)
   int data_src = kSourceRawLidar;
   double publish_freq = 10.0; /* Hz */
   int output_type = kOutputToRos;
+  int tag_filter_mask = static_cast<int>(kMid360NoiseTagMask);
   std::string frame_id;
 
   this->declare_parameter("xfer_format", xfer_format);
@@ -58,6 +61,7 @@ DriverNode::DriverNode(const rclcpp::NodeOptions & node_options)
   this->declare_parameter("data_src", data_src);
   this->declare_parameter("publish_freq", 10.0);
   this->declare_parameter("output_data_type", output_type);
+  this->declare_parameter("tag_filter_mask", tag_filter_mask);
   this->declare_parameter("frame_id", "frame_default");
   this->declare_parameter("user_config_path", "path_default");
   this->declare_parameter("cmdline_input_bd_code", "000000000000001");
@@ -68,7 +72,16 @@ DriverNode::DriverNode(const rclcpp::NodeOptions & node_options)
   this->get_parameter("data_src", data_src);
   this->get_parameter("publish_freq", publish_freq);
   this->get_parameter("output_data_type", output_type);
+  this->get_parameter("tag_filter_mask", tag_filter_mask);
   this->get_parameter("frame_id", frame_id);
+
+  if (tag_filter_mask < 0) {
+    tag_filter_mask = 0;
+  } else if (tag_filter_mask > 255) {
+    tag_filter_mask = 255;
+  }
+  PubHandler::SetNoiseTagMask(static_cast<uint8_t>(tag_filter_mask));
+  DRIVER_INFO(*this, "Livox noise tag_filter_mask: 0x%02X (%d)", tag_filter_mask, tag_filter_mask);
 
   publish_freq = std::clamp(publish_freq, 0.5, 100.0);
 

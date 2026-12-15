@@ -86,6 +86,8 @@ public:
   void AddLidarsExtParam(LidarExtParameter & extrinsic_params);
   void ClearAllLidarsExtrinsicParams();
   void SetImuDataCallback(ImuDataCallback cb, void * client_data);
+  static void SetNoiseTagMask(uint8_t mask);
+  static uint8_t GetNoiseTagMask();
 
 private:
   //thread to process raw data
@@ -125,6 +127,7 @@ private:
   std::map<uint32_t, LidarExtParameter> lidar_extrinsics_;
   std::map<uint32_t, ExtParameterDetailed> lidar_ext_detailed_;
   static std::atomic<bool> is_timestamp_sync_;
+  static std::atomic<uint8_t> noise_tag_mask_;
   uint16_t lidar_listen_id_ = 0;
 };
 
