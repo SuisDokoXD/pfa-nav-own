@@ -10,14 +10,15 @@ from launch_ros.actions import Node
 def generate_launch_description():
     share = get_package_share_directory('gimbal_bridge')
     default_params = os.path.join(share, 'config', 'gimbal_bridge.yaml')
+    default_port = '/dev/gimbal' if os.path.exists('/dev/gimbal') else '/dev/ttyACM0'
 
     params_file = LaunchConfiguration('params_file')
     port = LaunchConfiguration('port')
 
     return LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=default_params),
-        DeclareLaunchArgument('port', default_value='/dev/ttyACM0',
-                              description='serial device of the C board'),
+        DeclareLaunchArgument('port', default_value=default_port,
+                              description='serial device of the C board (prefers /dev/gimbal)'),
 
         Node(
             package='gimbal_bridge',

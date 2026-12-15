@@ -1,4 +1,6 @@
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -7,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #include <std_msgs/msg/int32_multi_array.hpp>
 #include <std_msgs/msg/u_int8.hpp>
 
+#include "gimbal_bridge/bridge_logic.hpp"
 #include "gimbal_bridge/sp_protocol.hpp"
 
 namespace gimbal_bridge
@@ -32,103 +36,130 @@ public:
   : Node("gimbal_bridge")
   {
     port_ = declare_parameter<std::string>("port", "/dev/ttyACM0");
-    baud_ = declare_parameter<int>("baud", 115200);
-    tx_rate_ = declare_parameter<double>("tx_rate_hz", 100.0);
-    ros_pub_rate_ = declare_parameter<double>("ros_pub_rate_hz", 100.0);
-    cmd_vel_timeout_sec_ = declare_parameter<double>("cmd_vel_timeout_sec", 0.5);
-    default_mode_ = declare_parameter<int>("default_mode", 0);
+    baud_ = static_cast<int>(declare_parameter<int>("baud", 115200));
+    tx_rate_ = std::clamp(declare_parameter<double>("tx_rate_hz", 100.0), 1.0, 500.0);
+    ros_pub_rate_ = std::max(0.0, declare_parameter<double>("ros_pub_rate_hz", 100.0));
+    safety_cfg_.cmd_vel_timeout_sec = declare_parameter<double>("cmd_vel_timeout_sec", 0.5);
+    safety_cfg_.tunnel_align_timeout_sec =
+      declare_parameter<double>("tunnel_align_timeout_sec", 1.0);
+    reconnect_interval_sec_ =
+      std::max(0.1, declare_parameter<double>("reconnect_interval_sec", 1.0));
+    default_mode_ = static_cast<uint8_t>(
+      std::clamp<int64_t>(declare_parameter<int>("default_mode", 0), 0, 255));
     print_tx_ = declare_parameter<bool>("print_tx", false);
-    mode_ = static_cast<uint8_t>(default_mode_);
-
-    if (!openSerial()) {
-      RCLCPP_ERROR(get_logger(), "Failed to open %s @ %d. Node stays up but will not talk.",
-                   port_.c_str(), baud_);
-    } else {
-      RCLCPP_INFO(get_logger(), "Opened %s @ %d (frame %zu/%zu bytes)",
-                  port_.c_str(), baud_, sizeof(VisionToGimbal), sizeof(GimbalToVision));
-    }
+    cmd_.mode = default_mode_;
 
     // chassis velocity: linear.x/y -> vx/vy, angular.z -> vw
     sub_cmd_vel_ = create_subscription<geometry_msgs::msg::Twist>(
       "/cmd_vel", 10, [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        vx_ = static_cast<float>(msg->linear.x);
-        vy_ = static_cast<float>(msg->linear.y);
-        vw_ = static_cast<float>(msg->angular.z);
+        if (
+          std::isfinite(msg->linear.x) && std::isfinite(msg->linear.y) &&
+          std::isfinite(msg->angular.z))
+        {
+          cmd_.vx = static_cast<float>(msg->linear.x);
+          cmd_.vy = static_cast<float>(msg->linear.y);
+          cmd_.vw = static_cast<float>(msg->angular.z);
+        } else {
+          cmd_.vx = 0.0F;
+          cmd_.vy = 0.0F;
+          cmd_.vw = 0.0F;
+          RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Rejected non-finite /cmd_vel; zeroing chassis velocity");
+        }
         last_cmd_vel_time_ = std::chrono::steady_clock::now();
-        has_cmd_vel_ = true;
+        cmd_.has_cmd_vel = true;
       });
 
     // gimbal aim: x -> yaw, y -> pitch, z -> mode
     sub_aim_ = create_subscription<geometry_msgs::msg::Vector3>(
       "/gimbal_aim", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        yaw_ = static_cast<float>(msg->x);
-        pitch_ = static_cast<float>(msg->y);
-        mode_ = static_cast<uint8_t>(msg->z);
+        cmd_.yaw = sanitizeFiniteFloat(msg->x, cmd_.yaw);
+        cmd_.pitch = sanitizeFiniteFloat(msg->y, cmd_.pitch);
+        cmd_.mode = sanitizeModeByte(msg->z, default_mode_);
       });
 
     // lifter target: 0 top, 1 bottom, 2 middle, 255 no change
     sub_lifter_ = create_subscription<std_msgs::msg::UInt8>(
       "/lifter_cmd", 10, [this](const std_msgs::msg::UInt8::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        lifter_cmd_ = msg->data;
+        cmd_.lifter_cmd = msg->data;
       });
 
     // tunnel heading alignment: x -> target angle (deg), y -> enable
     sub_align_ = create_subscription<geometry_msgs::msg::Vector3>(
       "/tunnel_align", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        align_angle_deg_ = static_cast<float>(msg->x);
-        align_active_ = (msg->y != 0.0) ? 1U : 0U;
+        const bool req_active = std::isfinite(msg->y) && (msg->y != 0.0);
+        if (req_active && std::isfinite(msg->x)) {
+          cmd_.align_angle_deg = static_cast<float>(msg->x);
+          cmd_.align_active = 1U;
+        } else {
+          if (req_active && !std::isfinite(msg->x)) {
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 2000,
+              "Rejected non-finite /tunnel_align angle; disabling alignment");
+          }
+          cmd_.align_angle_deg = 0.0F;
+          cmd_.align_active = 0U;
+        }
+        last_align_time_ = std::chrono::steady_clock::now();
+        cmd_.has_align = true;
       });
 
     sub_enable_ = create_subscription<std_msgs::msg::Bool>(
       "/auto_aim_enable", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        enable_ = msg->data;
+        cmd_.enable = msg->data;
       });
 
     pub_state_ = create_publisher<sensor_msgs::msg::Imu>("/gimbal_state", 10);
     pub_rate_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rx_hz", 10);
+    pub_connected_ = create_publisher<std_msgs::msg::Bool>(
+      "/gimbal_connected", rclcpp::QoS(1).transient_local());
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
     pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("/lifter_state", 10);
     // 91 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
-    pub_chassis_twist_ = create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
+    pub_chassis_twist_ =
+      create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
     pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rel_yaw", 10);
     pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("/lifter_joint_rad", 10);
     pub_mcu_flags_ = create_publisher<std_msgs::msg::UInt8>("/mcu_feedback_flags", 10);
 
-    if (fd_ >= 0) {
-      read_thread_ = std::thread(&GimbalBridge::readLoop, this);
-      period_ms_ = static_cast<int>(1000.0 / std::max(1.0, tx_rate_));
-      tx_thread_ = std::thread(&GimbalBridge::txLoop, this);
-    }
+    publishConnected(false);
+    RCLCPP_INFO(
+      get_logger(),
+      "gimbal_bridge starting on %s @ %d (tx=%.1fHz pub=%.1fHz vel_to=%.2fs align_to=%.2fs "
+      "reconnect=%.2fs frame=%zu/%zuB)",
+      port_.c_str(), baud_, tx_rate_, ros_pub_rate_, safety_cfg_.cmd_vel_timeout_sec,
+      safety_cfg_.tunnel_align_timeout_sec, reconnect_interval_sec_,
+      sizeof(VisionToGimbal), sizeof(GimbalToVision));
+
+    io_thread_ = std::thread(&GimbalBridge::ioLoop, this);
   }
 
   ~GimbalBridge() override
   {
-    quit_ = true;
-    if (read_thread_.joinable()) {
-      read_thread_.join();
+    quit_.store(true);
+    if (io_thread_.joinable()) {
+      io_thread_.join();
     }
-    if (tx_thread_.joinable()) {
-      tx_thread_.join();
-    }
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
+    closeSerial();
   }
 
 private:
   bool openSerial()
   {
-    fd_ = ::open(port_.c_str(), O_RDWR | O_NOCTTY);
-    if (fd_ < 0) {
+    closeSerial();
+    const int fd = ::open(port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
       return false;
     }
     termios tio{};
-    if (tcgetattr(fd_, &tio) != 0) {
+    if (tcgetattr(fd, &tio) != 0) {
+      ::close(fd);
       return false;
     }
     cfmakeraw(&tio);
@@ -146,99 +177,309 @@ private:
       case 460800: sp = B460800; break;
       case 921600: sp = B921600; break;
       default:
-        RCLCPP_WARN(get_logger(), "Unsupported baud %d, falling back to 115200", baud_);
+        RCLCPP_WARN_ONCE(get_logger(), "Unsupported baud %d, falling back to 115200", baud_);
         sp = B115200;
         break;
     }
     cfsetispeed(&tio, sp);
     cfsetospeed(&tio, sp);
-    if (tcsetattr(fd_, TCSANOW, &tio) != 0) {
+    if (tcsetattr(fd, TCSANOW, &tio) != 0) {
+      ::close(fd);
       return false;
     }
-    tcflush(fd_, TCIOFLUSH);
+    tcflush(fd, TCIOFLUSH);
+    fd_ = fd;
     return true;
   }
 
-  void readLoop()
+  void closeSerial()
   {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  void publishConnected(bool connected)
+  {
+    if (!rclcpp::ok()) {
+      return;
+    }
+    std_msgs::msg::Bool msg;
+    msg.data = connected;
+    pub_connected_->publish(msg);
+  }
+
+  void handleDisconnect(
+    const char * reason, int err_code, std::vector<uint8_t> & acc,
+    bool & has_prev_state, int & consecutive_tx_eagain)
+  {
+    if (err_code != 0) {
+      RCLCPP_WARN(
+        get_logger(), "Serial %s disconnected (%s: %s); will auto-reconnect every %.1fs",
+        port_.c_str(), reason, std::strerror(err_code), reconnect_interval_sec_);
+    } else {
+      RCLCPP_WARN(
+        get_logger(), "Serial %s disconnected (%s); will auto-reconnect every %.1fs",
+        port_.c_str(), reason, reconnect_interval_sec_);
+    }
+    closeSerial();
+    acc.clear();
+    has_prev_state = false;
+    consecutive_tx_eagain = 0;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      cmd_.resetForReconnect(default_mode_);
+    }
+    publishConnected(false);
+  }
+
+  void ioLoop()
+  {
+    using Clock = std::chrono::steady_clock;
+    const auto tx_period =
+      std::chrono::microseconds(static_cast<int64_t>(1000000.0 / std::max(1.0, tx_rate_)));
+    const auto reconnect_period =
+      std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(reconnect_interval_sec_));
+    const int tx_stall_limit = std::max(20, static_cast<int>(tx_rate_));
+    const double min_pub_period_sec = (ros_pub_rate_ > 0.0) ? (1.0 / ros_pub_rate_) : 0.0;
+
     std::vector<uint8_t> acc;
     acc.reserve(4096);
+    std::vector<GimbalToVision> rx_frames;
+    rx_frames.reserve(32);
     uint8_t chunk[1024];
-    auto last_stat = std::chrono::steady_clock::now();
-    auto last_pub = std::chrono::steady_clock::time_point{};
-    const double min_pub_period_sec = (ros_pub_rate_ > 0.0) ? (1.0 / ros_pub_rate_) : 0.0;
+
+    auto last_stat = Clock::now();
+    auto last_pub = Clock::time_point{};
+    auto next_tx = Clock::now();
+    auto next_reconnect = Clock::time_point{};
+    bool ever_connected = false;
     bool has_prev_state = false;
-    uint8_t prev_mode = 0;
+    uint8_t prev_mode = 0U;
     uint8_t prev_lifter_pos = LIFTER_NO_CHANGE;
-    uint8_t prev_transformable = 0;
-    uint8_t prev_aligned = 0;
-    uint8_t prev_flags = 0;
+    uint8_t prev_transformable = 0U;
+    uint8_t prev_aligned = 0U;
+    uint8_t prev_flags = 0U;
     int frames_since = 0;
+    int logged_tx = 0;
+    int consecutive_tx_eagain = 0;
 
-    while (!quit_) {
-      const ssize_t n = ::read(fd_, chunk, sizeof(chunk));
-      if (n <= 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      } else {
-        acc.insert(acc.end(), chunk, chunk + n);
-      }
+    while (!quit_.load()) {
+      const auto loop_now = Clock::now();
 
-      std::size_t i = 0;
-      while (i + sizeof(GimbalToVision) <= acc.size()) {
-        if (acc[i] != 'S' || acc[i + 1] != 'P') {
-          ++i;
+      // 1. Ensure serial link is open (auto-connect at startup and auto-reconnect on drop).
+      if (fd_ < 0) {
+        if (loop_now >= next_reconnect) {
+          if (openSerial()) {
+            {
+              std::lock_guard<std::mutex> lk(mtx_);
+              cmd_.resetForReconnect(default_mode_);
+            }
+            acc.clear();
+            has_prev_state = false;
+            consecutive_tx_eagain = 0;
+            next_tx = Clock::now();
+            publishConnected(true);
+            RCLCPP_INFO(
+              get_logger(), "%s %s @ %d (frame %zu/%zu bytes)",
+              ever_connected ? "Reconnected" : "Opened",
+              port_.c_str(), baud_, sizeof(VisionToGimbal), sizeof(GimbalToVision));
+            ever_connected = true;
+          } else {
+            const int open_err = errno;
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 3000,
+              "Waiting for serial %s @ %d (%s); retrying every %.1fs",
+              port_.c_str(), baud_, std::strerror(open_err), reconnect_interval_sec_);
+            next_reconnect = loop_now + reconnect_period;
+          }
+        }
+
+        // Still publish 0 Hz RX stat while disconnected so health monitors detect link loss.
+        const double stat_dt = std::chrono::duration<double>(loop_now - last_stat).count();
+        if (stat_dt >= 1.0 && rclcpp::ok()) {
+          std_msgs::msg::Float32 m;
+          m.data = 0.0F;
+          pub_rate_->publish(m);
+          frames_since = 0;
+          last_stat = loop_now;
+        }
+        if (fd_ < 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
           continue;
         }
-        GimbalToVision frame;
-        std::memcpy(&frame, acc.data() + i, sizeof(frame));
-        if (checkRx(frame)) {
-          ++frames_since;
-          const auto now_tp = std::chrono::steady_clock::now();
-          const bool state_edge = !has_prev_state ||
-            frame.mode != prev_mode ||
-            frame.lifter_current_pos != prev_lifter_pos ||
-            frame.is_transformable != prev_transformable ||
-            frame.tunnel_yaw_aligned != prev_aligned ||
-            frame.flags != prev_flags;
-          const double since_pub = has_prev_state
-            ? std::chrono::duration<double>(now_tp - last_pub).count()
-            : 1e9;
-          if (state_edge || since_pub >= min_pub_period_sec) {
-            publishState(frame);
-            last_pub = now_tp;
-            has_prev_state = true;
-            prev_mode = frame.mode;
-            prev_lifter_pos = frame.lifter_current_pos;
-            prev_transformable = frame.is_transformable;
-            prev_aligned = frame.tunnel_yaw_aligned;
-            prev_flags = frame.flags;
-          }
-          i += sizeof(frame);
-        } else {
-          ++i;
-        }
-      }
-      if (i > 0) {
-        acc.erase(acc.begin(), acc.begin() + static_cast<long>(i));
-      }
-      if (acc.size() > 8192) {
-        acc.clear();
       }
 
-      const auto now = std::chrono::steady_clock::now();
-      const double dt = std::chrono::duration<double>(now - last_stat).count();
-      if (dt >= 1.0) {
+      // 2. Event-driven wait on serial RX up to the next TX deadline (capped at 20 ms for fast exit).
+      int wait_ms = 1;
+      const auto now_before_poll = Clock::now();
+      if (next_tx > now_before_poll) {
+        const auto rem_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(next_tx - now_before_poll).count();
+        wait_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 20));
+      } else {
+        wait_ms = 0;
+      }
+
+      pollfd pfd{};
+      pfd.fd = fd_;
+      pfd.events = POLLIN;
+      const int pret = ::poll(&pfd, 1, wait_ms);
+      if (pret < 0) {
+        if (errno != EINTR) {
+          handleDisconnect("poll failed", errno, acc, has_prev_state, consecutive_tx_eagain);
+          next_reconnect = Clock::now() + reconnect_period;
+          continue;
+        }
+      } else if (pret > 0) {
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+          handleDisconnect("USB hangup/error", 0, acc, has_prev_state, consecutive_tx_eagain);
+          next_reconnect = Clock::now() + reconnect_period;
+          continue;
+        }
+        if ((pfd.revents & POLLIN) != 0) {
+          bool disconnected = false;
+          for (int r = 0; r < 16; ++r) {
+            const ssize_t n = ::read(fd_, chunk, sizeof(chunk));
+            if (n > 0) {
+              acc.insert(acc.end(), chunk, chunk + n);
+            } else if (n == 0) {
+              if (r == 0) {
+                handleDisconnect("EOF (device detached)", 0, acc, has_prev_state, consecutive_tx_eagain);
+                next_reconnect = Clock::now() + reconnect_period;
+                disconnected = true;
+              }
+              break;
+            } else {
+              if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+              }
+              handleDisconnect("read error", errno, acc, has_prev_state, consecutive_tx_eagain);
+              next_reconnect = Clock::now() + reconnect_period;
+              disconnected = true;
+              break;
+            }
+          }
+          if (disconnected) {
+            continue;
+          }
+
+          rx_frames.clear();
+          const std::size_t parsed = extractValidRxFrames(acc, rx_frames);
+          if (parsed > 0U) {
+            frames_since += static_cast<int>(parsed);
+            const auto rx_now = Clock::now();
+            for (const auto & frame : rx_frames) {
+              const bool state_edge = !has_prev_state ||
+                frame.mode != prev_mode ||
+                frame.lifter_current_pos != prev_lifter_pos ||
+                frame.is_transformable != prev_transformable ||
+                frame.tunnel_yaw_aligned != prev_aligned ||
+                frame.flags != prev_flags;
+              const double since_pub = has_prev_state
+                ? std::chrono::duration<double>(rx_now - last_pub).count()
+                : 1e9;
+              if (state_edge || since_pub >= min_pub_period_sec) {
+                publishState(frame);
+                last_pub = rx_now;
+                has_prev_state = true;
+                prev_mode = frame.mode;
+                prev_lifter_pos = frame.lifter_current_pos;
+                prev_transformable = frame.is_transformable;
+                prev_aligned = frame.tunnel_yaw_aligned;
+                prev_flags = frame.flags;
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Scheduled TX at tx_rate_ Hz with cmd_vel + tunnel_align timeouts and NaN guards.
+      const auto tx_now = Clock::now();
+      if (fd_ >= 0 && tx_now >= next_tx) {
+        next_tx += tx_period;
+        if (next_tx < tx_now - tx_period) {
+          next_tx = tx_now + tx_period;
+        }
+
+        BridgeCommandState snap;
+        {
+          std::lock_guard<std::mutex> lk(mtx_);
+          snap = cmd_;
+          if (cmd_.has_cmd_vel) {
+            snap.cmd_vel_age_sec =
+              std::chrono::duration<double>(tx_now - last_cmd_vel_time_).count();
+          }
+          if (cmd_.has_align) {
+            snap.align_age_sec =
+              std::chrono::duration<double>(tx_now - last_align_time_).count();
+          }
+        }
+
+        const VisionToGimbal tx = buildSafeTxFrame(snap, safety_cfg_, tx_seq_++);
+        const ssize_t w = ::write(fd_, &tx, sizeof(tx));
+        if (w == static_cast<ssize_t>(sizeof(tx))) {
+          consecutive_tx_eagain = 0;
+          if (print_tx_ && logged_tx < 5) {
+            RCLCPP_INFO(
+              get_logger(),
+              "tx seq=%u mode=%u yaw=%.3f pitch=%.3f vx=%.3f vy=%.3f vw=%.3f "
+              "lifter=%u align=%u/%.1fdeg crc=0x%04X",
+              tx.cmd_seq, tx.mode, tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
+              tx.desire_lifter_pos, tx.tunnel_align_active,
+              tx.tunnel_align_angle_deg, tx.crc16);
+            ++logged_tx;
+          }
+        } else if (w < 0) {
+          const int werr = errno;
+          if (werr == EAGAIN || werr == EWOULDBLOCK) {
+            if (++consecutive_tx_eagain >= tx_stall_limit) {
+              handleDisconnect(
+                "TX stalled (EAGAIN)", werr, acc, has_prev_state, consecutive_tx_eagain);
+              next_reconnect = Clock::now() + reconnect_period;
+              continue;
+            }
+          } else if (werr != EINTR) {
+            handleDisconnect("write error", werr, acc, has_prev_state, consecutive_tx_eagain);
+            next_reconnect = Clock::now() + reconnect_period;
+            continue;
+          }
+        } else {
+          RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "serial write short: %zd/%zu", w, sizeof(tx));
+        }
+      }
+
+      // 4. 1 Hz RX rate report.
+      const auto stat_now = Clock::now();
+      const double stat_dt = std::chrono::duration<double>(stat_now - last_stat).count();
+      if (stat_dt >= 1.0 && rclcpp::ok()) {
         std_msgs::msg::Float32 m;
-        m.data = static_cast<float>(frames_since / dt);
+        m.data = static_cast<float>(frames_since / stat_dt);
         pub_rate_->publish(m);
         frames_since = 0;
-        last_stat = now;
+        last_stat = stat_now;
       }
+    }
+
+    // Leave a real C board in a safe stopped state (zero velocity, align off, lifter untouched).
+    if (fd_ >= 0) {
+      const VisionToGimbal stop_tx = buildSafeStopFrame(tx_seq_++);
+      if (::write(fd_, &stop_tx, sizeof(stop_tx)) < 0) {
+        // best effort on shutdown
+      }
+      closeSerial();
     }
   }
 
   void publishState(const GimbalToVision & f)
   {
+    if (!rclcpp::ok()) {
+      return;
+    }
     const auto stamp = now();
 
     sensor_msgs::msg::Imu imu;
@@ -257,7 +498,7 @@ private:
     lift.data.resize(4);
     lift.data[0] = static_cast<int32_t>(f.lifter_current_pos);
     lift.data[1] = static_cast<int32_t>(f.is_transformable);
-    lift.data[2] = static_cast<int32_t>(f.transform_state * 100.0F);
+    lift.data[2] = sanitizeTransformStateCenti(f.transform_state);
     lift.data[3] = static_cast<int32_t>(f.tunnel_yaw_aligned);
     pub_lifter_->publish(lift);
 
@@ -282,82 +523,23 @@ private:
     pub_mcu_flags_->publish(mcu_flags);
   }
 
-  void txLoop()
-  {
-    int logged = 0;
-    while (!quit_) {
-      VisionToGimbal tx;
-      {
-        std::lock_guard<std::mutex> lk(mtx_);
-        const bool cmd_vel_stale = has_cmd_vel_ && cmd_vel_timeout_sec_ > 0.0 &&
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - last_cmd_vel_time_).count() >
-            cmd_vel_timeout_sec_;
-        tx.mode = enable_ ? mode_ : 0;
-        tx.yaw = yaw_;
-        tx.pitch = pitch_;
-        tx.vx = cmd_vel_stale ? 0.0F : vx_;
-        tx.vy = cmd_vel_stale ? 0.0F : vy_;
-        tx.vw = cmd_vel_stale ? 0.0F : vw_;
-        tx.desire_lifter_pos = lifter_cmd_;
-        tx.tunnel_align_active = align_active_;
-        tx.tunnel_align_angle_deg = align_angle_deg_;
-        tx.cmd_seq = tx_seq_++;
-      }
-      finalizeTx(tx);
-      const ssize_t w = ::write(fd_, &tx, sizeof(tx));
-      if (w != static_cast<ssize_t>(sizeof(tx))) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                             "serial write short: %zd/%zu", w, sizeof(tx));
-      }
-      if (print_tx_ && logged < 5) {
-        RCLCPP_INFO(get_logger(),
-                    "tx seq=%u mode=%u yaw=%.3f pitch=%.3f vx=%.3f vy=%.3f vw=%.3f "
-                    "lifter=%u align=%u/%.1fdeg crc=0x%04X",
-                    tx.cmd_seq, tx.mode, tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
-                    tx.desire_lifter_pos, tx.tunnel_align_active,
-                    tx.tunnel_align_angle_deg, tx.crc16);
-        ++logged;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(period_ms_));
-    }
-    // leave a real board in a safe state
-    VisionToGimbal tx;
-    tx.mode = 0;
-    tx.desire_lifter_pos = LIFTER_NO_CHANGE;
-    tx.cmd_seq = tx_seq_++;
-    finalizeTx(tx);
-    if (::write(fd_, &tx, sizeof(tx)) < 0) {
-      // best effort on shutdown
-    }
-  }
-
   std::string port_;
   int baud_ = 115200;
   double tx_rate_ = 100.0;
   double ros_pub_rate_ = 100.0;
-  double cmd_vel_timeout_sec_ = 0.5;
-  int default_mode_ = 0;
+  double reconnect_interval_sec_ = 1.0;
+  TxSafetyConfig safety_cfg_{};
+  uint8_t default_mode_ = 0U;
   bool print_tx_ = false;
-  int period_ms_ = 10;
   int fd_ = -1;
+  uint8_t tx_seq_ = 0U;
   std::atomic<bool> quit_{false};
-  std::thread read_thread_;
-  std::thread tx_thread_;
+  std::thread io_thread_;
 
   std::mutex mtx_;
-  float vx_ = 0.0F;
-  float vy_ = 0.0F;
-  float vw_ = 0.0F;
-  bool has_cmd_vel_ = false;
+  BridgeCommandState cmd_{};
   std::chrono::steady_clock::time_point last_cmd_vel_time_{};
-  float yaw_ = 0.0F;
-  float pitch_ = 0.0F;
-  uint8_t mode_ = 0;
-  uint8_t lifter_cmd_ = LIFTER_NO_CHANGE;
-  uint8_t align_active_ = 0;
-  float align_angle_deg_ = 0.0F;
-  uint8_t tx_seq_ = 0;
-  bool enable_ = true;
+  std::chrono::steady_clock::time_point last_align_time_{};
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
   rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr sub_aim_;
@@ -366,6 +548,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_enable_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr pub_state_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_rate_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_connected_;
   rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr pub_lifter_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr pub_chassis_twist_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_gimbal_rel_yaw_;

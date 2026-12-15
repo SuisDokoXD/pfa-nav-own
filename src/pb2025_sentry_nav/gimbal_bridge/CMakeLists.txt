@@ -25,4 +25,10 @@ install(TARGETS gimbal_bridge_node
 install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_gimbal_bridge test/test_gimbal_bridge.cpp)
+  target_include_directories(test_gimbal_bridge PRIVATE include)
+endif()
+
 ament_package()

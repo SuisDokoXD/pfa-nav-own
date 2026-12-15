@@ -20,14 +20,18 @@ LOCAL_BAG_ROOT="${LOCAL_BAG_ROOT:-${HOME}/bags}"
 REMOTE_PID_FILE="/home/${ROBOT_USER}/.cache/pfa_bag_record.pid"
 REMOTE_CUR_FILE="/home/${ROBOT_USER}/.cache/pfa_bag_record.current"
 
-# Compact yet complete topic set: raw dual-Mid360 + hardware states for full offline replay,
-# plus key runtime telemetry for post-run tunnel/odom diagnosis.
+# Compact yet complete topic set: raw dual-Mid360 + full 91B C-board kinematics/states for
+# exact offline replay (including dynamic gimbal_rel_yaw & 4-bar lifter TF), plus runtime telemetry.
 RECORD_TOPICS=(
   /livox/lidar
   /livox/imu
   /livox/lidar/pointcloud
   /gimbal_state
   /lifter_state
+  /gimbal_rel_yaw
+  /lifter_joint_rad
+  /chassis_odom_twist
+  /mcu_feedback_flags
   /lifter_cmd
   /cmd_vel
   /cmd_spin
