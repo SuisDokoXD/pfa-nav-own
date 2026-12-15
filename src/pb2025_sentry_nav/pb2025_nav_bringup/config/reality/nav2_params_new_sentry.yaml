@@ -68,8 +68,8 @@ point_lio:
       satu_gyro: 35.0                                   # Mid-360 IMU gyro saturation (rad/s)
       acc_norm: 1.0                                     # Real Mid-360 IMU outputs acceleration in g (scaled by G_m_s2 / acc_norm -> m/s^2)
       lidar_meas_cov: 0.005                             # Matches real Mid-360 2cm range noise (stops EKF chasing laser speckle)
-      acc_cov_output: 15.0                              # Damps stationary velocity bounce while keeping agile acceleration tracking
-      gyr_cov_output: 25.0                              # Tracks fast spin cleanly without amplifying 9.4 Hz real gimbal vibration
+      acc_cov_output: 40.0                              # Tracks rapid lift/chassis shocks without lagging (vs 15.0) while staying calmer than sim 120.0
+      gyr_cov_output: 80.0                              # Prevents ~22 deg yaw lag during fast spin-stop / ENTRY_GATE alignment snaps (vs 25.0)
       b_acc_cov: 0.0001
       b_gyr_cov: 0.0001
       imu_meas_acc_cov: 0.1
@@ -241,6 +241,7 @@ small_gicp_relocalization:
     smoother_lag_sec: 5.0
     smoother_max_mean_error: 0.20                       # Reject false-yaw/Z-drifted local minima (err~0.24-0.48 vs true~0.012) so 30ms coarse recovery triggers cleanly
     smoother_init_max_trans_innovation_m: 1.80
+    smoother_max_yaw_innovation_deg: 35.0               # Accept high-confidence (inl~1.0, err<0.02) post-lift / fast-align yaw corrections immediately instead of 5-frame odom-only drift
     smoother_max_z_innovation_m: 1.50
     smoother_degenerate_trans_eig_ratio: 0.04
     # Optional real-robot MCU wheel-odom + gimbal_rel_yaw fusion (dormant automatically when topics absent)
