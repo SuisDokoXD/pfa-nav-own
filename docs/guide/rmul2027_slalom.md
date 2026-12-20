@@ -1,58 +1,68 @@
 # RMUL2027 6m × 1m 绕桩竞速配置说明（方案 A）
 
-本方案在 `rmul2027` 分支上以**完全隔离**的方式新增，**不修改**任何现有代码、默认 launch 文件或默认实车/仿真参数。
+本方案在 `rmul2027` 分支上以**完全隔离**的方式新增，**不修改**任何现有代码、默认 launch 文件或默认实车/仿真参数（仅在 `gz_world.yaml` 末尾追加 `rmul2027_slalom` 出生点）。
 
 ## 1. 隔离文件清单
-- 独立竞速参数：[nav2_params_new_sentry_slalom.yaml](../../src/pb2025_sentry_nav/pb2025_nav_bringup/config/reality/nav2_params_new_sentry_slalom.yaml)
-  - 仅 **`global_costmap`** 保留 `static_layer`，严格读取你在 `.pgm` 上画的 4 条虚拟隔断。
-  - **`local_costmap`** 通过 `static_layer.enabled: false` 禁用静态地图更新（保留插件占位仅用于预加载 ROS Humble 的 `liblayers.so`，避免改动 `pb_nav2_plugins`），只看实时激光点云（`intensity_voxel_layer`），确保 1.0 m 间距直道不会被两侧膨胀层重叠拖慢或左右推挤，同时真实标志物和真墙仍由雷达实时防撞。
-  - **`FollowPath.max_robot_pose_search_dist: 1.5`**：防止 180° 发卡弯处路径搜索跳到 1.0 m 外的平行回程直道。
-  - 保持所有 LiDAR、Point-LIO、`small_gicp_relocalization`、TF 与话题定义与默认实车配置一致。
-- 独立启动脚本：[launch_slalom_reality.sh](../../tools/dev/robot/launch_slalom_reality.sh)
-  - 默认关闭隧道模块（`use_tunnel_align:=False`），启用 `use_voxel_clearance:=True`、`slam:=False`、`use_rviz:=True`。
+- 实车竞速参数：[nav2_params_new_sentry_slalom.yaml](../../src/pb2025_sentry_nav/pb2025_nav_bringup/config/reality/nav2_params_new_sentry_slalom.yaml)
+- 仿真竞速参数：[config/simulation/nav2_params_new_sentry_slalom.yaml](../../src/pb2025_sentry_nav/pb2025_nav_bringup/config/simulation/nav2_params_new_sentry_slalom.yaml)
+- 实车启动脚本：[launch_slalom_reality.sh](../../tools/dev/robot/launch_slalom_reality.sh)
+- 1:1 Gazebo 仿真场地：[rmul2027_slalom_world.sdf](../../src/rmu_gazebo_simulator/rmu_gazebo_simulator/resource/worlds/rmul2027_slalom_world.sdf)
+- 仿真资产生成 & 自动评测：[gen_slalom_sim_assets.py](../../tools/dev/robot/gen_slalom_sim_assets.py)、[bench_slalom_sim.py](../../tools/dev/robot/bench_slalom_sim.py)、[run_slalom_sim_bench.sh](../../tools/dev/robot/run_slalom_sim_bench.sh)
 
-## 2. 2D 栅格地图 P 图规则（不影响重定位）
-`small_gicp_relocalization` 和 `point_lio` 只读取 3D `.pcd`，完全不看 2D `.pgm`，因此：
+关键隔离设计：
+- 仅 **`global_costmap`** 启用 `static_layer`，严格读取你在 `.pgm` 上画的 4 条虚拟隔断。
+- **`local_costmap`** 通过 `static_layer.enabled: false` 禁用静态地图更新（保留插件占位仅用于预加载 ROS Humble 的 `liblayers.so`，避免改动 `pb_nav2_plugins`），只看实时激光点云（`intensity_voxel_layer`），确保 1.0 m 间距直道不会被两侧膨胀层重叠拖慢，同时真实标志物和真墙仍由雷达实时防撞。
+- **`FollowPath.max_robot_pose_search_dist: 1.5`**：防止 180° 发卡弯处路径搜索跳到 1.0 m 外的平行回程直道。
 
-1. **保持 3D `.pcd` 原封不动**，也**不要改动 `.yaml` 的 `origin`、`resolution` 或裁剪 `.pgm` 尺寸**。
-2. 另存一份 `*_painted.pgm`（8-bit 灰度：黑 `0` = 障碍，白 `254` = 可通行，灰 `205` = 未知）和对应的 `*_painted.yaml`（只改 `image:` 字段指向新 `.pgm`）。
-3. 在 `.pgm` 上画 **4 条横向黑线**（建议 **2 像素 = 10 cm 宽**，防 8 邻域斜穿）：
-   - **隔断 1**：左边界 → 标志物 1（右下）中心（逼车绕标志物 1 **右侧**）
-   - **隔断 2**：标志物 2（中左）中心 → 右边界（逼车绕标志物 2 **左侧**）
-   - **隔断 3**：左边界 → 标志物 3（中右）中心（逼车绕标志物 3 **右侧**）
-   - **隔断 4**：标志物 4（左上）中心 → 右边界（逼车绕标志物 4 **左侧**直冲终点）
-4. 给 **4 个真实标志物** 外圈多扩 **5–10 cm** 黑色包络，防止发卡弯擦碰犯规。
+## 2. Gazebo 仿真调参结果（1:1 `6m × 1m` 四桩）
 
-## 3. 2 机器同步与启动命令
-在 **2 机器** 上切到 `rmul2027` 分支并编译 `pb2025_nav_bringup`：
+| 轮次 | `v_max` | `lat_accel / decel` | 圈速 | 路程 | 均速 / 极速 | P1 / P2 / P3 / P4 间隙 | 最小间隙 | 状态 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `iter1_base_2p8` | `2.8` | `2.2 / 3.0` | `19.20 s` | `38.76 m` | `2.02 / 2.78 m/s` | `0.130 / 0.084 / 0.061 / 0.074` | `0.061 m` | 四桩全绕 / 0撞停 |
+| `iter2_tuned_fast` | `3.4` | `2.8 / 4.0` | `16.26 s` | `39.75 m` | `2.44 / 3.41 m/s` | `0.097 / 0.054 / 0.062 / 0.087` | `0.054 m` | 四桩全绕 / 0撞停 |
+| **`iter3_fast_wide`（选用）** | **`3.8`** | **`3.1 / 4.5`** | **`15.68 s`** | **`40.51 m`** | **`2.58 / 3.80 m/s`** | **`0.159 / 0.121 / 0.112 / 0.103`** | **`0.103 m`** | **四桩全绕 / 0撞停** |
+| **`final_verified`（提交复测）** | **`3.8`** | **`3.1 / 4.5`** | **`15.96 s`** | **`40.59 m`** | **`2.54 / 3.79 m/s`** | **`0.137 / 0.115 / 0.102 / 0.129`** | **`0.102 m`** | **四桩全绕 / 0撞停** |
+| `iter4_peak` | `4.2` | `3.6 / 5.0` | `14.90 s` | `41.00 m` | `2.75 / 4.15 m/s` | `0.119 / 0.074 / 0.067 / 0.113` | `0.067 m` | 四桩全绕 / 0撞停（P2 外抛摆动） |
 
+最终同步到仿真与实车竞速 YAML 的核心调优项（`iter3_fast_wide`）：
+- `FollowPath`: `v_linear_max: 3.8`、`translation_kp: 6.0`、`profile_max_lat_accel: 3.1`、`profile_max_decel: 4.5`、`profile_horizon_m: 3.2`、`min_lookahead_dist: 0.28`、`max_lookahead_dist: 1.05`、`max_chord_deviation: 0.04`、`cte_kp: 3.0`、`max_cte_vel: 1.0`、`repulsion_cost_threshold: 160`、`repulsion_gain: 0.45`、`max_repulsion_vel: 0.40`
+- `velocity_smoother`: `max_velocity: [3.8, 3.8, 3.0]`、`max_accel/decel: ±7.5`
+- `local_costmap.inflation_layer`: `inflation_radius: 0.65`、`cost_scaling_factor: 3.5`
+- `global_costmap`: `robot_radius: 0.28`、`inflation_radius: 0.80`、`cost_scaling_factor: 3.0`
+- `planner_server.GridBased`: `cost_travel_multiplier: 5.0`、`cost_penalty: 4.0`、`smoother.w_smooth: 0.15`、`smoother.w_data: 0.40`
+
+### 复现 Gazebo 仿真（可弹窗观看）
+```bash
+# 自动生成仿真 PCD 与 P 图（首次运行需要）
+python3 tools/dev/robot/gen_slalom_sim_assets.py
+# 无头计时评测
+bash tools/dev/robot/run_slalom_sim_bench.sh --tag test_run
+# 可视化弹窗观看 Gazebo + RViz
+bash tools/dev/robot/run_slalom_sim_bench.sh --tag watch --gui --rviz
+```
+
+## 3. 2D 栅格地图 P 图规则（不影响重定位）
+`small_gicp_relocalization` 和 `point_lio` 只读取 3D `.pcd`，完全不看 2D `.pgm`：
+1. **保持 3D `.pcd` 原封不动**，不改 `.yaml` 的 `origin`、`resolution`，不裁剪 `.pgm` 尺寸。
+2. 另存 `*_painted.pgm`（黑 `0` = 障碍，白 `254` = 可通行，灰 `205` = 未知）与 `*_painted.yaml`。
+3. 画 **4 条横向黑线**（建议 **2 像素 = 10 cm 宽**）：
+   - 隔断 1：左边界 → 标志物 1（右下）中心（绕右）
+   - 隔断 2：标志物 2（中左）中心 → 右边界（绕左）
+   - 隔断 3：左边界 → 标志物 3（中右）中心（绕右）
+   - 隔断 4：标志物 4（左上）中心 → 右边界（绕左冲终点）
+4. 给 **4 个真实标志物** 外圈多扩 **5–10 cm** 黑色包络（与仿真 `PYLON_PAD_M = 0.08` 一致）。
+
+## 4. 2 机器同步与现场启动提醒
 ```bash
 git fetch origin
 git checkout rmul2027
 git pull origin rmul2027
 source /opt/ros/humble/setup.bash
 colcon build --packages-select pb2025_nav_bringup --symlink-install
-```
 
-启动竞速先验导航（假设原图叫 `slalom.pcd`，P 过的 2D 图叫 `slalom_painted.yaml`）：
-
-```bash
 bash tools/dev/robot/launch_slalom_reality.sh \
   --world slalom \
   --map src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/slalom_painted.yaml
 ```
-
-- 发一次 **`Nav2 Goal` 到终点框** 即可一次性规划并连续跑完 4 个 180° 发卡弯。
-- **务必关闭小陀螺**（保持全向底盘平移绕桩），避免侧向抓地力下降导致发卡弯外抛擦桩。
-- 若需离线回放排查：加 `--replay`（可选 `--no-rviz`）。
-
-## 4. 现场逐档提速顺序
-默认起始档为安全高配档，实测无擦桩后再**同步**上调 `FollowPath.v_linear_max`（及 `v_linear_min` 对称负值）与 `velocity_smoother.max_velocity`（及 `min_velocity`）：
-
-| 档位 | `v_linear_max` / `max_velocity` | `profile_max_lat_accel` | `profile_max_decel` | 说明 |
-|---|---:|---:|---:|---|
-| 1 档（默认） | `2.8 m/s` | `2.2` | `3.0` | 首跑摸底，确认发卡弯不外抛、不碰桩 |
-| 2 档 | `3.2 m/s` | `2.6` | `3.5` | 直道与弯心稳定后再升 |
-| 3 档 | `3.5 m/s` | `3.0` | `3.5` | 结合当前两轮机械状态谨慎实测 |
-
-- 切勿盲目增大 `max_chord_deviation`（保持 `0.06`）或 `min_lookahead_dist`（保持 `0.35`），否则发卡弯会内切擦桩。
+- **实车首跑安全提示**：仓库默认已同步仿真最优档 `3.8 m/s`；但考虑到当前实车有两个轮子机械状态偏弱，**现场首跑建议先把 `v_linear_max` 与 `velocity_smoother.max_velocity` 临时调回 `2.8 m/s`（`lat_accel=2.2, decel=3.0`）摸底**，确认不外抛、不擦桩后再逐档拉升到 `3.4 -> 3.8 m/s`。
+- 发一次 **`Nav2 Goal` 到终点框** 即可连续绕完 4 个发卡弯；**务必关闭小陀螺**。

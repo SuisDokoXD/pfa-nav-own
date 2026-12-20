@@ -152,3 +152,11 @@ robots:
       y_pose: "-0.08"
       z_pose: "0.23"
       yaw: "0.0"
+
+  rmul2027_slalom:
+    - name: "red_standard_robot1"
+      color: "red"
+      x_pose: "0.0"
+      y_pose: "0.0"
+      z_pose: "0.28"
+      yaw: "0.0"
