@@ -5,6 +5,7 @@
 ## 1. 隔离文件清单
 - 实车竞速参数：[nav2_params_new_sentry_slalom.yaml](../../src/pb2025_sentry_nav/pb2025_nav_bringup/config/reality/nav2_params_new_sentry_slalom.yaml)
 - 仿真竞速参数：[config/simulation/nav2_params_new_sentry_slalom.yaml](../../src/pb2025_sentry_nav/pb2025_nav_bringup/config/simulation/nav2_params_new_sentry_slalom.yaml)
+- 实车低延迟串口配置：[gimbal_bridge_slalom.yaml](../../src/pb2025_sentry_nav/gimbal_bridge/config/gimbal_bridge_slalom.yaml)
 - 实车启动脚本：[launch_slalom_reality.sh](../../tools/dev/robot/launch_slalom_reality.sh)
 - 1:1 Gazebo 仿真场地：[rmul2027_slalom_world.sdf](../../src/rmu_gazebo_simulator/rmu_gazebo_simulator/resource/worlds/rmul2027_slalom_world.sdf)
 - 仿真资产生成 & 自动评测：[gen_slalom_sim_assets.py](../../tools/dev/robot/gen_slalom_sim_assets.py)、[bench_slalom_sim.py](../../tools/dev/robot/bench_slalom_sim.py)、[run_slalom_sim_bench.sh](../../tools/dev/robot/run_slalom_sim_bench.sh)
@@ -56,13 +57,19 @@ bash tools/dev/robot/run_slalom_sim_bench.sh --tag watch --gui --rviz
    - 隔断 4：标志物 4（左上）中心 → 右边界（绕左冲终点）
 4. 给 **4 个真实标志物** 外圈多扩 **`>= 11 cm`** 黑色包络（与仿真 `PYLON_PAD_M = 0.11` 一致）。
 
-## 4. 2 机器同步与现场启动提醒
+## 4. 稳妥版上位机低延迟通讯配置（全部隔离在 `rmul2027`）
+- **`velocity_smoother.smoothing_frequency: 50 -> 200 Hz`**：保留软斜坡与防打滑保护（照顾两个磨损轮），异步排队延迟从 `~10.5 ms` 降到 `~3.0 ms`。
+- **`gimbal_bridge`（`gimbal_bridge_slalom.yaml`）**：启用 `tx_on_cmd_vel: true`（`eventfd` + `ppoll` 事件唤醒直发，`< 0.4 ms`）、`min_tx_interval_ms: 2.0`（硬限 500 Hz 防突发连发冲击 C 板接收缓冲）、`tx_rate_hz: 25.0`（40 ms 空闲心跳，5× 裕度低于电控 200 ms 超时且不与 50 Hz 指令撞上 2 ms 最小间隔）、`ros_pub_rate_hz: 200.0`（减半上行反馈延迟）；默认 [gimbal_bridge.yaml](../../src/pb2025_sentry_nav/gimbal_bridge/config/gimbal_bridge.yaml) 保持 `tx_on_cmd_vel: false` 不变，且 RX 突发多帧时改为优先发布最新一帧。
+- **`point_lio.odometry.fast_odom_rate_hz: 50 -> 100 Hz`**：基于 200 Hz IMU 前推位姿，平均位姿滞后从 `~10 ms` 降到 `~5 ms`。
+- **小陀螺相位提前量**：实车 `spin_latency_lead_sec` 由 `0.035 s` 回调至 `0.020 s`（若启用小陀螺需在台上复核）。
+
+## 5. 2 机器同步与现场启动提醒
 ```bash
 git fetch origin
 git checkout rmul2027
 git pull origin rmul2027
 source /opt/ros/humble/setup.bash
-colcon build --packages-select pb2025_nav_bringup --symlink-install
+colcon build --packages-select gimbal_bridge pb2025_nav_bringup --symlink-install
 
 bash tools/dev/robot/launch_slalom_reality.sh \
   --world slalom \

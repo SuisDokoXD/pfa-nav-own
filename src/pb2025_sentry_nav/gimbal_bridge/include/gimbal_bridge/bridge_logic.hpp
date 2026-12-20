@@ -85,6 +85,60 @@ struct TxSafetyConfig
   double tunnel_align_timeout_sec = 1.0;
 };
 
+struct EventTxConfig
+{
+  int64_t tx_period_us = 10000;
+  bool tx_on_cmd_vel = false;
+  int64_t min_tx_interval_us = 2000;
+};
+
+struct EventTxState
+{
+  int64_t last_tx_us = -1;
+  int64_t next_periodic_tx_us = 0;
+};
+
+inline bool shouldSendTxNow(
+  int64_t now_us, const EventTxState & st, const EventTxConfig & cfg, bool cmd_dirty)
+{
+  if (now_us >= st.next_periodic_tx_us) {
+    return true;
+  }
+  if (cfg.tx_on_cmd_vel && cmd_dirty) {
+    return st.last_tx_us < 0 ||
+           (now_us - st.last_tx_us) >= std::max<int64_t>(0, cfg.min_tx_interval_us);
+  }
+  return false;
+}
+
+inline void markTxSent(int64_t now_us, EventTxState & st, const EventTxConfig & cfg)
+{
+  const int64_t period_us = std::max<int64_t>(1000, cfg.tx_period_us);
+  st.last_tx_us = now_us;
+  if (cfg.tx_on_cmd_vel) {
+    st.next_periodic_tx_us = now_us + period_us;
+  } else {
+    st.next_periodic_tx_us += period_us;
+    if (st.next_periodic_tx_us < now_us - period_us) {
+      st.next_periodic_tx_us = now_us + period_us;
+    }
+  }
+}
+
+inline int64_t computeNextPollWaitUs(
+  int64_t now_us, const EventTxState & st, const EventTxConfig & cfg, bool cmd_dirty,
+  int64_t max_wait_us = 20000)
+{
+  int64_t target_us = st.next_periodic_tx_us;
+  if (cfg.tx_on_cmd_vel && cmd_dirty) {
+    const int64_t min_interval_us = std::max<int64_t>(0, cfg.min_tx_interval_us);
+    const int64_t event_ready_us =
+      (st.last_tx_us < 0) ? now_us : (st.last_tx_us + min_interval_us);
+    target_us = std::min(target_us, event_ready_us);
+  }
+  return std::clamp<int64_t>(target_us - now_us, 0, max_wait_us);
+}
+
 /// Build a CRC-finalized 52-byte VisionToGimbal frame with timeout & finiteness guards.
 inline VisionToGimbal buildSafeTxFrame(
   const BridgeCommandState & state, const TxSafetyConfig & cfg, uint8_t cmd_seq)

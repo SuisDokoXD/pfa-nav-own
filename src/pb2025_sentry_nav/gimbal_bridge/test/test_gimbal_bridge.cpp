@@ -16,7 +16,10 @@ using gimbal_bridge::BridgeCommandState;
 using gimbal_bridge::buildSafeStopFrame;
 using gimbal_bridge::buildSafeTxFrame;
 using gimbal_bridge::checkRx;
+using gimbal_bridge::computeNextPollWaitUs;
 using gimbal_bridge::crc16;
+using gimbal_bridge::EventTxConfig;
+using gimbal_bridge::EventTxState;
 using gimbal_bridge::extractValidRxFrames;
 using gimbal_bridge::finalizeTx;
 using gimbal_bridge::GimbalToVision;
@@ -26,8 +29,10 @@ using gimbal_bridge::LIFTER_NO_CHANGE;
 using gimbal_bridge::LIFTER_TOP;
 using gimbal_bridge::LifterFilterConfig;
 using gimbal_bridge::LifterTransformableFilter;
+using gimbal_bridge::markTxSent;
 using gimbal_bridge::sanitizeModeByte;
 using gimbal_bridge::sanitizeTransformStateCenti;
+using gimbal_bridge::shouldSendTxNow;
 using gimbal_bridge::TxSafetyConfig;
 using gimbal_bridge::VisionToGimbal;
 
@@ -316,6 +321,59 @@ TEST(GimbalBridgeTest, LifterFilterUnfreezesWhenStowedStationaryAndSupportsDisab
   filt.setConfig(raw_cfg);
   EXPECT_FALSE(filt.update(43.40, LIFTER_BOTTOM, false, 7.40F));
   EXPECT_TRUE(filt.update(43.41, LIFTER_BOTTOM, true, 7.40F));
+}
+
+TEST(GimbalBridgeTest, EventTxScheduleImmediateCoalesceAndHeartbeat)
+{
+  // Event-driven mode: 100 Hz idle keepalive (10 ms), 2 ms minimum inter-TX gap (<= 500 Hz).
+  EventTxConfig cfg;
+  cfg.tx_period_us = 10000;
+  cfg.tx_on_cmd_vel = true;
+  cfg.min_tx_interval_us = 2000;
+
+  EventTxState st;
+  st.last_tx_us = -1;
+  st.next_periodic_tx_us = 1010000;
+
+  // First dirty command sends immediately with zero poll wait.
+  EXPECT_TRUE(shouldSendTxNow(1000000, st, cfg, true));
+  EXPECT_EQ(computeNextPollWaitUs(1000000, st, cfg, true), 0);
+  markTxSent(1000000, st, cfg);
+  EXPECT_EQ(st.last_tx_us, 1000000);
+  EXPECT_EQ(st.next_periodic_tx_us, 1010000);
+
+  // Second dirty command 200 us later is coalesced for the remaining 1800 us.
+  EXPECT_FALSE(shouldSendTxNow(1000200, st, cfg, true));
+  EXPECT_EQ(computeNextPollWaitUs(1000200, st, cfg, true), 1800);
+
+  // At +2000 us it fires and pushes the idle keepalive deadline forward to now + 10000 us.
+  EXPECT_TRUE(shouldSendTxNow(1002000, st, cfg, true));
+  EXPECT_EQ(computeNextPollWaitUs(1002000, st, cfg, true), 0);
+  markTxSent(1002000, st, cfg);
+  EXPECT_EQ(st.last_tx_us, 1002000);
+  EXPECT_EQ(st.next_periodic_tx_us, 1012000);
+
+  // While idle (cmd_dirty=false), wait until keepalive deadline and fire at +10000 us.
+  EXPECT_FALSE(shouldSendTxNow(1005000, st, cfg, false));
+  EXPECT_EQ(computeNextPollWaitUs(1005000, st, cfg, false), 7000);
+  EXPECT_TRUE(shouldSendTxNow(1012000, st, cfg, false));
+  EXPECT_EQ(computeNextPollWaitUs(1012000, st, cfg, false), 0);
+
+  // Legacy fixed-rate mode ignores dirty commands before next_periodic_tx_us and keeps exact 10 ms cadence.
+  EventTxConfig legacy_cfg;
+  legacy_cfg.tx_period_us = 10000;
+  legacy_cfg.tx_on_cmd_vel = false;
+  legacy_cfg.min_tx_interval_us = 2000;
+
+  EventTxState legacy_st;
+  legacy_st.last_tx_us = -1;
+  legacy_st.next_periodic_tx_us = 2000000;
+
+  EXPECT_FALSE(shouldSendTxNow(1995000, legacy_st, legacy_cfg, true));
+  EXPECT_EQ(computeNextPollWaitUs(1995000, legacy_st, legacy_cfg, true), 5000);
+  EXPECT_TRUE(shouldSendTxNow(2000200, legacy_st, legacy_cfg, true));
+  markTxSent(2000200, legacy_st, legacy_cfg);
+  EXPECT_EQ(legacy_st.next_periodic_tx_us, 2010000);
 }
 
 }  // namespace

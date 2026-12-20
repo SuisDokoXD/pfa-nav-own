@@ -88,8 +88,8 @@ point_lio:
 
     odometry:
       publish_odometry_without_downsample: False
-      fast_odom_enable: True                            # 50 Hz IMU forward-propagated odom on aft_mapped_fast (eliminates 100ms TF lag)
-      fast_odom_rate_hz: 50.0
+      fast_odom_enable: True                            # 100 Hz IMU forward-propagated odom on aft_mapped_fast (from 200 Hz IMU)
+      fast_odom_rate_hz: 100.0
 
     publish:
       path_en: False                                    # False: close the path output
@@ -731,7 +731,7 @@ waypoint_follower:
 velocity_smoother:
   ros__parameters:
     use_sim_time: true
-    smoothing_frequency: 50.0
+    smoothing_frequency: 200.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
     max_velocity: [5.2, 5.2, 3.0]

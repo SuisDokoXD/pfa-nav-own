@@ -131,6 +131,7 @@ def generate_launch_description():
     tunnel_mask_yaml = LaunchConfiguration("tunnel_mask_yaml")
     use_gimbal_bridge = LaunchConfiguration("use_gimbal_bridge")
     gimbal_port = LaunchConfiguration("gimbal_port")
+    gimbal_params_file = LaunchConfiguration("gimbal_params_file")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
     enable_smoother = LaunchConfiguration("enable_smoother")
@@ -460,6 +461,12 @@ def generate_launch_description():
         description="Serial device path for gimbal_bridge.",
     )
 
+    declare_gimbal_params_file_cmd = DeclareLaunchArgument(
+        "gimbal_params_file",
+        default_value=os.path.join(gimbal_bridge_dir, "config", "gimbal_bridge.yaml"),
+        description="Parameter YAML file for gimbal_bridge.",
+    )
+
     # Create our own temporary YAML files that include substitutions
 
     configured_params = ParameterFile(
@@ -563,6 +570,7 @@ def generate_launch_description():
         ),
         condition=IfCondition(use_gimbal_bridge),
         launch_arguments={
+            "params_file": gimbal_params_file,
             "port": gimbal_port,
         }.items(),
     )
@@ -626,6 +634,7 @@ def generate_launch_description():
     ld.add_action(declare_tunnel_mask_yaml_cmd)
     ld.add_action(declare_use_gimbal_bridge_cmd)
     ld.add_action(declare_gimbal_port_cmd)
+    ld.add_action(declare_gimbal_params_file_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(OpaqueFunction(function=_check_navigation_inputs))

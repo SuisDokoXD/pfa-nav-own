@@ -84,6 +84,13 @@ if [[ ! -f "$PARAMS_FILE" ]]; then
   exit 1
 fi
 
+GIMBAL_PARAMS_FILE="$WORKSPACE/install/gimbal_bridge/share/gimbal_bridge/config/gimbal_bridge_slalom.yaml"
+if [[ ! -f "$GIMBAL_PARAMS_FILE" ]]; then
+  echo "ERROR: Slalom gimbal_bridge params file not found: $GIMBAL_PARAMS_FILE" >&2
+  echo "Rebuild first: colcon build --packages-select gimbal_bridge --symlink-install" >&2
+  exit 1
+fi
+
 MAP_DIR="$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality"
 PCD_DIR="$WORKSPACE/src/pb2025_sentry_nav/pb2025_nav_bringup/pcd/reality"
 MAP_FILE="${MAP_OVERRIDE:-$MAP_DIR/${WORLD}.yaml}"
@@ -99,6 +106,7 @@ fi
 
 echo "[slalom] world=$WORLD"
 echo "[slalom] params=$PARAMS_FILE"
+echo "[slalom] gimbal_params=$GIMBAL_PARAMS_FILE"
 echo "[slalom] map=$MAP_FILE"
 echo "[slalom] pcd=$PCD_FILE"
 echo "[slalom] replay=$REPLAY_MODE sim_time=$USE_SIM_TIME livox=$USE_LIVOX gimbal=$USE_GIMBAL($GIMBAL_PORT) rviz=$USE_RVIZ"
@@ -115,6 +123,7 @@ exec ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py \
   use_livox_driver:="$USE_LIVOX" \
   use_gimbal_bridge:="$USE_GIMBAL" \
   gimbal_port:="$GIMBAL_PORT" \
+  gimbal_params_file:="$GIMBAL_PARAMS_FILE" \
   use_voxel_clearance:=True \
   use_tunnel_align:=False \
   use_rviz:="$USE_RVIZ" \
