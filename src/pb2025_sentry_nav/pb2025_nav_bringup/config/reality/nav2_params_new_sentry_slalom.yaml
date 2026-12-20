@@ -1,0 +1,786 @@
+# RMUL2027 isolated 6m x 1m slalom racing profile (Scheme A).
+# - Painted 2D .pgm barriers are read ONLY by global_costmap (local_costmap drops static_layer so
+#   1.0 m parallel lanes never trigger inflation slowdown or soft repulsion on 6 m straights).
+# - Prior 3D .pcd is untouched; LiDAR, Point-LIO, small_gicp_relocalization, TF, and topics match
+#   nav2_params_new_sentry.yaml exactly.
+# - Step-up speed ladder on site: 2.8 -> 3.2 -> 3.5 m/s (keep FollowPath & velocity_smoother in sync).
+
+livox_ros_driver2:
+  ros__parameters:
+    # 4-AllMsg publishes BOTH livox/lidar (CustomMsg for Point-LIO) AND
+    # livox/lidar/pointcloud (PointCloud2 for voxel_clearance & tunnel_align_supervisor).
+    xfer_format: 4
+    # 0-All LiDARs share the same topic with hardware extrinsic fusion (dual Mid-360 -> livox_horizontal_link);
+    # our livox_ros_driver2 patch keeps livox/imu strictly single-sensor from lidar_configs[0] (horizontal Mid-360).
+    multi_topic: 0
+    data_src: 0                                         # 0-lidar, others-Invalid data src
+    publish_freq: 10.0                                  # 10 Hz matches Point-LIO lidar_time_inte=0.1 & sim Mid-360
+    output_data_type: 0
+    # 0x3F (63): strip Mid-360 spatial (0x03), intensity/dust (0x0C), and near-drag/self-reflection
+    # (0x30: tag=16/32) noise at the driver source while keeping bit 6 (tag=64) dark tunnel returns.
+    tag_filter_mask: 63
+    frame_id: livox_horizontal_link
+    user_config_path: $(find-pkg-share pb2025_nav_bringup)/config/reality/mid360_new_sentry_dual.json
+    cmdline_input_bd_code: livox0000000001
+    lvx_file_path: ""
+
+point_lio:
+  ros__parameters:
+    use_imu_as_input: False                             # Change to True to use IMU as input of Point-LIO
+    prop_at_freq_of_imu: True
+    check_satu: True
+    init_map_size: 10
+    point_filter_num: 4                                 # Real dual Mid-360 (~19k valid pts/fr) -> ~4.8k rays/fr
+    space_down_sample: True
+    filter_size_surf: 0.20                              # Real-time 20cm surface voxel (prevents single-core 100% saturation on mini-PC)
+    filter_size_map: 0.20                               # Real-time 20cm local iVox map density
+    ivox_nearby_type: 6                                 # 6-neighbor iVox lookup (3x faster than 18, zero backlog on real dual Mid-360)
+    runtime_pos_log_enable: False                       # Option: True
+
+    common:
+      lid_topic: "livox/lidar"
+      imu_topic: "livox/imu"
+      con_frame: False                                  # True: if you need to combine several LiDAR frames into one
+      con_frame_num: 1                                  # the number of frames combined
+      cut_frame: False                                  # True: if you need to cut one LiDAR frame into several subframes
+      cut_frame_time_interval: 0.05                     # should be integral fraction of 1 / LiDAR frequency
+      time_diff_lidar_to_imu: 0.0                       # Time offset between LiDAR and IMU calibrated by other algorithms
+      max_lidar_buffer_size: 2                          # Drop oldest pending LiDAR scans beyond 2 frames to prevent permanent stall backlog
+
+    prior_pcd:
+      enable: False
+      # NOTE: `prior_pcd_map_path` will be provided in the launch file
+      # prior_pcd_map_path: ""
+      init_pose: [ 0.0, 0.0, 0.0 ]
+
+    preprocess:
+      lidar_type: 1                                     # 1 for Livox Mid-360 CustomMsg
+      scan_line: 4
+      timestamp_unit: 3                                 # 3-nanosecond for Livox CustomMsg
+      blind: 0.45
+      # Shared gimbal_yaw-axis wheel/leg cylinder self-filter (handles BOTTOM extended omni-wheels
+      # seen by the rear-left 30-deg tilted Mid-360 at r=0.45..0.565 m from livox_horizontal_link).
+      # Live spin-pivot calibrated real chassis center in livox_horizontal_link frame (2026-12-14).
+      self_filter_cyl_radius: 0.365
+      self_filter_cyl_center_xy: [-0.1440, 0.1381]
+      self_filter_cyl_z_min: -0.190
+      self_filter_cyl_z_max: -0.030
+
+    mapping:
+      imu_en: True
+      extrinsic_est_en: False                           # for aggressive motion, set this variable False
+      imu_time_inte: 0.005                              # = 1 / 200 Hz Mid-360 IMU
+      lidar_time_inte: 0.1
+      satu_acc: 4.0                                     # Mid-360 IMU acceleration saturation (in g)
+      satu_gyro: 35.0                                   # Mid-360 IMU gyro saturation (rad/s)
+      acc_norm: 1.0                                     # Real Mid-360 IMU outputs acceleration in g (scaled by G_m_s2 / acc_norm -> m/s^2)
+      lidar_meas_cov: 0.005                             # Matches real Mid-360 2cm range noise (stops EKF chasing laser speckle)
+      acc_cov_output: 40.0                              # Tracks rapid lift/chassis shocks without lagging (vs 15.0) while staying calmer than sim 120.0
+      gyr_cov_output: 80.0                              # Prevents ~22 deg yaw lag during fast spin-stop / ENTRY_GATE alignment snaps (vs 25.0)
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      imu_meas_acc_cov: 0.1
+      imu_meas_omg_cov: 0.1
+      gyr_cov_input: 0.01
+      acc_cov_input: 0.1
+      plane_thr: 0.08                                   # Tighter planarity rejects ramp-crest / doorway crease planes
+      max_plane_search_dist: 1.0                        # Reject sparse neighbor planes spanning > 1.0 m across gaps
+      plane_huber_thresh: 0.0                           # Disabled: capping residual >8cm weakens floor arrest during rapid lift strokes
+      nhc_vz_sigma: 0.08                                # Body-frame NHC-Z: (R^T * v_world).z ~= 0 (exact on flat & 30-deg ramps)
+      nhc_vz_lift_sigma: 0.25                           # Relaxed during physical 4-bar lifter stroke (~0.125 m/s real vz)
+      nhc_max_body_vz: 0.35                             # Physical wheeled-chassis ceiling (0.45 during lift) stops Z free-fall
+      match_s: 81.0
+      ivox_grid_resolution: 0.5
+      # Horizontal upright livox_horizontal_link (0 deg tilt, Z-up): gravity = [0, 0, -9.81] m/s^2
+      gravity: [ 0.0, 0.0, -9.81 ]
+      gravity_init: [ 0.0, 0.0, -9.81 ]
+      # Official Livox Mid-360 internal IMU-to-LiDAR extrinsic
+      extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
+      extrinsic_R: [ 1.0, 0.0, 0.0,
+                     0.0, 1.0, 0.0,
+                     0.0, 0.0, 1.0 ]
+
+    odometry:
+      publish_odometry_without_downsample: False
+      fast_odom_enable: True                            # 50 Hz IMU forward-propagated odom on aft_mapped_fast (eliminates 100ms TF lag)
+      fast_odom_rate_hz: 50.0
+
+    publish:
+      path_en: False
+      scan_publish_en: True
+      scan_bodyframe_pub_en: False
+      tf_send_en: False
+
+    pcd_save:
+      pcd_save_en: False
+      interval: -1
+      max_saved_files: 20
+      voxel_leaf_size: 0.05                             # Online 5cm voxel dedup prevents 150-500MB raw PCD bloat during field SLAM
+      min_z: -1.5                                       # Strip spurious sub-floor reflections
+      max_z: 4.0                                        # Strip >4m stadium ceiling clutter while preserving arena walls/ramps/towers
+
+    dynamic_filter:
+      enable: True                                      # Layer 2: mapless 3D rolling free-space visibility dynamic robot filter
+      voxel_size_m: 0.20
+      min_rel_z_m: -0.18
+      max_rel_z_m: 0.85
+      ekf_skip_min_rel_z_m: -0.08                       # Protect low floor/ramp Z-constraining planes from EKF skip
+      ray_min_start_range_m: 0.85
+      ray_end_margin_m: 0.40
+      max_ray_range_m: 8.5
+      min_free_hits: 3
+      occ_guard_sec: 1.5
+      free_ttl_sec: 4.0
+      dynamic_hold_sec: 10.0
+      static_wall_lock_hits: 3
+      min_cluster_points: 2
+      max_cluster_xy_extent_m: 2.2
+      max_dynamic_ratio: 0.45
+      min_static_points: 80
+      lifter_state_topic: "lifter_state"
+      lift_settle_sec: 0.15
+      z_jump_reset_thresh_m: 0.12                       # Reset ever_free on abrupt non-lift vertical drift
+      z_jump_settle_frames: 5
+      max_tilt_deg: 6.0                                 # Pause free promotion & EKF skip on steep ramps
+      max_non_lift_vz_m_s: 0.60
+
+loam_interface:
+  ros__parameters:
+    use_sim_time: false
+    state_estimation_topic: "aft_mapped_to_init"
+    registered_scan_topic: "cloud_registered"
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    robot_base_frame: "gimbal_yaw"
+    lidar_frame: "livox_horizontal_link"
+
+sensor_scan_generation:
+  ros__parameters:
+    use_sim_time: false
+    lidar_frame: "livox_horizontal_link"
+    base_frame: "base_footprint"
+    robot_base_frame: "gimbal_yaw"
+    force_2d_mode: true  # Force z=0, roll=0, pitch=0 to prevent Z drift
+
+terrain_analysis:
+  ros__parameters:
+    scanVoxelSize: 0.05
+    decayTime: 0.5
+    noDecayDis: 0.0
+    clearingDis: 0.0
+    useSorting: True
+    quantileZ: 0.2
+    considerDrop: False
+    limitGroundLift: False
+    maxGroundLift: 0.3
+    clearDyObs: True
+    minDyObsDis: 0.3
+    minDyObsAngle: 0.0
+    minDyObsRelZ: -0.3
+    absDyObsRelZThre: 0.2
+    minDyObsVFOV: -28.0
+    maxDyObsVFOV: 33.0
+    minDyObsPointNum: 1
+    noDataObstacle: False
+    noDataBlockSkipNum: 0
+    minBlockPointNum: 10
+    vehicleHeight: 0.5
+    voxelPointUpdateThre: 100
+    voxelTimeUpdateThre: 1.0
+    minRelZ: -1.5
+    maxRelZ: 0.5
+    disRatioZ: 0.2
+
+terrain_analysis_ext:
+  ros__parameters:
+    scanVoxelSize: 0.1
+    decayTime: 0.2
+    noDecayDis: 0.0
+    clearingDis: 20.0
+    useSorting: true
+    quantileZ: 0.2
+    vehicleHeight: 1.0
+    voxelPointUpdateThre: 100
+    voxelTimeUpdateThre: 2.0
+    lowerBoundZ: -1.5
+    upperBoundZ: 0.35
+    disRatioZ: 0.1
+    checkTerrainConn: False
+    terrainUnderVehicle: -0.75
+    terrainConnThre: 0.5
+    ceilingFilteringThre: 2.0
+    localTerrainMapRadius: 4.0
+
+fake_vel_transform:
+  ros__parameters:
+    use_sim_time: false
+    odom_topic: "odometry"
+    robot_base_frame: "gimbal_yaw"
+    fake_robot_base_frame: "gimbal_yaw_fake"
+    input_cmd_vel_topic: "cmd_vel_nav2_result"
+    output_cmd_vel_topic: "cmd_vel"
+    cmd_spin_topic: "cmd_spin"
+    init_spin_speed: 3.14
+    spin_latency_lead_sec: 0.035                        # Real CAN + chassis actuator phase lead during continuous spin (tune on bench)
+    publish_cmd_vel_on_receive: True
+
+small_gicp_relocalization:
+  ros__parameters:
+    use_sim_time: false
+    num_threads: 4
+    num_neighbors: 20
+    max_iterations: 20
+    global_leaf_size: 0.1
+    registered_leaf_size: 0.10
+    global_map_min_z: -1.5
+    global_map_max_z: 3.8
+    source_min_rel_z: -1.2
+    source_max_rel_z: 3.0
+    register_rate_hz: 4.0
+    scan_window_sec: 0.50
+    max_accumulated_points: 28000
+    stationary_register_period_sec: 1.0
+    max_dist_sq: 1.0
+    warmup_max_dist_sq: 2.5
+    freeze_during_lift: True
+    lift_settle_sec: 0.15
+    use_isam2_smoother: True
+    smoother_lag_sec: 5.0
+    smoother_max_mean_error: 0.20                       # Reject false-yaw/Z-drifted local minima (err~0.24-0.48 vs true~0.012) so 30ms coarse recovery triggers cleanly
+    smoother_init_max_trans_innovation_m: 1.80
+    smoother_max_yaw_innovation_deg: 35.0               # Accept high-confidence (inl~1.0, err<0.02) post-lift / fast-align yaw corrections immediately instead of 5-frame odom-only drift
+    smoother_max_z_innovation_m: 1.50
+    smoother_degenerate_trans_eig_ratio: 0.04
+    # Optional real-robot MCU wheel-odom + gimbal_rel_yaw fusion (dormant automatically when topics absent)
+    smoother_wheel_odom_enable: True
+    smoother_wheel_xy_sigma: 0.03
+    smoother_wheel_slip_noise_ratio: 0.10
+    smoother_wheel_lio_mismatch_thresh_m: 0.30
+    smoother_wheel_lio_mismatch_inflate: 5.0
+    chassis_twist_topic: "chassis_odom_twist"
+    gimbal_rel_yaw_topic: "gimbal_rel_yaw"
+    scan_topic: "registered_scan_static"
+    # Layer 1: prior-map residual + cluster dynamic robot rejection (catches moving AND parked robots)
+    dynamic_filter_enable: True
+    dynamic_dist_thresh_m: 0.35
+    dynamic_min_rel_z_m: -0.35
+    dynamic_max_rel_z_m: 1.00
+    dynamic_cluster_cell_m: 0.20
+    dynamic_min_cluster_points: 3
+    dynamic_max_cluster_diameter_m: 2.5
+    dynamic_cluster_xy_margin_m: 0.15
+    dynamic_ground_protect_z_m: 0.12
+    dynamic_max_dynamic_ratio: 0.45
+    dynamic_min_static_points: 120
+    enable_coarse_relocalization: True
+    coarse_reloc_trigger_frames: 5
+    coarse_reloc_cooldown_sec: 3.0
+    coarse_reloc_min_gicp_inlier_ratio: 0.85
+    coarse_reloc_max_gicp_mean_error: 0.06
+    coarse_reloc_min_euclid_inlier_ratio: 0.85
+    coarse_reloc_max_euclid_mean_dist_m: 0.075
+    map_frame: "map"
+    odom_frame: "odom"
+    odom_topic: "lidar_odometry"
+    lifter_state_topic: "lifter_state"
+    base_frame: "base_footprint"
+    robot_base_frame: "gimbal_yaw"
+    lidar_frame: "livox_horizontal_link"
+    # Matches live spin-pivot calibrated base_footprint -> livox_horizontal_link in new_sentry_robot_reality.sdf.xmacro
+    old_lidar_pose: [0.1440, -0.1381, 0.1402, 0.0, 0.0, 0.0]
+    init_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   # [x, y, z, roll, pitch, yaw]
+
+prior_pcd_publisher:
+  ros__parameters:
+    lidar_frame: "livox_horizontal_link"
+    old_lidar_pose: [0.1440, -0.1381, 0.1402, 0.0, 0.0, 0.0]
+
+pointcloud_to_laserscan:
+  ros__parameters:
+    use_sim_time: false
+    transform_tolerance: 0.10
+    # Use world-stabilized gimbal_yaw (not spinning base_footprint) so chassis spin
+    # never causes timestamp-skew rotational smearing in slam_toolbox /map.
+    target_frame: gimbal_yaw
+    min_height: -1.5
+    max_height: 2.0
+    min_intensity: 0.1
+    max_intensity: 2.0
+    angle_min: -3.1415926
+    angle_max: 3.1415926
+    angle_increment: 0.00872665                 # M_PI/360.0 = 0.50 deg (matches 0.05m obstacle sub-cells)
+    scan_time: 0.05
+    # Matches voxel_clearance self_filter_half (0.30 m) in gimbal_yaw frame while staying strictly
+    # < 0.3975 m real tunnel half-width so near-body noise never burns into slam_toolbox /map.
+    range_min: 0.30
+    # Strictly < voxel_clearance.ext_radius (10.0 m) so use_inf never raytraces free space through
+    # real walls/buildings sitting in the 10-12 m truncation ring!
+    range_max: 9.5
+    use_inf: true
+
+slam_toolbox:
+  ros__parameters:
+    solver_plugin: solver_plugins::CeresSolver
+    ceres_linear_solver: SPARSE_NORMAL_CHOLESKY
+    ceres_preconditioner: SCHUR_JACOBI
+    ceres_trust_strategy: LEVENBERG_MARQUARDT
+    ceres_dogleg_type: TRADITIONAL_DOGLEG
+    ceres_loss_function: None
+
+    odom_frame: odom
+    map_frame: map
+    base_frame: gimbal_yaw
+    scan_topic: obstacle_scan
+    use_map_saver: true
+    mode: mapping
+
+    debug_logging: false
+    throttle_scans: 2
+    scan_queue_size: 1
+    transform_publish_period: 0.0
+    map_update_interval: 0.2
+    resolution: 0.05
+    min_laser_range: 0.3
+    max_laser_range: 9.5                        # Strictly < voxel_clearance.ext_radius (10m) to stop 10-12m wall erasure
+    min_pass_through: 3                         # Suppress 1-hit + 1-pass transient noise (H=1,P=1 -> pass=3 stays unknown)
+    occupancy_threshold: 0.25                   # Karto hitRatio=H/(2H+P)<=0.50 (strict >); 0.25 erases at P>=2H (-60% open-floor clutter, 97% wall cov)
+    minimum_time_interval: 0.15
+    transform_timeout: 0.2
+    tf_buffer_duration: 10.
+    stack_size_to_use: 40000000
+    enable_interactive_mode: true
+
+    use_scan_matching: false
+    use_scan_barycenter: true
+    minimum_travel_distance: 0.03
+    minimum_travel_heading: 0.1
+    scan_buffer_size: 10
+    scan_buffer_maximum_scan_distance: 10.0
+    link_match_minimum_response_fine: 0.1
+    link_scan_maximum_distance: 1.5
+    loop_search_maximum_distance: 3.0
+    do_loop_closing: false
+    loop_match_minimum_chain_size: 10
+    loop_match_maximum_variance_coarse: 3.0
+    loop_match_minimum_response_coarse: 0.35
+    loop_match_minimum_response_fine: 0.45
+
+    correlation_search_space_dimension: 0.5
+    correlation_search_space_resolution: 0.01
+    correlation_search_space_smear_deviation: 0.1
+
+    loop_search_space_dimension: 8.0
+    loop_search_space_resolution: 0.05
+    loop_search_space_smear_deviation: 0.03
+
+    distance_variance_penalty: 5.5
+    angle_variance_penalty: 5.0
+
+    fine_search_angle_offset: 0.00349
+    coarse_search_angle_offset: 0.349
+    coarse_angle_resolution: 0.0349
+    minimum_angle_penalty: 0.9
+    minimum_distance_penalty: 0.5
+    use_response_expansion: true
+
+bt_navigator:
+  ros__parameters:
+    use_sim_time: false
+    global_frame: map
+    robot_base_frame: gimbal_yaw_fake
+    odom_topic: odometry
+    bt_loop_duration: 20
+    default_server_timeout: 100
+    wait_for_service_timeout: 1000
+    default_nav_to_pose_bt_xml: $(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml
+    default_nav_through_poses_bt_xml: $(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_through_poses_w_replanning_and_recovery.xml
+    plugin_lib_names:
+      - nav2_compute_path_to_pose_action_bt_node
+      - nav2_compute_path_through_poses_action_bt_node
+      - nav2_smooth_path_action_bt_node
+      - nav2_follow_path_action_bt_node
+      - nav2_spin_action_bt_node
+      - nav2_wait_action_bt_node
+      - nav2_assisted_teleop_action_bt_node
+      - nav2_back_up_action_bt_node
+      - nav2_drive_on_heading_bt_node
+      - nav2_clear_costmap_service_bt_node
+      - nav2_is_stuck_condition_bt_node
+      - nav2_goal_reached_condition_bt_node
+      - nav2_goal_updated_condition_bt_node
+      - nav2_globally_updated_goal_condition_bt_node
+      - nav2_is_path_valid_condition_bt_node
+      - nav2_initial_pose_received_condition_bt_node
+      - nav2_reinitialize_global_localization_service_bt_node
+      - nav2_rate_controller_bt_node
+      - nav2_distance_controller_bt_node
+      - nav2_speed_controller_bt_node
+      - nav2_truncate_path_action_bt_node
+      - nav2_truncate_path_local_action_bt_node
+      - nav2_goal_updater_node_bt_node
+      - nav2_recovery_node_bt_node
+      - nav2_pipeline_sequence_bt_node
+      - nav2_round_robin_node_bt_node
+      - nav2_transform_available_condition_bt_node
+      - nav2_time_expired_condition_bt_node
+      - nav2_path_expiring_timer_condition
+      - nav2_distance_traveled_condition_bt_node
+      - nav2_single_trigger_bt_node
+      - nav2_goal_updated_controller_bt_node
+      - nav2_is_battery_low_condition_bt_node
+      - nav2_navigate_through_poses_action_bt_node
+      - nav2_navigate_to_pose_action_bt_node
+      - nav2_remove_passed_goals_action_bt_node
+      - nav2_planner_selector_bt_node
+      - nav2_controller_selector_bt_node
+      - nav2_goal_checker_selector_bt_node
+      - nav2_controller_cancel_bt_node
+      - nav2_path_longer_on_approach_bt_node
+      - nav2_wait_cancel_bt_node
+      - nav2_spin_cancel_bt_node
+      - nav2_back_up_cancel_bt_node
+      - nav2_assisted_teleop_cancel_bt_node
+      - nav2_drive_on_heading_cancel_bt_node
+      - nav2_is_battery_charging_condition_bt_node
+
+controller_server:
+  ros__parameters:
+    use_sim_time: false
+    odom_topic: odometry
+    controller_frequency: 30.0
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.001
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 1.0
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.5
+      movement_time_allowance: 15.0
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.22
+      yaw_goal_tolerance: 6.28
+    FollowPath:
+      plugin: "pb_omni_pid_pursuit_controller::OmniPidPursuitController"
+      translation_kp: 4.5
+      translation_ki: 0.1
+      translation_kd: 0.3
+      enable_rotation: false
+      rotation_kp: 3.0
+      rotation_ki: 0.1
+      rotation_kd: 0.3
+      transform_tolerance: 0.1
+      min_max_sum_error: 1.0
+      # Critical hairpin guard: keeps transformGlobalPlan from jumping across a 1.0 m parallel return lane.
+      max_robot_pose_search_dist: 1.5
+      lookahead_dist: 2.0
+      use_velocity_scaled_lookahead_dist: true
+      lookahead_time: 0.45
+      min_lookahead_dist: 0.35
+      max_lookahead_dist: 1.2
+      max_chord_deviation: 0.06
+      cte_kp: 2.2
+      max_cte_vel: 0.7
+      use_interpolation: false
+      use_rotate_to_heading: false
+      use_rotate_to_heading_treshold: 0.1
+      min_approach_linear_velocity: 0.6
+      approach_velocity_scaling_dist: 0.6
+      # Safe step-up ladder on site: 2.8 -> 3.2 -> 3.5 (sync with velocity_smoother).
+      v_linear_min: -2.8
+      v_linear_max: 2.8
+      v_angular_min: -3.0
+      v_angular_max: 3.0
+      curvature_min: 0.4
+      curvature_max: 0.7
+      reduction_ratio_at_high_curvature: 0.5
+      curvature_forward_dist: 0.7
+      curvature_backward_dist: 0.3
+      max_velocity_scaling_factor_rate: 0.9
+      enable_lookahead_velocity_profile: true
+      # Safe step-up ladder on site: lat_accel 2.2 -> 2.6 -> 3.0; decel 3.0 -> 3.5.
+      profile_max_lat_accel: 2.2
+      profile_max_decel: 3.0
+      profile_horizon_m: 2.8
+      enable_soft_costmap_repulsion: true
+      repulsion_sample_radius_m: 0.28
+      repulsion_cost_threshold: 200
+      repulsion_gain: 0.25
+      max_repulsion_vel: 0.20
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      use_sim_time: false
+      update_frequency: 10.0
+      publish_frequency: 1.0
+      global_frame: odom
+      robot_base_frame: gimbal_yaw_fake
+      transform_tolerance: 0.15
+      rolling_window: true
+      width: 6
+      height: 6
+      resolution: 0.05
+      robot_radius: 0.34
+      # Keep static_layer listed first solely to preload /opt/ros/humble/lib/liblayers.so (which
+      # defines nav2_costmap_2d::ObstacleLayer for pb_nav2_plugins IntensityVoxelLayer). Setting
+      # static_layer.enabled: false completely disables static /map barrier updates in local_costmap
+      # so 1.0 m virtual lanes never inflate/slow 6 m straights; real pylons stay sensed by LiDAR.
+      plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
+      intensity_voxel_layer:
+        plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
+        enabled: true
+        track_unknown_space: true
+        footprint_clearing_enabled: true
+        publish_voxel_map: false
+        combination_method: 1
+        mark_threshold: 0
+        origin_z: -1.50
+        unknown_threshold: 1
+        z_resolution: 2.00
+        z_voxels: 2
+        min_obstacle_height: -1.5
+        max_obstacle_height: 2.5
+        min_obstacle_intensity: 0.1
+        max_obstacle_intensity: 2.0
+        observation_sources: terrain_map
+        terrain_map:
+          data_type: PointCloud2
+          topic: <robot_namespace>/terrain_map
+          sensor_frame: livox_horizontal_link
+          min_obstacle_height: -1.5
+          max_obstacle_height: 2.5
+          obstacle_max_range: 5.0
+          obstacle_min_range: 0.2
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: false
+        map_subscribe_transient_local: True
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 4.5
+        inflation_radius: 0.55
+      always_send_full_costmap: False
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: false
+      update_frequency: 5.0
+      publish_frequency: 1.0
+      global_frame: map
+      robot_base_frame: gimbal_yaw_fake
+      transform_tolerance: 0.15
+      # 0.26 m keeps a clean ~0.38 m free centerline band inside 0.90 m lanes between 2-px barriers;
+      # symmetric 0.55 m inflation centers the SmacPlanner2D path cleanly down each straight.
+      robot_radius: 0.26
+      resolution: 0.05
+      track_unknown_space: true
+      plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
+      intensity_voxel_layer:
+        plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
+        enabled: true
+        track_unknown_space: true
+        footprint_clearing_enabled: true
+        publish_voxel_map: false
+        combination_method: 1
+        mark_threshold: 0
+        origin_z: -1.50
+        unknown_threshold: 1
+        z_resolution: 2.00
+        z_voxels: 2
+        min_obstacle_height: -1.5
+        max_obstacle_height: 2.5
+        min_obstacle_intensity: 0.1
+        max_obstacle_intensity: 2.0
+        clear_negative_intensity: true
+        observation_sources: terrain_map_ext blocked_tunnel_obstacles
+        terrain_map_ext:
+          data_type: PointCloud2
+          topic: <robot_namespace>/terrain_map_ext
+          sensor_frame: livox_horizontal_link
+          min_obstacle_height: -1.5
+          max_obstacle_height: 2.5
+          obstacle_max_range: 10.0
+          obstacle_min_range: 0.2
+        blocked_tunnel_obstacles:
+          data_type: PointCloud2
+          topic: <robot_namespace>/blocked_tunnel_obstacles
+          sensor_frame: ""
+          marking: True
+          clearing: False
+          min_obstacle_height: -1.5
+          max_obstacle_height: 2.5
+          obstacle_max_range: 35.0
+          obstacle_min_range: 0.0
+          observation_persistence: 1.0
+          expected_update_rate: 0.0
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 4.5
+        inflation_radius: 0.55
+      always_send_full_costmap: False
+
+map_server:
+  ros__parameters:
+    yaml_filename: ""
+
+map_saver:
+  ros__parameters:
+    use_sim_time: false
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True
+
+planner_server:
+  ros__parameters:
+    use_sim_time: false
+    expected_planner_frequency: 10.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      # Omnidirectional 4-wheel sentry -> 2D 8-connected Moore grid planner (matches sim new_sentry)
+      plugin: "nav2_smac_planner/SmacPlanner2D"
+      tolerance: 0.5
+      allow_unknown: true
+      downsample_costmap: false
+      downsampling_factor: 1
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 1.0
+      cost_travel_multiplier: 2.0
+      motion_model_for_search: "MOORE"
+      angle_quantization_bins: 64
+      analytic_expansion_ratio: 3.5
+      analytic_expansion_max_length: 1.0
+      minimum_turning_radius: 0.05
+      retrospective_penalty: 0.025
+      reverse_penalty: 1.0
+      change_penalty: 0.0
+      non_straight_penalty: 1.20
+      cost_penalty: 2.0
+      rotation_penalty: 5.0
+      lookup_table_size: 20.0
+      cache_obstacle_heuristic: False
+      allow_reverse_expansion: False
+      smooth_path: True
+      smoother:
+        max_iterations: 200
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-4
+        do_refinement: true
+
+smoother_server:
+  ros__parameters:
+    use_sim_time: false
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+      tolerance: 1.0e-10
+      max_its: 1000
+      do_refinement: True
+
+behavior_server:
+  ros__parameters:
+    use_sim_time: false
+    # ROS 2 Humble BehaviorServer reads costmap_topic & footprint_topic (not local/global_*_topic).
+    # Bind them to global_costmap so collision checks match global_frame: map & BackUpFreeSpace!
+    costmap_topic: global_costmap/costmap_raw
+    footprint_topic: global_costmap/published_footprint
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "assisted_teleop", "wait"]
+    spin:
+      plugin: "nav2_behaviors/Spin"
+    backup:
+      plugin: "pb_nav2_behaviors/BackUpFreeSpace"
+    drive_on_heading:
+      plugin: "nav2_behaviors/DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors/Wait"
+    assisted_teleop:
+      plugin: "nav2_behaviors/AssistedTeleop"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: gimbal_yaw_fake
+    transform_tolerance: 0.1
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 1.0
+    min_rotational_vel: 0.4
+    rotational_acc_lim: 3.2
+    service_name: "global_costmap/get_costmap"
+    max_radius: 2.0
+    visualize: false
+
+waypoint_follower:
+  ros__parameters:
+    use_sim_time: false
+    loop_rate: 20
+    stop_on_failure: false
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+      enabled: True
+      waypoint_pause_duration: 200
+
+velocity_smoother:
+  ros__parameters:
+    use_sim_time: false
+    smoothing_frequency: 30.0
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    max_velocity: [2.8, 2.8, 3.0]
+    min_velocity: [-2.8, -2.8, -3.0]
+    max_accel: [5.5, 5.5, 5.0]
+    max_decel: [-5.5, -5.5, -5.0]
+    odom_topic: "odometry"
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0
+
+pb_teleop_twist_joy_node:
+  ros__parameters:
+    use_sim_time: false
+    robot_base_frame: gimbal_yaw
+    control_mode: auto_control
+
+    require_enable_button: true
+    enable_button: 4
+    enable_turbo_button: 5
+
+    axis_chassis:
+      x: 1
+      y: 0
+      yaw: 6
+    scale_chassis:
+      x: 2.5
+      y: 2.5
+      yaw: 3.0
+    scale_chassis_turbo:
+      x: 4.0
+      y: 4.0
+      yaw: 6.0
+
+    axis_gimbal:
+      roll: -1
+      pitch: 4
+      yaw: 3
+    scale_gimbal:
+      roll: 0.0
+      pitch: -1.0
+      yaw: 2.5
+    scale_gimbal_turbo:
+      roll: 0.0
+      pitch: -1.5
+      yaw: 3.5
