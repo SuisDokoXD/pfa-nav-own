@@ -234,6 +234,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter(
     "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
   this->declare_parameter(
+    "coarse_reloc_min_euclid_inlier_ratio", coarse_reloc_params_.min_euclid_inlier_ratio);
+  this->declare_parameter(
+    "coarse_reloc_max_euclid_mean_dist_m", coarse_reloc_params_.max_euclid_mean_dist_m);
+  this->declare_parameter(
     "coarse_reloc_max_refined_xy_m", coarse_reloc_params_.max_refined_xy_from_seed_m);
 
   this->get_parameter("num_threads", num_threads_);
@@ -338,6 +342,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     "coarse_reloc_min_gicp_inlier_ratio", coarse_reloc_params_.min_gicp_inlier_ratio);
   this->get_parameter(
     "coarse_reloc_max_gicp_mean_error", coarse_reloc_params_.max_gicp_mean_error);
+  this->get_parameter(
+    "coarse_reloc_min_euclid_inlier_ratio", coarse_reloc_params_.min_euclid_inlier_ratio);
+  this->get_parameter(
+    "coarse_reloc_max_euclid_mean_dist_m", coarse_reloc_params_.max_euclid_mean_dist_m);
   this->get_parameter(
     "coarse_reloc_max_refined_xy_m", coarse_reloc_params_.max_refined_xy_from_seed_m);
 

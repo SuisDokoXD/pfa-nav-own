@@ -129,6 +129,24 @@ TEST(TunnelAssistWatchdogTest, OpenFieldIdleWithTightWallStillHoldsSpinZero)
   EXPECT_FALSE(act.release_to_open_field);
 }
 
+TEST(TunnelAssistWatchdogTest, OpenFieldIdleLoweredDoesNotForceRaiseTop)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::OPEN_FIELD;
+  in.lifter_valid = true;
+  in.lifter_pos = 1;  // Manually lowered while parked idle in OPEN_FIELD
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.spin_zone_blocked = false;
+  in.align_active = false;
+
+  const auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_FALSE(act.command_raise_top);
+  EXPECT_FALSE(act.hold_stop_spin);
+  EXPECT_FALSE(act.release_to_open_field);
+}
+
 TEST(TunnelAssistWatchdogTest, StateNamesAreHumanReadable)
 {
   EXPECT_STREQ(tunnelStateName(TunnelState::OPEN_FIELD), "OPEN_FIELD");
@@ -312,6 +330,117 @@ TEST(MidTraverseLiftTest, MidTraverseLowerClearsTopLatchAndPreventsRaiseWaitDead
   in.beam_entering = false;
   EXPECT_EQ(evaluateMidTraverseRaise(in, flags), MidTraverseRaiseAction::COMMAND_RAISE_TOP);
   EXPECT_TRUE(flags.commanded_top);
+}
+
+TEST(AxisRefinementTest, UnmaskedEntrySnapsOblique11DegPathTangentToBilateralWalls)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kDeg = kPi / 180.0;
+  tunnel_align::TunnelEstimate est;
+  est.valid = true;
+  est.corridor_width_m = 0.80;
+  est.bilateral_overlap_m = 0.70;
+  est.axis_heading_rad = -96.4 * kDeg;
+
+  // Regression (Crossing #4): oblique -85.8 deg tangent vs -96.4 deg real walls (-10.6 deg).
+  double locked = -85.8 * kDeg;
+  for (int i = 0; i < 12; ++i) {
+    EXPECT_TRUE(refineLockedTunnelAxis(locked, est, /*has_static_mask=*/false, /*in_traverse=*/false, false));
+  }
+  EXPECT_NEAR(tunnel_align::normalizeAngleRad(locked - est.axis_heading_rad) / kDeg, 0.0, 0.5);
+
+  // Larger than 20 deg outlier must be rejected at entry.
+  double outlier = -71.0 * kDeg;  // 25.4 deg away
+  EXPECT_FALSE(refineLockedTunnelAxis(outlier, est, false, false, false));
+  EXPECT_DOUBLE_EQ(outlier, -71.0 * kDeg);
+}
+
+TEST(AxisRefinementTest, StaticMaskPreservesStrict3Point5DegCapAndLocksDuringTraverse)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kDeg = kPi / 180.0;
+  tunnel_align::TunnelEstimate est;
+  est.valid = true;
+  est.corridor_width_m = 0.80;
+  est.bilateral_overlap_m = 0.80;
+  est.axis_heading_rad = 95.0 * kDeg;
+
+  double locked = 90.0 * kDeg;  // 5.0 deg off > 3.5 deg cap
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, /*has_static_mask=*/true, /*in_traverse=*/false, false));
+  EXPECT_DOUBLE_EQ(locked, 90.0 * kDeg);
+
+  // Even a tiny 1 deg delta stays locked during traverse when static mask is active.
+  est.axis_heading_rad = 91.0 * kDeg;
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, /*has_static_mask=*/true, /*in_traverse=*/true, false));
+  EXPECT_DOUBLE_EQ(locked, 90.0 * kDeg);
+}
+
+TEST(AxisRefinementTest, UnmaskedTraverseRefinesGentlyOnlyOnTightWallsBeforePastBeam)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kDeg = kPi / 180.0;
+  tunnel_align::TunnelEstimate est;
+  est.valid = true;
+  est.corridor_width_m = 0.82;
+  est.bilateral_overlap_m = 0.65;
+  est.axis_heading_rad = -15.0 * kDeg;
+
+  // Reject past_beam, wide open room (>0.98 m), poor overlap (<0.45 m), and >18 deg jump.
+  double locked = 0.0;
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, false, true, /*past_beam=*/true));
+  est.corridor_width_m = 1.05;
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, false, true, false));
+  est.corridor_width_m = 0.82;
+  est.bilateral_overlap_m = 0.30;
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, false, true, false));
+  est.bilateral_overlap_m = 0.65;
+  est.axis_heading_rad = -20.0 * kDeg;
+  EXPECT_FALSE(refineLockedTunnelAxis(locked, est, false, true, false));
+  EXPECT_DOUBLE_EQ(locked, 0.0);
+
+  // Accept tight walls within 18 deg, stepping by at most 1.5 deg/tick.
+  est.axis_heading_rad = -15.0 * kDeg;
+  EXPECT_TRUE(refineLockedTunnelAxis(locked, est, false, true, false));
+  EXPECT_NEAR(locked / kDeg, -1.5, 1e-6);  // clamped from 0.12 * (-15) = -1.8 deg
+  for (int i = 0; i < 40; ++i) {
+    EXPECT_TRUE(refineLockedTunnelAxis(locked, est, false, true, false));
+  }
+  EXPECT_NEAR(tunnel_align::normalizeAngleRad(locked - est.axis_heading_rad) / kDeg, 0.0, 0.5);
+}
+
+TEST(AxisRefinementTest, UnmaskedDoorwayCenterRefinesLaterallyOntoBilateralWalls)
+{
+  tunnel_align::TunnelEstimate est;
+  est.valid = true;
+  est.corridor_width_m = 0.80;
+  est.bilateral_overlap_m = 0.55;
+  est.lateral_offset_m = 0.10;  // robot at y=+0.10 is +0.10 m left of real centerline y=0.00
+
+  const tunnel_align::Point2D robot{0.0, 0.10};
+  tunnel_align::Point2D dw{1.0, 0.15};  // stale oblique trigger center
+
+  // Static mask must keep doorway_center untouched.
+  EXPECT_FALSE(refineUnmaskedDoorwayCenter(dw, robot, 0.0, est, /*has_static_mask=*/true));
+  EXPECT_DOUBLE_EQ(dw.y, 0.15);
+
+  // Wide corridor (>1.00 m) or >0.35 m shift must be rejected.
+  est.corridor_width_m = 1.05;
+  EXPECT_FALSE(refineUnmaskedDoorwayCenter(dw, robot, 0.0, est, false));
+  est.corridor_width_m = 0.80;
+  dw.y = 0.50;  // delta_lat = -0.50 m
+  EXPECT_FALSE(refineUnmaskedDoorwayCenter(dw, robot, 0.0, est, false));
+  EXPECT_DOUBLE_EQ(dw.y, 0.50);
+
+  // Valid unmasked update converges smoothly to (1.0, 0.00) without shifting x.
+  dw.y = 0.15;
+  EXPECT_TRUE(refineUnmaskedDoorwayCenter(dw, robot, 0.0, est, false));
+  EXPECT_NEAR(dw.x, 1.0, 1e-9);
+  EXPECT_NEAR(dw.y, 0.10, 1e-6);  // clamped to -0.05 m step (from 0.35 * -0.15 = -0.0525)
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_TRUE(refineUnmaskedDoorwayCenter(dw, robot, 0.0, est, false));
+  }
+  EXPECT_NEAR(dw.x, 1.0, 1e-9);
+  EXPECT_NEAR(dw.y, 0.00, 1e-3);
 }
 
 }  // namespace pb_omni_pid_pursuit_controller

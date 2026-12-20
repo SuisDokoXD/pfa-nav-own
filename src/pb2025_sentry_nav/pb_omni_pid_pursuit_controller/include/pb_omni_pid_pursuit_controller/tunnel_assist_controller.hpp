@@ -230,6 +230,31 @@ MidTraverseLowerAction evaluateMidTraverseLower(
 MidTraverseRaiseAction evaluateMidTraverseRaise(
   const MidTraverseLiftInputs & in, MidTraverseLiftFlags & flags);
 
+/// Refine `locked_axis_rad` toward a valid bilateral wall estimate `est`:
+/// - When `has_static_mask` is true: strictly caps entry refinement to 3.5 deg and disables
+///   in-traverse updates (preserving static-mask & sim invariants).
+/// - When unmasked at entry (`!in_traverse`): snaps oblique path tangents up to
+///   `max_unmasked_entry_shift_deg` (default 20 deg) with gain 0.35.
+/// - When unmasked during `CORRIDOR_TRAVERSE` (`in_traverse && !past_beam`): gently steps
+///   (gain 0.12, max 1.5 deg/tick) only on tight, well-overlapped walls (<=0.98 m, >=0.45 m)
+///   within 18 deg.
+bool refineLockedTunnelAxis(
+  double & locked_axis_rad,
+  const tunnel_align::TunnelEstimate & est,
+  bool has_static_mask,
+  bool in_traverse,
+  bool past_beam,
+  double max_unmasked_entry_shift_deg = 20.0);
+
+/// Refine `doorway_center_odom` laterally onto the bilateral wall centerline when unmasked
+/// (e.g. online SLAM) so an oblique initial trigger point never pulls ENTRY_GATE off-center.
+bool refineUnmaskedDoorwayCenter(
+  tunnel_align::Point2D & doorway_center_odom,
+  const tunnel_align::Point2D & robot_odom,
+  double locked_axis_rad,
+  const tunnel_align::TunnelEstimate & est,
+  bool has_static_mask);
+
 struct BlockedTunnelEntry
 {
   double x = 0.0;

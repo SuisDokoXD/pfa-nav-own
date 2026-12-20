@@ -65,8 +65,9 @@ WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
   const bool lowered = in.enable_lifter_control && in.lifter_valid && (in.lifter_pos != 0);
   const bool in_tunnel_state = (in.state != TunnelState::OPEN_FIELD);
 
-  if (!in_tunnel_state && !lowered && !in.align_active) {
-    // Normal open-field idle: nothing to guard unless squeezed into walls/beam externally.
+  if (!in_tunnel_state && !in.align_active) {
+    // Normal open-field idle: never spam forced TOP raises (lets bench/manual lowering stay put);
+    // only guard spin=0 if squeezed into walls/beam externally.
     if (in.overhead_low || in.spin_zone_blocked) {
       act.hold_stop_spin = true;
     }
@@ -270,6 +271,68 @@ MidTraverseRaiseAction evaluateMidTraverseRaise(
     return MidTraverseRaiseAction::HOLD_RAISE_WAIT;
   }
   return MidTraverseRaiseAction::NONE;
+}
+
+bool refineLockedTunnelAxis(
+  double & locked_axis_rad,
+  const tunnel_align::TunnelEstimate & est,
+  bool has_static_mask,
+  bool in_traverse,
+  bool past_beam,
+  double max_unmasked_entry_shift_deg)
+{
+  if (!est.valid) {
+    return false;
+  }
+  const double d_ang = tunnel_align::normalizeAngleRad(est.axis_heading_rad - locked_axis_rad);
+  const double abs_deg = std::abs(d_ang) * 180.0 / kPi;
+
+  if (in_traverse) {
+    if (has_static_mask || past_beam) {
+      return false;
+    }
+    if (est.corridor_width_m > 0.98 || est.bilateral_overlap_m < 0.45 || abs_deg > 18.0) {
+      return false;
+    }
+    constexpr double kMaxStepRad = 1.5 * kPi / 180.0;
+    const double step = std::clamp(0.12 * d_ang, -kMaxStepRad, kMaxStepRad);
+    locked_axis_rad = tunnel_align::normalizeAngleRad(locked_axis_rad + step);
+    return true;
+  }
+
+  const double max_shift_deg = has_static_mask ? 3.5 : max_unmasked_entry_shift_deg;
+  if (abs_deg <= max_shift_deg) {
+    locked_axis_rad = tunnel_align::normalizeAngleRad(locked_axis_rad + 0.35 * d_ang);
+    return true;
+  }
+  return false;
+}
+
+bool refineUnmaskedDoorwayCenter(
+  tunnel_align::Point2D & doorway_center_odom,
+  const tunnel_align::Point2D & robot_odom,
+  double locked_axis_rad,
+  const tunnel_align::TunnelEstimate & est,
+  bool has_static_mask)
+{
+  if (has_static_mask || !est.valid ||
+      est.corridor_width_m > 1.00 || est.bilateral_overlap_m < 0.35)
+  {
+    return false;
+  }
+  const double nx = -std::sin(locked_axis_rad);
+  const double ny = std::cos(locked_axis_rad);
+  const double dw_lat_from_robot =
+    (doorway_center_odom.x - robot_odom.x) * nx +
+    (doorway_center_odom.y - robot_odom.y) * ny;
+  const double delta_lat = -(est.lateral_offset_m + dw_lat_from_robot);
+  if (std::abs(delta_lat) > 0.35) {
+    return false;
+  }
+  const double step = std::clamp(0.35 * delta_lat, -0.05, 0.05);
+  doorway_center_odom.x += step * nx;
+  doorway_center_odom.y += step * ny;
+  return true;
 }
 
 void TunnelAssistController::loadParameters(
@@ -1357,16 +1420,13 @@ void TunnelAssistController::stepPreAlignApproachLocked(
   }
 
   // Refine axis gently from bilateral walls when seen (capped at 3.5 deg with static mask to
-  // reject oblique ramp-mouth bevels, matching eb37873!).
-  if (spin_chk.valid) {
-    const double max_shift_deg =
-      (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 3.5 : 8.0;
-    const double d_ang =
-      tunnel_align::normalizeAngleRad(spin_chk.axis_heading_rad - locked_axis_rad_);
-    if (std::abs(d_ang) * 180.0 / kPi <= max_shift_deg) {
-      locked_axis_rad_ = tunnel_align::normalizeAngleRad(locked_axis_rad_ + 0.35 * d_ang);
-    }
-  }
+  // reject oblique ramp-mouth bevels; allows up to 20 deg unmasked so oblique SLAM tangents snap).
+  const bool has_mask_anchor = perception_.usingStaticTunnelMask() && doorway_mask_centered_;
+  refineLockedTunnelAxis(
+    locked_axis_rad_, spin_chk, has_mask_anchor,
+    /*in_traverse=*/false, /*past_beam=*/false);
+  refineUnmaskedDoorwayCenter(
+    doorway_center_odom_, pose.pos, locked_axis_rad_, spin_chk, has_mask_anchor);
 
   // Always command stop-spin + chassis/gimbal alignment in parallel with omni approach!
   publishCmdSpin(0.0);
@@ -1538,16 +1598,13 @@ void TunnelAssistController::stepEntryGateLocked(
     return;
   }
 
-  // Refine axis gently from bilateral walls if visible (3.5 deg cap with mask)
-  if (est.valid) {
-    const double max_shift_deg =
-      (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 3.5 : 8.0;
-    const double d_ang =
-      tunnel_align::normalizeAngleRad(est.axis_heading_rad - locked_axis_rad_);
-    if (std::abs(d_ang) * 180.0 / kPi <= max_shift_deg) {
-      locked_axis_rad_ = tunnel_align::normalizeAngleRad(locked_axis_rad_ + 0.35 * d_ang);
-    }
-  }
+  // Refine axis gently from bilateral walls if visible (3.5 deg cap with mask, 20 deg unmasked)
+  const bool has_mask_anchor = perception_.usingStaticTunnelMask() && doorway_mask_centered_;
+  refineLockedTunnelAxis(
+    locked_axis_rad_, est, has_mask_anchor,
+    /*in_traverse=*/false, /*past_beam=*/false);
+  refineUnmaskedDoorwayCenter(
+    doorway_center_odom_, pose.pos, locked_axis_rad_, est, has_mask_anchor);
 
   publishCmdSpin(0.0);
   publishTunnelAxis(locked_axis_rad_);
@@ -1714,8 +1771,8 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   TunnelStepOutput & out)
 {
   const LifterSnapshot lifter = perception_.getLifterSnapshot();
-  const double c_ax = std::cos(locked_axis_rad_);
-  const double s_ax = std::sin(locked_axis_rad_);
+  double c_ax = std::cos(locked_axis_rad_);
+  double s_ax = std::sin(locked_axis_rad_);
 
   // Always maintain stop-spin + locked alignment while traversing!
   publishCmdSpin(0.0);
@@ -1771,6 +1828,19 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   }
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, trav_est);
+
+  // In unmasked mode (e.g. online SLAM), gently track tight bilateral walls before PAST_BEAM
+  // so initial oblique tangents never stay frozen into a wall-grazing heading.
+  if (refineLockedTunnelAxis(
+        locked_axis_rad_, est,
+        perception_.usingStaticTunnelMask() && doorway_mask_centered_,
+        /*in_traverse=*/true, /*past_beam=*/(beam_phase_ == BeamPhase::PAST_BEAM)))
+  {
+    c_ax = std::cos(locked_axis_rad_);
+    s_ax = std::sin(locked_axis_rad_);
+    publishTunnelAxis(locked_axis_rad_);
+    publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
+  }
 
   // Single-wall exit clearance check (prevents spinning near a retaining wall on asymmetric exits)
   const auto single_wall_exit =

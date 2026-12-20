@@ -53,9 +53,11 @@ voxel_clearance:
     max_rel_z: 2.5
     dis_ratio_z: 0.5
 
-    # Self-filter box centered on base_footprint (0.34 m clears 0.625 m dongbu legs while < 0.3975 m real tunnel half-width)
-    self_filter_half_x: 0.34
-    self_filter_half_y: 0.34
+    # Self-filter box centered on base_footprint (0.30 m clears upper gimbal/lifter body <=0.22 m
+    # verified on real bags, leaving ~9.75 cm margin to 0.795 m tunnel walls; spinning legs
+    # z<=0.113 m stay filtered by the r<=0.38 m low skirt tier).
+    self_filter_half_x: 0.30
+    self_filter_half_y: 0.30
     self_filter_min_z: -0.15
     self_filter_max_z_margin: 0.20
     # Per-sensor 3D optical dome blind-zone sphere (0.16 m rejects Mid-360 glass-dome / dust

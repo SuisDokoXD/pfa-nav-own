@@ -214,5 +214,38 @@ TEST(CoarseRelocalizerTest, RejectsInsufficientPointsCleanly)
   EXPECT_FALSE(res.accepted());
 }
 
+TEST(CoarseRelocalizerTest, StrictRealityThresholdsAcceptTruePoseAndRejectCorrupted)
+{
+  auto target = buildAsymmetricArenaMap();
+  auto target_tree =
+    std::make_shared<small_gicp::KdTree<pcl::PointCloud<pcl::PointCovariance>>>(
+      target, small_gicp::KdTreeBuilderOMP(4));
+
+  Eigen::Isometry3d T_true = Eigen::Isometry3d::Identity();
+  T_true.translation() << 0.4, 0.2, 0.0;
+  T_true.linear() = Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  auto scan = extractBodyScan(*target, T_true, 5.5);
+
+  Eigen::Isometry3d T_kidnap = T_true;
+  T_kidnap.translation().x() += 1.2;
+  T_kidnap.linear() =
+    Eigen::AngleAxisd(95.0 * kPi / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+    T_true.linear();
+
+  CoarseRelocalizerParams strict;
+  strict.num_threads = 4;
+  strict.min_gicp_inlier_ratio = 0.85;
+  strict.max_gicp_mean_error = 0.06;
+  strict.min_euclid_inlier_ratio = 0.85;
+  strict.max_euclid_mean_dist_m = 0.075;
+  CoarseRelocalizer reloc(strict);
+  const auto res = reloc.relocalize(*target, *target_tree, *scan, T_kidnap);
+  EXPECT_EQ(res.status, CoarseRelocStatus::ACCEPTED)
+    << "status=" << coarseRelocStatusToString(res.status)
+    << " gicp_inl=" << res.gicp_inlier_ratio << " gicp_err=" << res.gicp_mean_error
+    << " euc_inl=" << res.euclid_inlier_ratio << " euc_dist=" << res.euclid_mean_dist_m;
+  EXPECT_LT((res.T_map_body.translation() - T_true.translation()).norm(), 0.05);
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization
