@@ -432,7 +432,7 @@ controller_server:
   ros__parameters:
     use_sim_time: true
     odom_topic: odometry
-    controller_frequency: 20.0
+    controller_frequency: 50.0
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
@@ -447,13 +447,13 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.22
+      xy_goal_tolerance: 0.30
       yaw_goal_tolerance: 6.28
     FollowPath:
       plugin: "pb_omni_pid_pursuit_controller::OmniPidPursuitController"
-      translation_kp: 6.0
-      translation_ki: 0.1
-      translation_kd: 0.3
+      translation_kp: 12.0
+      translation_ki: 0.0
+      translation_kd: 0.0
       enable_rotation: false
       rotation_kp: 3.0
       rotation_ki: 0.1
@@ -461,46 +461,49 @@ controller_server:
       transform_tolerance: 0.1
       min_max_sum_error: 1.0
       # Critical hairpin guard: keeps transformGlobalPlan from jumping across a 1.0 m parallel return lane.
-      max_robot_pose_search_dist: 1.5
+      max_robot_pose_search_dist: 1.2
       lookahead_dist: 2.0
       use_velocity_scaled_lookahead_dist: true
-      lookahead_time: 0.38
-      min_lookahead_dist: 0.28
-      max_lookahead_dist: 1.05
-      max_chord_deviation: 0.04
-      cte_kp: 3.0
-      max_cte_vel: 1.0
-      use_interpolation: false
+      lookahead_time: 0.28
+      min_lookahead_dist: 0.30
+      max_lookahead_dist: 1.25
+      lookahead_dist_filter_alpha: 0.8
+      max_lookahead_dist_rate: 6.0
+      max_chord_deviation: 0.045
+      cte_kp: 4.5
+      max_cte_vel: 1.6
+      collision_check_dist: 0.50
+      use_interpolation: true
       use_rotate_to_heading: false
       use_rotate_to_heading_treshold: 0.1
-      min_approach_linear_velocity: 0.6
-      approach_velocity_scaling_dist: 0.6
-      v_linear_min: -3.8
-      v_linear_max: 3.8
+      min_approach_linear_velocity: 1.8
+      approach_velocity_scaling_dist: 0.28
+      v_linear_min: -5.2
+      v_linear_max: 5.2
       v_angular_min: -3.0
       v_angular_max: 3.0
-      curvature_min: 0.4                                # 低曲率阈值，低于此值不减速。
+      curvature_min: 0.65                               # 低曲率阈值，低于此值不减速。
       curvature_max: 0.7                                # 高曲率阈值，高于此值大幅减速。
       reduction_ratio_at_high_curvature: 0.5            # 高曲率时的速度降低比例。 0.5 (即减速 50%)
-      curvature_forward_dist: 0.7                       # 前向距离，用于曲率计算
-      curvature_backward_dist: 0.3                      # 后向距离，用于曲率计算
+      curvature_forward_dist: 0.35                      # 前向距离，用于曲率计算
+      curvature_backward_dist: 0.25                     # 后向距离，用于曲率计算
       max_velocity_scaling_factor_rate: 0.9             # 速度缩放因子的最大变化率
       enable_lookahead_velocity_profile: true           # 前瞻曲率后向积分减速包络
-      profile_max_lat_accel: 3.1                        # 弯道最大横向加速度约束 (m/s^2)
-      profile_max_decel: 4.5                            # 入弯前瞻最大减速度 (m/s^2)
-      profile_horizon_m: 3.2                            # 曲率前瞻窗口长度 (m)
+      profile_max_lat_accel: 4.8                        # 弯道最大横向加速度约束 (m/s^2)
+      profile_max_decel: 4.3                            # 入弯前瞻最大减速度 (m/s^2)
+      profile_horizon_m: 4.2                            # 曲率前瞻窗口长度 (m)
       enable_soft_costmap_repulsion: true               # 开阔地势场微调避让（过洞期间严格禁用）
       repulsion_sample_radius_m: 0.28                   # 局部代价图 8 向采样半径 (m)
-      repulsion_cost_threshold: 160                     # 触发软排斥的膨胀代价值阈值
-      repulsion_gain: 0.45                              # 势场排斥速度增益
-      max_repulsion_vel: 0.40                           # 软排斥速度上限 (m/s)
+      repulsion_cost_threshold: 205                     # 触发软排斥的膨胀代价值阈值
+      repulsion_gain: 0.20                              # 势场排斥速度增益
+      max_repulsion_vel: 0.15                           # 软排斥速度上限 (m/s)
 
 
 local_costmap:
   local_costmap:
     ros__parameters:
       use_sim_time: true
-      update_frequency: 10.0
+      update_frequency: 20.0
       publish_frequency: 1.0
       global_frame: odom
       robot_base_frame: gimbal_yaw_fake
@@ -546,8 +549,8 @@ local_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.5
-        inflation_radius: 0.65
+        cost_scaling_factor: 5.0
+        inflation_radius: 0.50
       always_send_full_costmap: False
 
 global_costmap:
@@ -559,8 +562,8 @@ global_costmap:
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
       transform_tolerance: 0.15
-      # Gazebo-tuned clearance: 0.28 m radius + 0.80 m inflation pushes plan >=10.3 cm clear of all 4 pylons.
-      robot_radius: 0.28
+      # Gazebo-tuned turbo profile (iter8_refine): pair with PYLON_PAD_M=0.11 m in painted 2D map.
+      robot_radius: 0.26
       resolution: 0.05
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
@@ -608,8 +611,8 @@ global_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
-        inflation_radius: 0.80
+        cost_scaling_factor: 5.0
+        inflation_radius: 0.50
       always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.
@@ -645,7 +648,7 @@ planner_server:
       max_iterations: 1000000             # 搜索的最大总迭代次数（28x15m 跨场路径不得提前截断；由 max_planning_time 封顶耗时）
       max_on_approach_iterations: 1000    # 一旦在容差范围内，尝试到达目标的最大迭代次数
       max_planning_time: 1.0              # 规划、平滑和上采样的最大时间（秒）。将根据规划后的剩余时间缩放最大平滑和上采样时间。
-      cost_travel_multiplier: 5.0         # For 2D: 应用于搜索的代价乘数，以避开高代价区域。较大的值将更精确地放置在通道的中心（如果存在非“FREE”代价势场），但计算时间稍长。为了优化速度，1.0是合理的值。合理的折衷值是2.0。0.0的值有效地禁用避开障碍物的功能，像一个简单的二进制搜索A*。
+      cost_travel_multiplier: 2.2         # For 2D: 应用于搜索的代价乘数，以避开高代价区域。较大的值将更精确地放置在通道的中心（如果存在非“FREE”代价势场），但计算时间稍长。为了优化速度，1.0是合理的值。合理的折衷值是2.0。0.0的值有效地禁用避开障碍物的功能，像一个简单的二进制搜索A*。
       motion_model_for_search: "MOORE"    # 8-connected grid search for an omnidirectional base
       angle_quantization_bins: 64         # For Hybrid nodes: 搜索的角度桶数，对于2D节点必须为1（无角度搜索）
       analytic_expansion_ratio: 3.5       # For Hybrid/Lattice nodes: 在搜索过程中尝试解析扩展的比例，用于最终接近。
@@ -655,16 +658,16 @@ planner_server:
       reverse_penalty: 1.0                # For Reeds-Shepp model: 应用于倒车的惩罚，必须 >= 1
       change_penalty: 0.0                 # For Hybrid nodes: 应用于改变方向的惩罚，必须 >= 0
       non_straight_penalty: 1.20          # For Hybrid nodes: 应用于非直线运动的惩罚，必须 >= 1
-      cost_penalty: 4.0                   # For Hybrid nodes: 在将更高代价区域添加到障碍物地图动态规划距离扩展启发式时应用的惩罚。这将驱动机器人更靠近通道的中心。1.3 - 3.5 之间的值是合理的。
+      cost_penalty: 2.0                   # For Hybrid nodes: 在将更高代价区域添加到障碍物地图动态规划距离扩展启发式时应用的惩罚。这将驱动机器人更靠近通道的中心。1.3 - 3.5 之间的值是合理的。
       rotation_penalty: 5.0               # For Lattice node: 仅在使用包含原地旋转原语的最小控制集时应用于纯原地旋转命令的惩罚。除非严格必要用于避开障碍物，否则应始终设置足够高的权重，以避免此操作，否则可能会在路径中频繁出现不连续的情况，要求机器人原地旋转以节省路径距离。
       lookup_table_size: 20.0             # For Hybrid nodes: 缓存的dubin/reeds-sheep距离窗口的大小，单位：米。
       cache_obstacle_heuristic: False     # SLAM resizes/updates the global costmap; do not reuse a stale heuristic
       allow_reverse_expansion: False      # For Lattice node: 是否在前向原语或反向扩展状态格子图中扩展，将使每一步的分支因子加倍。
       smooth_path: True                   # For Lattice/Hybrid nodes: 是否平滑路径，对于2D节点始终为 true。
       smoother:
-        max_iterations: 200
-        w_smooth: 0.15
-        w_data: 0.40
+        max_iterations: 400
+        w_smooth: 0.35
+        w_data: 0.20
         tolerance: 1.0e-4
         do_refinement: true
 
@@ -728,13 +731,13 @@ waypoint_follower:
 velocity_smoother:
   ros__parameters:
     use_sim_time: true
-    smoothing_frequency: 30.0
+    smoothing_frequency: 50.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [3.8, 3.8, 3.0]
-    min_velocity: [-3.8, -3.8, -3.0]
-    max_accel: [7.5, 7.5, 5.0]
-    max_decel: [-7.5, -7.5, -5.0]
+    max_velocity: [5.2, 5.2, 3.0]
+    min_velocity: [-5.2, -5.2, -3.0]
+    max_accel: [12.0, 12.0, 6.0]
+    max_decel: [-12.0, -12.0, -6.0]
     odom_topic: "odometry"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

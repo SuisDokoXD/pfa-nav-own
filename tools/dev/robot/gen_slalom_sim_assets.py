@@ -43,7 +43,7 @@ PYLONS = [
 ]
 PYLON_HALF_SIDE = 0.11  # 0.22 m box rotated 45 deg
 PYLON_HEIGHT = 0.80
-PYLON_PAD_M = 0.08      # painted safety margin around each physical pylon
+PYLON_PAD_M = 0.11      # painted safety margin around each physical pylon
 
 # 2D map raster params
 RES = 0.05
