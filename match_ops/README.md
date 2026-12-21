@@ -1,7 +1,8 @@
 # 比赛现场按阶段操作总表（`new_sentry_robot`）
 
-> 赛场不用再在 `auto_nav/`、`autostart_*`、`tools/` 里翻脚本——**只按本目录下 `01 → 02 → 03 → 04` 顺序照敲即可**。
-> 所有脚本均支持 `--dry-run`（只打印命令和自检，不启动）与 `--help`。
+> **不想翻目录？直接用仓库根目录的一键白盒总入口：[`./start_nav.sh`](../start_nav.sh)**（支持交互菜单、`status` 查看所有模式与 YAML 对照、`stop` 一键清理）。
+> 比赛按阶段操作请按本目录下 `01 → 02 → 03 → 04`（常规比赛）或 `05`（RMUL2027 绕桩）顺序照敲。
+> 所有脚本均支持 `--dry-run`（只打印清单/命令和自检，不启动）与 `--help`。
 
 ---
 
@@ -18,8 +19,12 @@ match_ops/
 ├── 03_between_match_annotate/
 │   ├── 1_launch_map_preview.sh          # 赛间 3.1：离线加载最终地图 + RViz + 叠加显示隧道掩码（不接车）
 │   └── 2_open_goal_gui.sh               # 赛间 3.2：打开 map 帧标点 GUI（保存战术点位与路线）
-└── 04_match2_prior_nav/
-    └── start_prior_nav.sh               # 第 2 场起：有图全功能比赛导航（自动资产自检 + 终端日志）
+├── 04_match2_prior_nav/
+│   └── start_prior_nav.sh               # 第 2 场起：有图全功能比赛导航（自动资产自检 + 终端日志）
+└── 05_rmul2027_slalom/
+    ├── 1_start_slalom_reality.sh        # 绕桩实车（白盒清单 + gimbal_bridge_slalom.yaml）
+    ├── 2_start_slalom_sim.sh            # 绕桩纯交互仿真（Gazebo + RViz2，支持 --bench 自动计圈速）
+    └── README.md                        # 绕桩快速用法说明
 ```
 
 ---
@@ -71,6 +76,22 @@ match_ops/
 ```bash
 # 启动前自动检查 game.yaml / game.pgm / game.pcd / game_tunnel_mask.yaml，日志自动落盘 log/match_logs/
 ./match_ops/04_match2_prior_nav/start_prior_nav.sh
+```
+
+---
+
+### 阶段 5：RMUL2027 绕桩竞速（`rmul2027` 隔离分支）
+
+```bash
+# 查看所有模式与 YAML 对照表、当前进程、串口和地图
+./start_nav.sh status
+
+# 纯交互绕桩仿真（无后台脚本干扰，RViz2 里随意点 Nav2 Goal）
+./start_nav.sh slalom-sim
+
+# 实车绕桩竞速（先 --dry-run 核对白盒参数清单）
+./start_nav.sh slalom --dry-run
+./start_nav.sh slalom --world slalom --map src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/slalom_painted.yaml
 ```
 
 ---

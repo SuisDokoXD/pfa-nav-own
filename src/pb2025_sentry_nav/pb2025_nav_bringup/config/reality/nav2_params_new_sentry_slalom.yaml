@@ -464,7 +464,7 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.30
+      xy_goal_tolerance: 0.18
       yaw_goal_tolerance: 6.28
     FollowPath:
       plugin: "pb_omni_pid_pursuit_controller::OmniPidPursuitController"
@@ -493,11 +493,11 @@ controller_server:
       use_interpolation: true
       use_rotate_to_heading: false
       use_rotate_to_heading_treshold: 0.1
-      min_approach_linear_velocity: 1.8
-      approach_velocity_scaling_dist: 0.28
-      # Gazebo-tuned turbo winner (iter8_refine): 5.2 m/s (on real robot with 2 worn wheels, step up from 2.8).
-      v_linear_min: -5.2
-      v_linear_max: 5.2
+      min_approach_linear_velocity: 0.20
+      approach_velocity_scaling_dist: 2.0
+      # Controlled fast cornering + true finish-box stop: 4.0 m/s (on real robot with 2 worn wheels, step up from 2.8).
+      v_linear_min: -4.0
+      v_linear_max: 4.0
       v_angular_min: -3.0
       v_angular_max: 3.0
       curvature_min: 0.65
@@ -507,9 +507,9 @@ controller_server:
       curvature_backward_dist: 0.25
       max_velocity_scaling_factor_rate: 0.9
       enable_lookahead_velocity_profile: true
-      # Gazebo-tuned turbo winner: lat_accel 4.8, decel 4.3, horizon 4.2 (respect real braking & grip!).
-      profile_max_lat_accel: 4.8
-      profile_max_decel: 4.3
+      # Controlled fast cornering + braking margin: lat_accel 3.0, decel 2.8, horizon 4.2.
+      profile_max_lat_accel: 3.0
+      profile_max_decel: 2.8
       profile_horizon_m: 4.2
       enable_soft_costmap_repulsion: true
       repulsion_sample_radius_m: 0.28
@@ -744,8 +744,8 @@ velocity_smoother:
     smoothing_frequency: 200.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [5.2, 5.2, 3.0]
-    min_velocity: [-5.2, -5.2, -3.0]
+    max_velocity: [4.0, 4.0, 3.0]
+    min_velocity: [-4.0, -4.0, -3.0]
     max_accel: [12.0, 12.0, 6.0]
     max_decel: [-12.0, -12.0, -6.0]
     odom_topic: "odometry"

@@ -27,7 +27,8 @@
 | `iter6_tight_map_and_line` | `5.0` | `4.4 / 4.6` | `14.25 s` | `39.47 m` | `2.77 / 4.86` | `0.172 / 0.120 / 0.133 / 0.111` | `0.111 m` | `PYLON_PAD_M=0.11` 大幅增距 |
 | `iter7_max_attack` | `5.8` | `5.6 / 5.0` | `10.23 s` | `26.77 m` | `2.62 / 5.70` | `0.156 / 0.082 / 0.052 / 0.963` | `0.052 m` | **失败**：P3 外抛穿隔断漏绕 P4 |
 | **`iter8_refine`（选用）** | **`5.2`** | **`4.8 / 4.3`** | **`12.08 s`** | **`39.56 m`** | **`3.28 / 5.17`** | **`0.133 / 0.088 / 0.111 / 0.118`** | **`0.088 m`** | **四桩全绕 / 0撞停 / 零摆动** |
-| **`final_turbo_verified`（复测）** | **`5.2`** | **`4.8 / 4.3`** | **`12.35 s`** | **`39.20 m`** | **`3.17 / 5.21`** | **`0.104 / 0.112 / 0.095 / 0.121`** | **`0.095 m`** | **四桩全绕 / 0撞停 / 34/34 GICP** |
+| **`final_turbo_verified`（复测）** | **`5.2`** | **`4.8 / 4.3`** | **`12.35 s`** | **`39.20 m`** | **`3.17 / 5.21`** | **`0.104 / 0.112 / 0.095 / 0.121`** | **`0.095 m`** | 飞冲档复测（终点会滑出 0.8–1.2 m） |
+| **`stop_in_box_v1`（当前默认）** | **`4.0`** | **`3.0 / 2.8`** | **`16.37 s`** | **`38.76 m`** | **`2.37 / 3.98`** | **`0.148 / 0.134 / 0.099 / 0.118`** | **`0.099 m`** | **高速过弯+终点稳停进框（`goal_error=0.203 m`、`71/71` GICP、`0` 撞停）** |
 
 ### 挖出并解锁的 6 个隐藏限速瓶颈（纯 YAML + `.pgm`）
 1. **`max_lookahead_dist_rate: 0.5 -> 6.0`、`lookahead_dist_filter_alpha: 0.2 -> 0.8`**：原先出弯后前瞻距离爬升极慢（~1.4 s），严重压制 5 条直道加速。
@@ -39,7 +40,16 @@
 
 > **为什么 `5.2 m/s` 是 Gazebo 物理上限？** Gazebo 的 `MecanumDrive2` 插件限制纵向最大推力为 `100 N`（约 `5.0 m/s²` 刹车上限），`iter7` 在 `5.7 m/s` 下超出物理刹车能力外抛穿过了第 4 条隔断；实车底盘**功率不限**且抓地力更高时，可在实车逐档验证是否能进一步缩短刹车距离压进 `10–11 s`（同时注意终点框后预留减速缓冲空间！）。
 
-### 复现 Gazebo 仿真（可弹窗观看）
+### 统一白盒入口（推荐）
+```bash
+./start_nav.sh status         # 查看分支、进程、串口、地图及 5 种模式对应的 YAML
+./start_nav.sh slalom-sim     # 纯交互 Gazebo + Nav2 + RViz2（无后台脚本抢点）
+./start_nav.sh slalom-bench   # 无界面自动计圈速基准
+./start_nav.sh slalom --dry-run
+./start_nav.sh stop           # 一键清理所有残留进程和 SHM
+```
+
+### 复现 Gazebo 仿真（底层脚本）
 ```bash
 python3 tools/dev/robot/gen_slalom_sim_assets.py
 bash tools/dev/robot/run_slalom_sim_bench.sh --tag test_run
@@ -71,9 +81,9 @@ git pull origin rmul2027
 source /opt/ros/humble/setup.bash
 colcon build --packages-select gimbal_bridge pb2025_nav_bringup --symlink-install
 
-bash tools/dev/robot/launch_slalom_reality.sh \
+./start_nav.sh slalom \
   --world slalom \
   --map src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality/slalom_painted.yaml
 ```
-- **实车首跑安全提示**：仓库已同步仿真极速冠军档 `5.2 m/s`；但考虑到当前实车有两个轮子机械状态偏弱，**现场首跑务必先把 `v_linear_max` 与 `velocity_smoother.max_velocity` 临时调回 `2.8 m/s`（`lat_accel=2.2, decel=3.0`）摸底**，确认不外抛、不擦桩后再按 `2.8 -> 3.4 -> 3.8 -> 4.5 -> 5.2 m/s` 逐档拉升。
+- **实车首跑安全提示**：仓库当前默认已切换到稳停可控档 **`4.0 m/s`（`lat_accel=3.0, decel=2.8, approach_dist=2.0 m, min_approach=0.20, xy_tol=0.18 m`）**；考虑到当前实车有两个轮子机械状态偏弱，**现场首跑仍建议先把 `v_linear_max` 与 `velocity_smoother.max_velocity` 临时调到 `2.8 m/s` 摸底**，确认不外抛、不擦桩后再逐档拉升到 `3.4 -> 4.0 m/s`。
 - 发一次 **`Nav2 Goal` 到终点框** 即可连续绕完 4 个发卡弯；**务必关闭小陀螺**，并在终点框后留出充足急停缓冲距离。
