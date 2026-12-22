@@ -35,6 +35,8 @@ def generate_launch_description():
     # Input parameters declaration
     namespace = LaunchConfiguration("namespace")
     params_file = LaunchConfiguration("params_file")
+    slam_mapping_override_file = LaunchConfiguration("slam_mapping_override_file")
+    mapping_cloud_topic = LaunchConfiguration("mapping_cloud_topic")
     use_sim_time = LaunchConfiguration("use_sim_time")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
@@ -92,6 +94,16 @@ def generate_launch_description():
         allow_substs=True,
     )
 
+    configured_slam_mapping_override = ParameterFile(
+        RewrittenYaml(
+            source_file=slam_mapping_override_file,
+            root_key=namespace,
+            param_rewrites={},
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
+
     # Declare the launch arguments
     declare_namespace_cmd = DeclareLaunchArgument(
         "namespace", default_value="", description="Top-level namespace"
@@ -101,6 +113,18 @@ def generate_launch_description():
         "params_file",
         default_value=os.path.join(bringup_dir, "params", "nav2_params.yaml"),
         description="Full path to the ROS2 parameters file to use for all launched nodes",
+    )
+
+    declare_slam_mapping_override_file_cmd = DeclareLaunchArgument(
+        "slam_mapping_override_file",
+        default_value=os.path.join(bringup_dir, "config", "empty_override.yaml"),
+        description="Optional online SLAM mapping perception override YAML.",
+    )
+
+    declare_mapping_cloud_topic_cmd = DeclareLaunchArgument(
+        "mapping_cloud_topic",
+        default_value="terrain_map_ext",
+        description="Input PointCloud2 topic fed to pointcloud_to_laserscan for 2D SLAM mapping.",
     )
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
@@ -254,10 +278,14 @@ def generate_launch_description():
         condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params, {"use_sim_time": use_sim_time}],
+        parameters=[
+            configured_params,
+            configured_slam_mapping_override,
+            {"use_sim_time": use_sim_time},
+        ],
         arguments=["--ros-args", "--log-level", log_level],
         remappings=[
-            ("cloud_in", "terrain_map_ext"),
+            ("cloud_in", mapping_cloud_topic),
             ("scan", "obstacle_scan"),
         ],
     )
@@ -270,7 +298,11 @@ def generate_launch_description():
         condition=UnlessCondition(use_isam2_tf),
         respawn=use_respawn,
         respawn_delay=2.0,
-        parameters=[configured_params, {"use_sim_time": use_sim_time}],
+        parameters=[
+            configured_params,
+            configured_slam_mapping_override,
+            {"use_sim_time": use_sim_time},
+        ],
         arguments=["--ros-args", "--log-level", log_level],
         remappings=[
             ("/map", "map"),
@@ -405,6 +437,8 @@ def generate_launch_description():
     # Declare the launch options
     ld.add_action(declare_namespace_cmd)
     ld.add_action(declare_params_file_cmd)
+    ld.add_action(declare_slam_mapping_override_file_cmd)
+    ld.add_action(declare_mapping_cloud_topic_cmd)
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)

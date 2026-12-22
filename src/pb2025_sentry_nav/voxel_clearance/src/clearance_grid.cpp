@@ -63,6 +63,7 @@ void ClearanceGrid::reset()
     }
   }
   classified_cells_.clear();
+  mapping_cells_.clear();
   has_z_ref_ = false;
   z_ref_base_z_ = 0.0;
   z_ref_accum_dxy_ = 0.0;
@@ -220,6 +221,10 @@ void ClearanceGrid::resetColumnPreservingBins(Column & col, int world_ix, int wo
   col.initialized = true;
   col.low_clearance_latch_until = -1.0;
   col.latched_clearance_m = -1.0;
+  col.mapping_wall_until = -1.0;
+  col.mapping_wall_x = 0.0;
+  col.mapping_wall_y = 0.0;
+  col.mapping_wall_z = 0.0;
   col.confirmed_low_clearance = false;
   col.last_ground_z = 0.0;
   col.last_ground_stamp = -1e9;
@@ -428,12 +433,18 @@ void ClearanceGrid::insertPoints(
 
 void ClearanceGrid::classify(
   double now_sec,
-  const std::function<bool(double, double)> & is_tunnel_mask_cell)
+  const std::function<bool(double, double)> & is_tunnel_mask_cell,
+  bool emit_mapping_cells)
 {
   classified_cells_.clear();
+  mapping_cells_.clear();
   if (!pose_initialized_) {
     return;
   }
+
+  const double mapping_r2_max =
+    (params_.mapping_max_range > 0.0) ? (params_.mapping_max_range * params_.mapping_max_range) : 1e18;
+  const bool do_mapping_hold = (params_.mapping_wall_hold_sec > 0.0);
 
   // Pass 1: traverse L1-resident row bitset in exact row-major (world_iy, world_ix) order.
   // Zero sorting needed and guarantees sequential cache locality + deterministic Pass 2B order.
@@ -623,7 +634,19 @@ void ClearanceGrid::classify(
           col->has_ground_memory = false;
           col->last_ground_stamp = -1e9;
         }
-        if (!col->has_ground_memory) {
+        const bool keep_mapping_hold =
+          emit_mapping_cells && do_mapping_hold && !col->confirmed_low_clearance &&
+          (now_sec <= col->mapping_wall_until);
+        if (keep_mapping_hold) {
+          const double mdx = col->mapping_wall_x - robot_x_;
+          const double mdy = col->mapping_wall_y - robot_y_;
+          if (mdx * mdx + mdy * mdy <= mapping_r2_max) {
+            mapping_cells_.push_back(MappingCell{
+              col->world_ix, col->world_iy,
+              col->mapping_wall_x, col->mapping_wall_y, col->mapping_wall_z});
+          }
+        }
+        if (!col->has_ground_memory && !keep_mapping_hold) {
           row_bits_[static_cast<size_t>(sy * row_words_ + w)] &= ~(1ULL << bit);
         }
       }
@@ -1209,6 +1232,46 @@ void ClearanceGrid::classify(
         return false;
       }
 
+      // Helper: line-of-sight occlusion guard (solid floor-standing wall between robot and cell).
+      // Only treat an intermediate column as an occluding solid wall when its points actually reach
+      // into the floor band (< base_z_ + h_req_low_eff) — NEVER let the leading row of a hanging
+      // tunnel beam (cluster0_min_z >= base_z_ + h_req_low_eff) occlude the beam row behind it!
+      // Cached per column because up to 4 checks below invoke it on the exact same ray.
+      int occluding_wall_cache = -1;
+      auto hasOccludingWallAlongRay = [&]() -> bool {
+        if (occluding_wall_cache >= 0) {
+          return occluding_wall_cache != 0;
+        }
+        if (dis_robot <= 2.0 * res) {
+          occluding_wall_cache = 0;
+          return false;
+        }
+        const double ux = (cell_cx - robot_x_) / dis_robot;
+        const double uy = (cell_cy - robot_y_) / dis_robot;
+        for (double s = std::max(0.40, 2.0 * res); s <= dis_robot - 0.8 * res; s += res) {
+          const int rix = worldToGrid(robot_x_ + s * ux);
+          const int riy = worldToGrid(robot_y_ + s * uy);
+          if (rix == col->world_ix && riy == col->world_iy) {
+            break;
+          }
+          const Column * ray_col = findColumn(rix, riy);
+          if (!ray_col || !ray_col->active) {
+            continue;
+          }
+          const bool floor_band_wall =
+            (ray_col->cluster0_min_z < base_z_ + h_req_low_eff) &&
+            (ray_col->cluster0_min_z < col->cluster0_min_z - 0.05) &&
+            (ray_col->classification == CellClass::HARD_OBSTACLE ||
+             ray_col->is_step_obstacle || ray_col->cluster0_thick);
+          if (floor_band_wall) {
+            occluding_wall_cache = 1;
+            return true;
+          }
+        }
+        occluding_wall_cache = 0;
+        return false;
+      };
+
       // Direct 3D optical proof when lowered (lidar_z_offset_ < 0.26 m, looking upward at a hanging
       // beam/ceiling): if ALL points in this close column lie strictly above the lowered horizontal
       // LiDAR plane (base_z + lidar_z_offset + 1.5 cm) AND >= h_req_low_eff above the local road
@@ -1224,7 +1287,7 @@ void ClearanceGrid::classify(
          col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.025 &&
          col->cluster0_min_z >= lowered_z_ray_min + 0.030);
       if (lidar_z_offset_ > 0.0 && lidar_z_offset_ < 0.26 && dis_robot <= 2.5 &&
-          clear_of_lower_fov &&
+          clear_of_lower_fov && !hasOccludingWallAlongRay() &&
           (col->cluster0_min_z - base_z_) >= h_req_low_eff)
       {
         bool connected_to_ramp_ground = false;
@@ -1322,46 +1385,6 @@ void ClearanceGrid::classify(
           return true;
         }
       }
-
-      // Helper: line-of-sight occlusion guard (solid floor-standing wall between robot and cell).
-      // Only treat an intermediate column as an occluding solid wall when its points actually reach
-      // into the floor band (< base_z_ + h_req_low_eff) — NEVER let the leading row of a hanging
-      // tunnel beam (cluster0_min_z >= base_z_ + h_req_low_eff) occlude the beam row behind it!
-      // Cached per column because up to 3 checks below invoke it on the exact same ray.
-      int occluding_wall_cache = -1;
-      auto hasOccludingWallAlongRay = [&]() -> bool {
-        if (occluding_wall_cache >= 0) {
-          return occluding_wall_cache != 0;
-        }
-        if (dis_robot <= 2.0 * res) {
-          occluding_wall_cache = 0;
-          return false;
-        }
-        const double ux = (cell_cx - robot_x_) / dis_robot;
-        const double uy = (cell_cy - robot_y_) / dis_robot;
-        for (double s = std::max(0.40, 2.0 * res); s <= dis_robot - 0.8 * res; s += res) {
-          const int rix = worldToGrid(robot_x_ + s * ux);
-          const int riy = worldToGrid(robot_y_ + s * uy);
-          if (rix == col->world_ix && riy == col->world_iy) {
-            break;
-          }
-          const Column * ray_col = findColumn(rix, riy);
-          if (!ray_col || !ray_col->active) {
-            continue;
-          }
-          const bool floor_band_wall =
-            (ray_col->cluster0_min_z < base_z_ + h_req_low_eff) &&
-            (ray_col->cluster0_min_z < col->cluster0_min_z - 0.05) &&
-            (ray_col->classification == CellClass::HARD_OBSTACLE ||
-             ray_col->is_step_obstacle || ray_col->cluster0_thick);
-          if (floor_band_wall) {
-            occluding_wall_cache = 1;
-            return true;
-          }
-        }
-        occluding_wall_cache = 0;
-        return false;
-      };
 
       // Helper: spanning-bridge proof across 4 axes within r_span cells.
       // For thin elevated slabs (!cluster0_thick): accepts traversable ground / memory on both sides
@@ -2121,6 +2144,7 @@ void ClearanceGrid::classify(
           col->low_clearance_latch_until = now_sec + params_.low_clearance_latch_time;
           col->latched_clearance_m = col->overhead_min_z - col->surface_z;
           col->confirmed_low_clearance = true;
+          col->mapping_wall_until = -1.0;
           col->pure_free_frames = 0;
           col->last_ground_z = col->surface_z;
           col->last_ground_stamp = now_sec;
@@ -2149,6 +2173,9 @@ void ClearanceGrid::classify(
           if (clean_floor && col->pure_free_frames < 60000U) {
             ++col->pure_free_frames;
           }
+          if (col->pure_free_frames >= 3U) {
+            col->mapping_wall_until = -1.0;
+          }
         }
       }
     }
@@ -2159,8 +2186,19 @@ void ClearanceGrid::classify(
   classified_cells_.reserve(active_cols.size());
   const double wall_z_max_off =
     std::max(0.32, params_.robot_height_low + params_.clearance_margin_low);
-  for (const Column * col : active_cols) {
+  for (Column * col : active_cols) {
     if (col->classification == CellClass::UNKNOWN) {
+      if (emit_mapping_cells && do_mapping_hold && !col->confirmed_low_clearance &&
+          col->pure_free_frames < 3U && (now_sec <= col->mapping_wall_until))
+      {
+        const double mdx = col->mapping_wall_x - robot_x_;
+        const double mdy = col->mapping_wall_y - robot_y_;
+        if (mdx * mdx + mdy * mdy <= mapping_r2_max) {
+          mapping_cells_.push_back(MappingCell{
+            col->world_ix, col->world_iy,
+            col->mapping_wall_x, col->mapping_wall_y, col->mapping_wall_z});
+        }
+      }
       continue;
     }
     const double cell_x = (static_cast<double>(col->world_ix) + 0.5) * res;
@@ -2291,6 +2329,35 @@ void ClearanceGrid::classify(
       out.clearance_m = col->latched_clearance_m;
     }
     out.classification = col->classification;
+    if (col->classification == CellClass::HARD_OBSTACLE) {
+      if (do_mapping_hold) {
+        col->mapping_wall_until = now_sec + params_.mapping_wall_hold_sec;
+        col->mapping_wall_x = out.x;
+        col->mapping_wall_y = out.y;
+        col->mapping_wall_z = col->surface_z;
+      }
+      if (emit_mapping_cells) {
+        const double mdx = out.x - robot_x_;
+        const double mdy = out.y - robot_y_;
+        if (mdx * mdx + mdy * mdy <= mapping_r2_max) {
+          mapping_cells_.push_back(MappingCell{
+            col->world_ix, col->world_iy, out.x, out.y, col->surface_z});
+        }
+      }
+    } else if (
+      emit_mapping_cells && do_mapping_hold &&
+      col->classification != CellClass::LOW_CLEARANCE &&
+      !col->confirmed_low_clearance && col->pure_free_frames < 3U &&
+      (now_sec <= col->mapping_wall_until))
+    {
+      const double mdx = col->mapping_wall_x - robot_x_;
+      const double mdy = col->mapping_wall_y - robot_y_;
+      if (mdx * mdx + mdy * mdy <= mapping_r2_max) {
+        mapping_cells_.push_back(MappingCell{
+          col->world_ix, col->world_iy,
+          col->mapping_wall_x, col->mapping_wall_y, col->mapping_wall_z});
+      }
+    }
     classified_cells_.push_back(out);
   }
 }

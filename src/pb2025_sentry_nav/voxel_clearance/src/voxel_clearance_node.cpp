@@ -130,6 +130,7 @@ public:
     grid_.setParams(params_);
     pts_buf_.reserve(24576);
     cells_buf_.reserve(8192);
+    mapping_cells_buf_.reserve(4096);
 
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -138,6 +139,8 @@ public:
       "terrain_map", rclcpp::QoS(5).reliable());
     pub_terrain_ext_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
       "terrain_map_ext", rclcpp::QoS(5).reliable());
+    pub_mapping_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      "mapping_cloud", rclcpp::QoS(5).reliable());
     pub_wall_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
       "clearance_wall_cloud", rclcpp::QoS(5).reliable());
     pub_low_clearance_map_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>(
@@ -265,6 +268,10 @@ private:
       "z_shift_stale_grace_sec", params_.z_shift_stale_grace_sec);
     params_.low_clearance_latch_time =
       declare_parameter<double>("low_clearance_latch_time", params_.low_clearance_latch_time);
+    params_.mapping_max_range =
+      declare_parameter<double>("mapping_max_range", params_.mapping_max_range);
+    params_.mapping_wall_hold_sec =
+      declare_parameter<double>("mapping_wall_hold_sec", params_.mapping_wall_hold_sec);
     params_.min_rel_z = declare_parameter<double>("min_rel_z", params_.min_rel_z);
     params_.max_rel_z = declare_parameter<double>("max_rel_z", params_.max_rel_z);
     params_.dis_ratio_z = declare_parameter<double>("dis_ratio_z", params_.dis_ratio_z);
@@ -352,6 +359,10 @@ private:
         params_.persistent_obstacle_hits = static_cast<int>(p.as_int());
       } else if (name == "z_shift_stale_grace_sec") {
         params_.z_shift_stale_grace_sec = p.as_double();
+      } else if (name == "mapping_max_range") {
+        params_.mapping_max_range = p.as_double();
+      } else if (name == "mapping_wall_hold_sec") {
+        params_.mapping_wall_hold_sec = p.as_double();
       } else if (name == "despeckle_two_cell_open_islands") {
         params_.despeckle_two_cell_open_islands = p.as_bool();
       } else if (name == "require_distinct_scan_confirm") {
@@ -919,6 +930,7 @@ private:
 
     int min_confirm = 1;
     int cycle_count = 0;
+    const bool want_mapping = (pub_mapping_cloud_->get_subscription_count() > 0);
 
     {
       std::lock_guard<std::mutex> lock(mtx_);
@@ -969,11 +981,16 @@ private:
           };
         }
       }
-      grid_.classify(now_sec, mask_query);
+      grid_.classify(now_sec, mask_query, want_mapping);
       ++classify_cycles_;
       cycle_count = classify_cycles_;
       min_confirm = std::max(1, grid_.params().min_obstacle_confirm_frames);
       cells_buf_.assign(grid_.classifiedCells().begin(), grid_.classifiedCells().end());
+      if (want_mapping) {
+        mapping_cells_buf_.assign(grid_.mappingCells().begin(), grid_.mappingCells().end());
+      } else {
+        mapping_cells_buf_.clear();
+      }
       stamp = last_cloud_stamp_;
       robot_x = robot_x_;
       robot_y = robot_y_;
@@ -1131,7 +1148,9 @@ private:
     // 0x0 malformed /map stuck forever while stationary!). Hold back initial publish until real
     // walls are confirmed (>= 10 obstacle cells, or after 50 warmup cycles in an open void).
     if (!published_first_obstacles_) {
-      if (ext_obstacle_count < 10 && cycle_count < min_confirm + 50) {
+      if (ext_obstacle_count < 10 && mapping_cells_buf_.size() < 10 &&
+          cycle_count < min_confirm + 50)
+      {
         return;
       }
       published_first_obstacles_ = true;
@@ -1145,6 +1164,30 @@ private:
     if (want_ext && ext_msg) {
       finalizeXYZIMsg(*ext_msg, stamp, odom_frame_);
       pub_terrain_ext_->publish(std::move(ext_msg));
+    }
+
+    if (want_mapping) {
+      auto mapping_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+      initXYZIHeader(*mapping_msg);
+      mapping_msg->data.reserve(
+        (mapping_cells_buf_.size() * (expand_2x2 ? 4U : 1U) + 16U) * 16U);
+      for (const auto & mc : mapping_cells_buf_) {
+        const float pz = project_output_z_ ? proj_z_f : static_cast<float>(mc.surface_z);
+        if (expand_2x2) {
+          for (const auto & o : kOff) {
+            appendXYZI(
+              mapping_msg->data,
+              static_cast<float>(mc.x + o[0] * sub),
+              static_cast<float>(mc.y + o[1] * sub),
+              pz, obs_int_f);
+          }
+        } else {
+          appendXYZI(
+            mapping_msg->data, static_cast<float>(mc.x), static_cast<float>(mc.y), pz, obs_int_f);
+        }
+      }
+      finalizeXYZIMsg(*mapping_msg, stamp, odom_frame_);
+      pub_mapping_cloud_->publish(std::move(mapping_msg));
     }
 
     if (want_wall && wall_msg) {
@@ -1258,6 +1301,7 @@ private:
   ClearanceGrid grid_;
   std::vector<Point3D> pts_buf_;
   std::vector<ClassifiedCell> cells_buf_;
+  std::vector<MappingCell> mapping_cells_buf_;
 
   std::string odom_topic_;
   std::string scan_topic_;
@@ -1342,6 +1386,7 @@ private:
 
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_local_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_ext_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_mapping_cloud_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_wall_cloud_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_low_clearance_map_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;

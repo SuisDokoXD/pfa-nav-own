@@ -20,38 +20,46 @@
                                 service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
         </ForceFailure>
-        <PipelineSequence name="NavigateWithReplanning">
-          <RateController hz="3.0">
-            <Sequence name="PlanAndSanitizePath">
-              <ClampGoalToCostmap input_goal="{goal}"
-                                  output_goal="{clamped_goal}"
-                                  costmap_topic="global_costmap/costmap_raw"
-                                  robot_base_frame="gimbal_yaw_fake"
-                                  inset="0.25"/>
-              <RecoveryNode name="ComputePathToPose"
-                            number_of_retries="1">
-                <ComputePathToPose goal="{clamped_goal}"
-                                   path="{path}"
-                                   planner_id="GridBased"/>
-                <ClearEntireCostmap name="ClearGlobalCostmap-Context"
-                                    service_name="global_costmap/clear_entirely_global_costmap"/>
-              </RecoveryNode>
-              <TrimUnsafeGoalPath input_path="{path}"
-                                  output_path="{path}"
-                                  costmap_topic="local_costmap/costmap_raw"
-                                  hint_topic="tunnel_ahead_hint"
-                                  max_trim_distance="0.70"
-                                  safety_margin="0.14"/>
-            </Sequence>
-          </RateController>
-          <RecoveryNode name="FollowPath"
-                        number_of_retries="1">
-            <FollowPath path="{path}"
-                        controller_id="FollowPath"/>
-            <ClearEntireCostmap name="ClearLocalCostmap-Context"
-                                service_name="local_costmap/clear_entirely_local_costmap"/>
-          </RecoveryNode>
-        </PipelineSequence>
+        <RepeatWhileGoalClamped name="ChaseSlamFrontier"
+                                goal_clamped="{goal_clamped}"
+                                global_frame="map"
+                                robot_base_frame="gimbal_yaw_fake"
+                                settle_sec="0.30"
+                                max_frontier_hops="25">
+          <PipelineSequence name="NavigateWithReplanning">
+            <RateController hz="3.0">
+              <Sequence name="PlanAndSanitizePath">
+                <ClampGoalToCostmap input_goal="{goal}"
+                                    output_goal="{clamped_goal}"
+                                    goal_clamped="{goal_clamped}"
+                                    costmap_topic="global_costmap/costmap_raw"
+                                    robot_base_frame="gimbal_yaw_fake"
+                                    inset="0.25"/>
+                <RecoveryNode name="ComputePathToPose"
+                              number_of_retries="1">
+                  <ComputePathToPose goal="{clamped_goal}"
+                                     path="{path}"
+                                     planner_id="GridBased"/>
+                  <ClearEntireCostmap name="ClearGlobalCostmap-Context"
+                                      service_name="global_costmap/clear_entirely_global_costmap"/>
+                </RecoveryNode>
+                <TrimUnsafeGoalPath input_path="{path}"
+                                    output_path="{path}"
+                                    costmap_topic="local_costmap/costmap_raw"
+                                    hint_topic="tunnel_ahead_hint"
+                                    max_trim_distance="0.70"
+                                    safety_margin="0.14"/>
+              </Sequence>
+            </RateController>
+            <RecoveryNode name="FollowPath"
+                          number_of_retries="1">
+              <FollowPath path="{path}"
+                          controller_id="FollowPath"/>
+              <ClearEntireCostmap name="ClearLocalCostmap-Context"
+                                  service_name="local_costmap/clear_entirely_local_costmap"/>
+            </RecoveryNode>
+          </PipelineSequence>
+        </RepeatWhileGoalClamped>
       </ReactiveFallback>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>

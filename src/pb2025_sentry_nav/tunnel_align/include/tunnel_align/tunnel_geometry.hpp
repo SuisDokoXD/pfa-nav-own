@@ -277,6 +277,24 @@ GoalClampResult clampGoalToBounds(
   const Point2D & start, const Point2D & goal,
   double min_x, double min_y, double max_x, double max_y, double inset_m = 0.25);
 
+struct FrontierSnapParams
+{
+  uint8_t blocked_cost_threshold = 253;  // 253 INSCRIBED / 254 LETHAL blocked; 255 UNKNOWN allowed
+  uint8_t preferred_cost_max = 127;
+  double search_radius_m = 3.0;
+  double search_step_m = 0.15;
+  double min_dist_from_start_m = 0.35;
+};
+
+/// When a clamped SLAM frontier goal lands on an inscribed/lethal obstacle (253 or 254),
+/// snap it to the best traversable (or unknown) cell within `[x_lo, x_hi] x [y_lo, y_hi]`
+/// biasing toward `raw_goal` so the planner routes cleanly around obstacles at the frontier.
+Point2D snapFrontierGoalToTraversable(
+  const Point2D & start, const Point2D & raw_goal, const Point2D & clamped_goal,
+  double x_lo, double y_lo, double x_hi, double y_hi,
+  const std::function<std::optional<uint8_t>(const Point2D &)> & cost_query,
+  const FrontierSnapParams & params = FrontierSnapParams{});
+
 struct LowerPostureInputs
 {
   bool conservative_bottom_first = false;

@@ -55,6 +55,7 @@ def generate_launch_description():
     tunnel_align_nav2_override_file = LaunchConfiguration(
         "tunnel_align_nav2_override_file"
     )
+    slam_mapping_override_file = LaunchConfiguration("slam_mapping_override_file")
     use_composition = LaunchConfiguration("use_composition")
     container_name = LaunchConfiguration("container_name")
     container_name_full = (namespace, "/", container_name)
@@ -109,6 +110,16 @@ def generate_launch_description():
     configured_nav2_tunnel_override = ParameterFile(
         RewrittenYaml(
             source_file=active_nav2_tunnel_override_file,
+            root_key=namespace,
+            param_rewrites={},
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
+
+    configured_slam_mapping_override = ParameterFile(
+        RewrittenYaml(
+            source_file=slam_mapping_override_file,
             root_key=namespace,
             param_rewrites={},
             convert_types=True,
@@ -246,6 +257,12 @@ def generate_launch_description():
         description="Optional Nav2/voxel_clearance override YAML applied only when use_tunnel_align:=True.",
     )
 
+    declare_slam_mapping_override_file_cmd = DeclareLaunchArgument(
+        "slam_mapping_override_file",
+        default_value=os.path.join(bringup_dir, "config", "empty_override.yaml"),
+        description="Optional online SLAM mapping perception override YAML (applied only to voxel_clearance).",
+    )
+
     start_terrain_analysis_cmd = Node(
         condition=IfCondition(PythonExpression(["not ", use_voxel_clearance])),
         package="terrain_analysis",
@@ -285,6 +302,7 @@ def generate_launch_description():
         parameters=[
             configured_voxel_params,
             configured_nav2_tunnel_override,
+            configured_slam_mapping_override,
             {
                 "use_sim_time": use_sim_time,
                 "publish_free_cells_ext": ParameterValue(
@@ -593,6 +611,7 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_cboard_emulator_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_slam_mapping_override_file_cmd)
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_terrain_analysis_cmd)
     ld.add_action(start_terrain_analysis_ext_cmd)

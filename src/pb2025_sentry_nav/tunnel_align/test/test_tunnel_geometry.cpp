@@ -669,6 +669,71 @@ TEST(TunnelGeometryTest, ClampGoalToBoundsPreventsOutOfMapWraparound)
   EXPECT_NEAR(oob_diag.goal.y, -3.0 * (3.07 / 9.5), 1e-6);
 }
 
+TEST(TunnelGeometryTest, SnapFrontierGoalLeavesTraversableAndUnknownUntouched)
+{
+  const Point2D start{0.0, 0.0};
+  const Point2D raw_goal{8.0, -4.0};
+  const Point2D clamped{3.0, -2.0};
+  for (uint8_t cost : {uint8_t{0}, uint8_t{100}, uint8_t{255}}) {
+    const Point2D res = snapFrontierGoalToTraversable(
+      start, raw_goal, clamped, -2.0, -3.0, 4.0, 3.0,
+      [cost](const Point2D &) -> std::optional<uint8_t> { return cost; });
+    EXPECT_NEAR(res.x, clamped.x, 1e-9);
+    EXPECT_NEAR(res.y, clamped.y, 1e-9);
+  }
+}
+
+TEST(TunnelGeometryTest, SnapFrontierGoalDetoursAroundBlockedPlatformTowardRawGoal)
+{
+  // 2 m wide lethal/inscribed platform straddling the clamped frontier point (3.0, -1.0),
+  // with open corridors above (y > 0.0) and below (y < -2.0); raw_goal lies far south-east so
+  // the snapped point must detour onto the south side within bounds.
+  const Point2D start{0.0, 0.0};
+  const Point2D raw_goal{5.0, -5.0};
+  const Point2D clamped{3.0, -1.0};
+  auto query = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 2.0 && p.x <= 4.0 && p.y >= -2.0 && p.y <= 0.0) {
+      return (p.y > -1.0) ? uint8_t{253} : uint8_t{254};
+    }
+    return uint8_t{0};
+  };
+
+  const Point2D snapped = snapFrontierGoalToTraversable(
+    start, raw_goal, clamped, -1.0, -2.7, 3.8, 2.5, query);
+  const auto snapped_cost = query(snapped);
+  ASSERT_TRUE(snapped_cost.has_value());
+  EXPECT_LT(*snapped_cost, 253);
+  EXPECT_LT(snapped.y, -2.0);
+  EXPECT_GE(snapped.x, -1.0);
+  EXPECT_LE(snapped.x, 3.8);
+  EXPECT_GE(snapped.y, -2.7);
+  EXPECT_LE(snapped.y, 2.5);
+  EXPECT_GT(std::hypot(snapped.x - start.x, snapped.y - start.y), 0.35);
+}
+
+TEST(TunnelGeometryTest, SnapFrontierGoalRespectsStartRadiusAndFallsBackWhenFullyBlocked)
+{
+  const Point2D start{1.0, 0.0};
+  const Point2D raw_goal{6.0, 0.0};
+  const Point2D clamped{1.4, 0.0};
+
+  // Only cells right on top of start (dist <= 0.35 m) are free; all others are lethal.
+  auto near_start_only = [&start](const Point2D & p) -> std::optional<uint8_t> {
+    return (std::hypot(p.x - start.x, p.y - start.y) <= 0.35) ? uint8_t{0} : uint8_t{254};
+  };
+  const Point2D fallback_near = snapFrontierGoalToTraversable(
+    start, raw_goal, clamped, -2.0, -2.0, 4.0, 2.0, near_start_only);
+  EXPECT_NEAR(fallback_near.x, clamped.x, 1e-9);
+  EXPECT_NEAR(fallback_near.y, clamped.y, 1e-9);
+
+  // Fully lethal grid falls back cleanly to clamped goal.
+  const Point2D fallback_all = snapFrontierGoalToTraversable(
+    start, raw_goal, clamped, -2.0, -2.0, 4.0, 2.0,
+    [](const Point2D &) -> std::optional<uint8_t> { return uint8_t{254}; });
+  EXPECT_NEAR(fallback_all.x, clamped.x, 1e-9);
+  EXPECT_NEAR(fallback_all.y, clamped.y, 1e-9);
+}
+
 TEST(TunnelGeometryTest, OpenEntryCompetitionTunnelSnapsTriggerToCenterline)
 {
   // RMUC 2027 open-entry 0.795 m curbed lane (y = 5.58..6.375, true centerline y = 5.9775, NO front wall)

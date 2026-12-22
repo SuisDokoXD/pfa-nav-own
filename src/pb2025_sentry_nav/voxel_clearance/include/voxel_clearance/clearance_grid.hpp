@@ -61,6 +61,11 @@ struct ClearanceParams
   double z_shift_stale_grace_sec = 0.25;
   double ground_memory_time = 60.0;
   double low_clearance_latch_time = 6.0;
+  // Dedicated static-mapping obstacle channel (consumed only when mapping_cloud has subscribers,
+  // i.e. slam:=True). Holds confirmed static walls/platforms for `mapping_wall_hold_sec` inside
+  // `mapping_max_range` without altering navigation fast-decay (`decay_time` / `transient_obstacle_decay_time`).
+  double mapping_max_range = 3.6;
+  double mapping_wall_hold_sec = 6.0;
 
   // Slope-aware Z crop relative to robot base_z
   double min_rel_z = -2.5;
@@ -152,6 +157,15 @@ struct ClassifiedCell
   CellClass classification = CellClass::UNKNOWN;
 };
 
+struct MappingCell
+{
+  int world_ix = 0;
+  int world_iy = 0;
+  double x = 0.0;
+  double y = 0.0;
+  double surface_z = 0.0;
+};
+
 class ClearanceGrid
 {
 public:
@@ -188,10 +202,14 @@ public:
   /// floor-band blockers (< h_req_low) still register as HARD_OBSTACLE.
   void classify(
     double now_sec,
-    const std::function<bool(double, double)> & is_tunnel_mask_cell = nullptr);
+    const std::function<bool(double, double)> & is_tunnel_mask_cell = nullptr,
+    bool emit_mapping_cells = false);
 
   /// Access classified cells from the most recent `classify()` call.
   const std::vector<ClassifiedCell> & classifiedCells() const { return classified_cells_; }
+
+  /// Access static-mapping obstacle cells emitted on the most recent `classify(..., true)` call.
+  const std::vector<MappingCell> & mappingCells() const { return mapping_cells_; }
 
   /// Access classification breakdown statistics from the most recent `classify()` call.
   const ClassifyStats & lastStats() const { return last_stats_; }
@@ -250,6 +268,10 @@ private:
     std::vector<ZBin> bins;
     double low_clearance_latch_until = -1.0;
     double latched_clearance_m = -1.0;
+    double mapping_wall_until = -1.0;
+    double mapping_wall_x = 0.0;
+    double mapping_wall_y = 0.0;
+    double mapping_wall_z = 0.0;
     double overhead_min_z = 0.0;
     double slope_rad = 0.0;
     double last_confirm_obs_stamp = -1e9;
@@ -288,6 +310,7 @@ private:
   std::vector<Column *> to_revert_lc_buf_;
   std::vector<VerticalCluster> clusters_buf_;
   std::vector<ClassifiedCell> classified_cells_;
+  std::vector<MappingCell> mapping_cells_;
   ClassifyStats last_stats_;
 
   bool pose_initialized_ = false;

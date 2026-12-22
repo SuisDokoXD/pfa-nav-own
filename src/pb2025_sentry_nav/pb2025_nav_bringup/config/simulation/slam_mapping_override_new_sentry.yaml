@@ -1,0 +1,21 @@
+# Dedicated online SLAM mapping perception override (simulation, new_sentry_robot).
+# Loaded ONLY when slam:=True so mapping and navigation perception stay cleanly decoupled:
+#  - Navigation keeps full 10 m terrain_map_ext & fast dynamic decay (1.5s / 0.30s) untouched.
+#  - Mapping consumes voxel_clearance/mapping_cloud within the dual-LiDAR reliable low-platform
+#    range (<= 3.2 m), preventing >3.5 m overhead rays from erasing mapped 0.20 m platforms.
+voxel_clearance:
+  ros__parameters:
+    mapping_max_range: 3.6
+    mapping_wall_hold_sec: 6.0
+
+pointcloud_to_laserscan:
+  ros__parameters:
+    range_max: 3.2
+    use_inf: true
+
+slam_toolbox:
+  ros__parameters:
+    max_laser_range: 3.2
+    min_pass_through: 3
+    occupancy_threshold: 0.20
+    scan_buffer_maximum_scan_distance: 4.5

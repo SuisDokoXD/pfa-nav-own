@@ -1,0 +1,4 @@
+# Placeholder no-op override file loaded when slam:=False or no mapping override is selected.
+_slam_mapping_unused_placeholder:
+  ros__parameters:
+    enabled: false

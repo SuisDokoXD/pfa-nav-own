@@ -448,6 +448,25 @@ def generate_launch_description():
         description="Optional painted tunnel mask YAML for prior-map mode (auto-discovers <map_stem>_tunnel_mask.yaml if empty).",
     )
 
+    slam_mapping_override_file = LaunchConfiguration("slam_mapping_override_file")
+    declare_slam_mapping_override_file_cmd = DeclareLaunchArgument(
+        "slam_mapping_override_file",
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(
+                    bringup_dir, "config", "reality", "slam_mapping_override_new_sentry.yaml"
+                ),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(bringup_dir, "config", "empty_override.yaml"),
+                "'",
+            ]
+        ),
+        description="Optional online SLAM mapping perception override YAML loaded only when slam:=True.",
+    )
+
     declare_use_gimbal_bridge_cmd = DeclareLaunchArgument(
         "use_gimbal_bridge",
         default_value="False",
@@ -536,6 +555,7 @@ def generate_launch_description():
             "use_sim_cboard_emulator": "False",
             "tunnel_align_params_file": tunnel_align_params_file,
             "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
+            "slam_mapping_override_file": slam_mapping_override_file,
             "tunnel_mask_yaml": tunnel_mask_yaml,
             "autostart": autostart,
             "use_composition": use_composition,
@@ -623,6 +643,7 @@ def generate_launch_description():
     ld.add_action(declare_tunnel_mode_cmd)
     ld.add_action(declare_tunnel_align_params_file_cmd)
     ld.add_action(declare_tunnel_align_nav2_override_file_cmd)
+    ld.add_action(declare_slam_mapping_override_file_cmd)
     ld.add_action(declare_tunnel_mask_yaml_cmd)
     ld.add_action(declare_use_gimbal_bridge_cmd)
     ld.add_action(declare_gimbal_port_cmd)

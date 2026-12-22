@@ -2262,3 +2262,161 @@ TEST(ClearanceGridTest, ZShiftEpochExpiresUntouchedStaleFloorAndInvalidatesPreJu
   EXPECT_EQ(grid.queryCell(1.25, 0.05), CellClass::FREE);
   EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
 }
+
+TEST(ClearanceGridTest, MappingCloudHoldsStaticWallWithinRangeWithoutAffectingNavCells)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.mapping_max_range = 3.5;
+  p.mapping_wall_hold_sec = 6.0;
+  p.max_step_height = 0.10;
+  p.min_obstacle_confirm_frames = 2;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  auto addWallScan = [&](double t) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 0.5, 5.0, -0.6, 0.6, 0.0, 0.05);
+    // Near wall at x = 2.0 (inside mapping_max_range = 3.5 m)
+    for (double y = -0.35; y <= 0.35; y += 0.10) {
+      for (double z = 0.04; z <= 0.24; z += 0.04) {
+        pts.push_back({2.05, y, z});
+      }
+    }
+    // Far wall at x = 4.5 (outside mapping_max_range = 3.5 m)
+    for (double y = -0.35; y <= 0.35; y += 0.10) {
+      for (double z = 0.04; z <= 0.40; z += 0.04) {
+        pts.push_back({4.55, y, z});
+      }
+    }
+    grid.insertPoints(pts, t);
+    grid.classify(t, nullptr, /*emit_mapping_cells=*/true);
+  };
+
+  addWallScan(1.0);
+  addWallScan(1.5);
+
+  auto hasMappingAt = [&](double tx) {
+    for (const auto & mc : grid.mappingCells()) {
+      if (std::abs(mc.x - tx) <= 0.12 && std::abs(mc.y) <= 0.12) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Both walls are HARD_OBSTACLE for nav; only the near wall enters mappingCells().
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(4.55, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_TRUE(hasMappingAt(2.05));
+  EXPECT_FALSE(hasMappingAt(4.55));
+
+  // When emit_mapping_cells=false, mappingCells() must stay empty.
+  grid.classify(1.5, nullptr, /*emit_mapping_cells=*/false);
+  EXPECT_TRUE(grid.mappingCells().empty());
+
+  // After nav decay_time (1.5 s) expires with no hits, nav clears x=2.05 while mapping holds it.
+  grid.classify(4.0, nullptr, /*emit_mapping_cells=*/true);
+  EXPECT_NE(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_TRUE(hasMappingAt(2.05));
+
+  // After mapping_wall_hold_sec (6.0 s) expires, mapping releases it too.
+  grid.classify(8.0, nullptr, /*emit_mapping_cells=*/true);
+  EXPECT_FALSE(hasMappingAt(2.05));
+}
+
+TEST(ClearanceGridTest, MappingCloudClearsWhenDynamicObstacleMovesAwayAndFloorAppears)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.0;
+  p.mapping_max_range = 3.5;
+  p.mapping_wall_hold_sec = 6.0;
+  p.max_step_height = 0.10;
+  p.min_obstacle_confirm_frames = 2;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.30);
+
+  auto insertObstacleFrame = [&](double t) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 0.5, 3.0, -0.6, 0.6, 0.0, 0.05);
+    for (double y = -0.25; y <= 0.25; y += 0.10) {
+      for (double z = 0.04; z <= 0.40; z += 0.04) {
+        pts.push_back({2.05, y, z});
+      }
+    }
+    grid.insertPoints(pts, t);
+    grid.classify(t, nullptr, /*emit_mapping_cells=*/true);
+  };
+
+  insertObstacleFrame(1.0);
+  insertObstacleFrame(1.2);
+  auto hasMappingAt205 = [&]() {
+    for (const auto & mc : grid.mappingCells()) {
+      if (std::abs(mc.x - 2.05) <= 0.12 && std::abs(mc.y) <= 0.12) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ASSERT_TRUE(hasMappingAt205());
+
+  // Obstacle leaves; pure open floor at z=0.0 is observed for 4 frames after obstacle decay.
+  for (int k = 0; k < 4; ++k) {
+    const double t = 2.5 + 0.15 * k;
+    std::vector<Point3D> floor_only;
+    appendFlatSurface(floor_only, 0.5, 3.0, -0.6, 0.6, 0.0, 0.05);
+    grid.insertPoints(floor_only, t);
+    grid.classify(t, nullptr, /*emit_mapping_cells=*/true);
+  }
+  EXPECT_FALSE(hasMappingAt205());
+}
+
+TEST(ClearanceGridTest, LoweredLidarOpticalProofRejectsWallOccludedBehindTunnelWall)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.allow_floorless_header_guess = false;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  // Robot lowered at BOTTOM (lidar_z_offset = 0.218 m < 0.26 m)
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.218);
+
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.4, 0.9, -0.6, 0.6, 0.0, 0.05);
+  // Solid floor-standing tunnel wall at x = 1.05 m (z = 0.02..0.38 m)
+  for (double y = -0.35; y <= 0.35; y += 0.10) {
+    for (double z = 0.02; z <= 0.38; z += 0.04) {
+      pts.push_back({1.05, y, z});
+    }
+  }
+  // Occluded solid outer wall top at x = 1.25 m (no visible floor hits beneath z = 0.24 m)
+  for (double y = -0.35; y <= 0.35; y += 0.10) {
+    for (double z = 0.24; z <= 0.40; z += 0.04) {
+      pts.push_back({1.25, y, z});
+    }
+  }
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.25, 0.05), CellClass::HARD_OBSTACLE);
+}

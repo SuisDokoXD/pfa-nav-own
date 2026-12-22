@@ -1501,6 +1501,79 @@ GoalClampResult clampGoalToBounds(
   return res;
 }
 
+Point2D snapFrontierGoalToTraversable(
+  const Point2D & start, const Point2D & raw_goal, const Point2D & clamped_goal,
+  double x_lo, double y_lo, double x_hi, double y_hi,
+  const std::function<std::optional<uint8_t>(const Point2D &)> & cost_query,
+  const FrontierSnapParams & params)
+{
+  if (!cost_query) {
+    return clamped_goal;
+  }
+  const auto c0 = cost_query(clamped_goal);
+  if (!c0.has_value() || *c0 < params.blocked_cost_threshold || *c0 == 255) {
+    return clamped_goal;
+  }
+
+  const double radius = std::max(0.0, params.search_radius_m);
+  const double step = std::max(0.05, params.search_step_m);
+  const double radius_sq = radius * radius + 1e-9;
+
+  bool has_best_pref = false;
+  double best_pref_score = 0.0;
+  Point2D best_pref = clamped_goal;
+
+  bool has_best_any = false;
+  double best_any_score = 0.0;
+  Point2D best_any = clamped_goal;
+
+  for (double dx = -radius; dx <= radius + 1e-9; dx += step) {
+    for (double dy = -radius; dy <= radius + 1e-9; dy += step) {
+      if (dx * dx + dy * dy > radius_sq) {
+        continue;
+      }
+      const Point2D p{clamped_goal.x + dx, clamped_goal.y + dy};
+      if (p.x < x_lo || p.x > x_hi || p.y < y_lo || p.y > y_hi) {
+        continue;
+      }
+      if (std::hypot(p.x - start.x, p.y - start.y) <= params.min_dist_from_start_m) {
+        continue;
+      }
+      const auto c = cost_query(p);
+      if (!c.has_value() || (*c >= params.blocked_cost_threshold && *c != 255)) {
+        continue;
+      }
+
+      const double cost_pen = (*c == 255) ? 0.05 : (static_cast<double>(*c) / 252.0) * 0.40;
+      const double score =
+        std::hypot(p.x - raw_goal.x, p.y - raw_goal.y) +
+        0.20 * std::hypot(p.x - clamped_goal.x, p.y - clamped_goal.y) +
+        cost_pen;
+
+      if (!has_best_any || score < best_any_score) {
+        has_best_any = true;
+        best_any_score = score;
+        best_any = p;
+      }
+      if ((*c <= params.preferred_cost_max || *c == 255) &&
+          (!has_best_pref || score < best_pref_score))
+      {
+        has_best_pref = true;
+        best_pref_score = score;
+        best_pref = p;
+      }
+    }
+  }
+
+  if (has_best_pref) {
+    return best_pref;
+  }
+  if (has_best_any) {
+    return best_any;
+  }
+  return clamped_goal;
+}
+
 bool isTunnelTriggerGeometryValid(
   double dist_along_path_m, double stage_dv_m,
   double base_max_lookahead_m,

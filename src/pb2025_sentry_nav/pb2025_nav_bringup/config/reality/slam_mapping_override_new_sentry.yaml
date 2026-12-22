@@ -1,0 +1,19 @@
+# Dedicated online SLAM mapping perception override (real robot, new_sentry_robot).
+# Loaded ONLY when slam:=True. Non-repetitive dual Mid-360 maintains dense low-platform
+# coverage up to 3.5 m (strictly < extra_cloud_max_range 4.0 m and mapping_max_range 3.9 m).
+voxel_clearance:
+  ros__parameters:
+    mapping_max_range: 3.9
+    mapping_wall_hold_sec: 6.0
+
+pointcloud_to_laserscan:
+  ros__parameters:
+    range_max: 3.5
+    use_inf: true
+
+slam_toolbox:
+  ros__parameters:
+    max_laser_range: 3.5
+    min_pass_through: 3
+    occupancy_threshold: 0.25
+    scan_buffer_maximum_scan_distance: 5.0
