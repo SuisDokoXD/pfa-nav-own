@@ -17,6 +17,7 @@ discovers <name>_tunnel_mask.yaml and publishes it to `tunnel_mask_map`.
 """
 
 import argparse
+import math
 import os
 import shutil
 import sys
@@ -26,6 +27,56 @@ from pathlib import Path
 import numpy as np
 import yaml
 from PIL import Image
+
+
+def _pil_to_u8(img: Image.Image) -> np.ndarray:
+    """Convert a PIL image to an owned uint8 grayscale array without NumPy 2.0 deprecation."""
+    gray = img.convert("L")
+    return np.frombuffer(gray.tobytes(), dtype=np.uint8).reshape((gray.height, gray.width)).copy()
+
+
+def bresenham_cells(x0: int, y0: int, x1: int, y1: int):
+    """Return inclusive integer (x, y) cells along the segment from (x0, y0) to (x1, y1)."""
+    cells = []
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx - dy
+    x, y = x0, y0
+    while True:
+        cells.append((x, y))
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            x += sx
+        if e2 < dx:
+            err += dx
+            y += sy
+    return cells
+
+
+def snap_line_endpoint(p0, p1):
+    """Snap p1 relative to p0 onto the nearest 45-degree increment (0/45/90/...)."""
+    x0, y0 = p0
+    x1, y1 = p1
+    dx = x1 - x0
+    dy = y1 - y0
+    if dx == 0 and dy == 0:
+        return (x0, y0)
+    angle = math.atan2(dy, dx)
+    snapped = round(angle / (math.pi / 4.0)) * (math.pi / 4.0)
+    sector = int(round(snapped / (math.pi / 4.0))) % 8
+    if sector in (0, 4):
+        return (x1, y0)
+    if sector in (2, 6):
+        return (x0, y1)
+    d = int(round((abs(dx) + abs(dy)) * 0.5))
+    sx = 1 if dx >= 0 else -1
+    sy = 1 if dy >= 0 else -1
+    return (x0 + sx * d, y0 + sy * d)
 
 
 def load_map_yaml(yaml_path: Path):
@@ -38,8 +89,8 @@ def load_map_yaml(yaml_path: Path):
     img_path = Path(meta["image"])
     if not img_path.is_absolute():
         img_path = (yaml_path.parent / img_path).resolve()
-    img = Image.open(img_path).convert("L")
-    arr = np.array(img, dtype=np.uint8)
+    with Image.open(img_path) as img:
+        arr = _pil_to_u8(img)
     return meta, img_path, arr
 
 
@@ -112,7 +163,8 @@ def save_tunnel_mask(
         updated[to_clear] = np.uint8(254)
 
     if write_base_map or (clear_base_map_obstacles and np.any(mask)):
-        on_disk = np.array(Image.open(base_img_path).convert("L"), dtype=np.uint8)
+        with Image.open(base_img_path) as img:
+            on_disk = _pil_to_u8(img)
         if on_disk.shape != updated.shape or not np.array_equal(on_disk, updated):
             changed_pixels = (
                 int(np.count_nonzero(on_disk != updated))
@@ -164,13 +216,15 @@ class TunnelMaskPainterApp:
         self.offset_y = 20.0
         self.edit_mode = tk.StringVar(value="tunnel")  # tunnel | base_erase | base_wall
         self.brush_radius = tk.IntVar(value=1)  # 1 -> 3x3 cells, 0 -> 1x1 cell
-        self.rect_mode = tk.BooleanVar(value=False)
+        self.tool_mode = tk.StringVar(value="brush")  # brush | line | rect
         self.show_grid = tk.BooleanVar(value=True)
         self.clear_obstacles_var = tk.BooleanVar(value=False)
 
         self._pan_start = None
-        self._rect_start = None
-        self._rect_preview_id = None
+        self._drag_start = None
+        self._drag_end = None
+        self._drag_button = None
+        self._preview_ids = []
         self._tk_img = None
         self._stroke_snapshot_saved = False
 
@@ -207,9 +261,20 @@ class TunnelMaskPainterApp:
         )
         brush_spin.pack(side=tk.LEFT, padx=(2, 8))
 
-        ttk.Checkbutton(
-            bar, text="矩形框选 [R]", variable=self.rect_mode
-        ).pack(side=tk.LEFT, padx=4)
+        tool_frame = ttk.LabelFrame(bar, text="绘制工具 [B/L/R]", padding=(6, 2))
+        tool_frame.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Radiobutton(
+            tool_frame, text="B:画笔", value="brush", variable=self.tool_mode,
+            command=lambda: (self._cancel_drag(), self._update_mode_hint())
+        ).pack(side=tk.LEFT, padx=3)
+        ttk.Radiobutton(
+            tool_frame, text="L:直线", value="line", variable=self.tool_mode,
+            command=lambda: (self._cancel_drag(), self._update_mode_hint())
+        ).pack(side=tk.LEFT, padx=3)
+        ttk.Radiobutton(
+            tool_frame, text="R:矩形", value="rect", variable=self.tool_mode,
+            command=lambda: (self._cancel_drag(), self._update_mode_hint())
+        ).pack(side=tk.LEFT, padx=3)
         ttk.Checkbutton(
             bar, text="显示网格 [G]", variable=self.show_grid, command=self._render
         ).pack(side=tk.LEFT, padx=4)
@@ -246,8 +311,11 @@ class TunnelMaskPainterApp:
             action = "当前[2:擦除底图] 左键=擦白通行(254) | 右键=还原原像素（保存将改底图与map_id）"
         else:
             action = "当前[3:补画墙体] 左键=画黑墙(0) | 右键=擦白通行(254)（保存将改底图与map_id）"
+        tool_labels = {"brush": "B:画笔", "line": "L:直线", "rect": "R:矩形"}
+        tool_lbl = tool_labels.get(self.tool_mode.get(), "B:画笔")
         self.help_var.set(
-            f"{action}  ||  滚轮/+/-=缩放 | 中键/Shift+左键=平移 | [/]=画笔大小 | R=矩形 | Ctrl+Z=撤销"
+            f"{action} | 工具[{tool_lbl}]  ||  B/L/R=画笔/直线/矩形 | 直线按住Ctrl吸附水平/竖直/45° | "
+            "Esc=取消拖拽 | 滚轮/+/-=缩放 | 中键/Shift+左键=平移 | [/]=画笔大小 | Ctrl+Z=撤销"
         )
         if hasattr(self, "status_var"):
             self._update_status(-1, -1)
@@ -278,7 +346,13 @@ class TunnelMaskPainterApp:
         self.root.bind("1", lambda _e: (self.edit_mode.set("tunnel"), self._update_mode_hint()))
         self.root.bind("2", lambda _e: (self.edit_mode.set("base_erase"), self._update_mode_hint()))
         self.root.bind("3", lambda _e: (self.edit_mode.set("base_wall"), self._update_mode_hint()))
-        self.root.bind("r", lambda _e: self.rect_mode.set(not self.rect_mode.get()))
+        self.root.bind("b", lambda _e: self._select_tool("brush"))
+        self.root.bind("B", lambda _e: self._select_tool("brush"))
+        self.root.bind("l", lambda _e: self._toggle_tool("line"))
+        self.root.bind("L", lambda _e: self._toggle_tool("line"))
+        self.root.bind("r", lambda _e: self._toggle_tool("rect"))
+        self.root.bind("R", lambda _e: self._toggle_tool("rect"))
+        self.root.bind("<Escape>", lambda _e: self._cancel_drag())
         self.root.bind("g", lambda _e: (self.show_grid.set(not self.show_grid.get()), self._render()))
         self.root.bind("0", lambda _e: self.reset_view())
         self.root.bind("+", lambda _e: self._zoom_center(1.25))
@@ -320,6 +394,20 @@ class TunnelMaskPainterApp:
         r = max(0, int(self.brush_radius.get()))
         self._apply_region(ix - r, ix + r, iy - r, iy + r, primary)
 
+    def _select_tool(self, target: str):
+        self.tool_mode.set(target)
+        self._cancel_drag()
+        self._update_mode_hint()
+
+    def _toggle_tool(self, target: str):
+        next_tool = "brush" if self.tool_mode.get() == target else target
+        self._select_tool(next_tool)
+
+    def _paint_line(self, p0, p1, primary: bool):
+        r = max(0, int(self.brush_radius.get()))
+        for cx, cy in bresenham_cells(p0[0], p0[1], p1[0], p1[1]):
+            self._apply_region(cx - r, cx + r, cy - r, cy + r, primary)
+
     def _paint_rect(self, p0, p1, primary: bool):
         x0, x1 = sorted((p0[0], p1[0]))
         y0, y1 = sorted((p0[1], p1[1]))
@@ -333,82 +421,196 @@ class TunnelMaskPainterApp:
             return "#4caf50" if primary else "#9e9e9e"
         return "#e91e63" if primary else "#4caf50"
 
+    def _resolve_drag_end(self, event, start):
+        ix, iy = self._canvas_to_img(event.x, event.y)
+        snap = bool(event.state & 0x0004)
+        if self.tool_mode.get() == "line" and snap:
+            return snap_line_endpoint(start, (ix, iy)), True
+        return (ix, iy), False
+
     def _on_left_press(self, event):
         if event.state & 0x0001:  # Shift held -> pan
             return
+        self.canvas.focus_set()
         ix, iy = self._canvas_to_img(event.x, event.y)
-        self._push_undo()
-        self._stroke_snapshot_saved = True
-        if self.rect_mode.get():
-            self._rect_start = (ix, iy)
-        else:
+        tool = self.tool_mode.get()
+        if tool == "brush":
+            self._push_undo()
+            self._stroke_snapshot_saved = True
             self._paint_disc(ix, iy, True)
             self._render()
+        else:
+            self._drag_start = (ix, iy)
+            self._drag_end = (ix, iy)
+            self._drag_button = "left"
+            if tool == "line":
+                self._draw_line_preview(self._drag_start, self._drag_end, self._rect_color(True))
+                self._update_status(ix, iy, line_start=self._drag_start, snapped=False)
+            else:
+                self._draw_rect_preview(self._drag_start, self._drag_end, self._rect_color(True))
+                self._update_status(ix, iy)
 
     def _on_left_drag(self, event):
         if event.state & 0x0001:
             return
-        ix, iy = self._canvas_to_img(event.x, event.y)
-        self._update_status(ix, iy)
-        if self.rect_mode.get() and self._rect_start is not None:
-            self._draw_rect_preview(self._rect_start, (ix, iy), self._rect_color(True))
-        else:
+        tool = self.tool_mode.get()
+        if tool == "brush":
+            ix, iy = self._canvas_to_img(event.x, event.y)
+            self._update_status(ix, iy)
             self._paint_disc(ix, iy, True)
             self._render()
+        elif self._drag_start is not None and self._drag_button == "left":
+            end, snapped = self._resolve_drag_end(event, self._drag_start)
+            self._drag_end = end
+            if tool == "line":
+                self._draw_line_preview(self._drag_start, end, self._rect_color(True))
+                self._update_status(end[0], end[1], line_start=self._drag_start, snapped=snapped)
+            else:
+                self._draw_rect_preview(self._drag_start, end, self._rect_color(True))
+                self._update_status(end[0], end[1])
 
     def _on_left_release(self, event):
-        if self.rect_mode.get() and self._rect_start is not None:
-            ix, iy = self._canvas_to_img(event.x, event.y)
-            self._paint_rect(self._rect_start, (ix, iy), True)
-            self._rect_start = None
-            self._clear_rect_preview()
+        tool = self.tool_mode.get()
+        if tool in ("line", "rect") and self._drag_start is not None and self._drag_button == "left":
+            end, _ = self._resolve_drag_end(event, self._drag_start)
+            start = self._drag_start
+            self._push_undo()
+            if tool == "line":
+                self._paint_line(start, end, True)
+            else:
+                self._paint_rect(start, end, True)
+            self._drag_start = None
+            self._drag_end = None
+            self._drag_button = None
+            self._clear_preview()
             self._render()
         self._stroke_snapshot_saved = False
 
     def _on_right_press(self, event):
+        self.canvas.focus_set()
         ix, iy = self._canvas_to_img(event.x, event.y)
-        self._push_undo()
-        self._stroke_snapshot_saved = True
-        if self.rect_mode.get():
-            self._rect_start = (ix, iy)
-        else:
+        tool = self.tool_mode.get()
+        if tool == "brush":
+            self._push_undo()
+            self._stroke_snapshot_saved = True
             self._paint_disc(ix, iy, False)
             self._render()
+        else:
+            self._drag_start = (ix, iy)
+            self._drag_end = (ix, iy)
+            self._drag_button = "right"
+            if tool == "line":
+                self._draw_line_preview(self._drag_start, self._drag_end, self._rect_color(False))
+                self._update_status(ix, iy, line_start=self._drag_start, snapped=False)
+            else:
+                self._draw_rect_preview(self._drag_start, self._drag_end, self._rect_color(False))
+                self._update_status(ix, iy)
 
     def _on_right_drag(self, event):
-        ix, iy = self._canvas_to_img(event.x, event.y)
-        self._update_status(ix, iy)
-        if self.rect_mode.get() and self._rect_start is not None:
-            self._draw_rect_preview(self._rect_start, (ix, iy), self._rect_color(False))
-        else:
+        tool = self.tool_mode.get()
+        if tool == "brush":
+            ix, iy = self._canvas_to_img(event.x, event.y)
+            self._update_status(ix, iy)
             self._paint_disc(ix, iy, False)
             self._render()
+        elif self._drag_start is not None and self._drag_button == "right":
+            end, snapped = self._resolve_drag_end(event, self._drag_start)
+            self._drag_end = end
+            if tool == "line":
+                self._draw_line_preview(self._drag_start, end, self._rect_color(False))
+                self._update_status(end[0], end[1], line_start=self._drag_start, snapped=snapped)
+            else:
+                self._draw_rect_preview(self._drag_start, end, self._rect_color(False))
+                self._update_status(end[0], end[1])
 
     def _on_right_release(self, event):
-        if self.rect_mode.get() and self._rect_start is not None:
-            ix, iy = self._canvas_to_img(event.x, event.y)
-            self._paint_rect(self._rect_start, (ix, iy), False)
-            self._rect_start = None
-            self._clear_rect_preview()
+        tool = self.tool_mode.get()
+        if tool in ("line", "rect") and self._drag_start is not None and self._drag_button == "right":
+            end, _ = self._resolve_drag_end(event, self._drag_start)
+            start = self._drag_start
+            self._push_undo()
+            if tool == "line":
+                self._paint_line(start, end, False)
+            else:
+                self._paint_rect(start, end, False)
+            self._drag_start = None
+            self._drag_end = None
+            self._drag_button = None
+            self._clear_preview()
             self._render()
         self._stroke_snapshot_saved = False
 
+    def _draw_line_preview(self, p0, p1, color: str):
+        self._clear_preview()
+        cx0 = self.offset_x + (p0[0] + 0.5) * self.zoom
+        cy0 = self.offset_y + (p0[1] + 0.5) * self.zoom
+        cx1 = self.offset_x + (p1[0] + 0.5) * self.zoom
+        cy1 = self.offset_y + (p1[1] + 0.5) * self.zoom
+        r = max(0, int(self.brush_radius.get()))
+        half_w = (r + 0.5) * self.zoom
+        dx = cx1 - cx0
+        dy = cy1 - cy0
+        seg_len = math.hypot(dx, dy)
+        if seg_len > 1e-6:
+            nx = -dy / seg_len * half_w
+            ny = dx / seg_len * half_w
+            self._preview_ids.append(
+                self.canvas.create_line(
+                    cx0 + nx, cy0 + ny, cx1 + nx, cy1 + ny, fill=color, width=1, dash=(3, 3)
+                )
+            )
+            self._preview_ids.append(
+                self.canvas.create_line(
+                    cx0 - nx, cy0 - ny, cx1 - nx, cy1 - ny, fill=color, width=1, dash=(3, 3)
+                )
+            )
+            self._preview_ids.append(
+                self.canvas.create_line(cx0, cy0, cx1, cy1, fill=color, width=2, dash=(6, 3))
+            )
+        else:
+            self._preview_ids.append(
+                self.canvas.create_rectangle(
+                    cx0 - half_w,
+                    cy0 - half_w,
+                    cx0 + half_w,
+                    cy0 + half_w,
+                    outline=color,
+                    width=2,
+                    dash=(4, 2),
+                )
+            )
+        dot_r = 4.0
+        for px, py in ((cx0, cy0), (cx1, cy1)):
+            self._preview_ids.append(
+                self.canvas.create_oval(
+                    px - dot_r, py - dot_r, px + dot_r, py + dot_r, fill=color, outline="#ffffff"
+                )
+            )
+
     def _draw_rect_preview(self, p0, p1, color: str):
-        self._clear_rect_preview()
+        self._clear_preview()
         x0, x1 = sorted((p0[0], p1[0]))
         y0, y1 = sorted((p0[1], p1[1]))
         cx0 = self.offset_x + x0 * self.zoom
         cy0 = self.offset_y + y0 * self.zoom
         cx1 = self.offset_x + (x1 + 1) * self.zoom
         cy1 = self.offset_y + (y1 + 1) * self.zoom
-        self._rect_preview_id = self.canvas.create_rectangle(
-            cx0, cy0, cx1, cy1, outline=color, width=2, dash=(4, 2)
+        self._preview_ids.append(
+            self.canvas.create_rectangle(cx0, cy0, cx1, cy1, outline=color, width=2, dash=(4, 2))
         )
 
-    def _clear_rect_preview(self):
-        if self._rect_preview_id is not None:
-            self.canvas.delete(self._rect_preview_id)
-            self._rect_preview_id = None
+    def _clear_preview(self):
+        for item_id in self._preview_ids:
+            self.canvas.delete(item_id)
+        self._preview_ids = []
+
+    def _cancel_drag(self):
+        self._drag_start = None
+        self._drag_end = None
+        self._drag_button = None
+        self._clear_preview()
+        if hasattr(self, "status_var"):
+            self._update_status(-1, -1)
 
     def _on_pan_start(self, event):
         self._pan_start = (event.x, event.y, self.offset_x, self.offset_y)
@@ -526,9 +728,21 @@ class TunnelMaskPainterApp:
         ix, iy = self._canvas_to_img(event.x, event.y)
         self._update_status(ix, iy)
 
-    def _update_status(self, ix: int, iy: int):
+    def _update_status(self, ix: int, iy: int, line_start=None, snapped: bool = False):
         painted = int(np.count_nonzero(self.mask))
         base_tag = "底图将改动(会变map_id)" if self._base_will_change() else "底图未改(map_id不变)"
+        line_info = ""
+        if line_start is not None:
+            dx_cells = ix - line_start[0]
+            dy_map = -(iy - line_start[1])
+            len_m = math.hypot(dx_cells, dy_map) * self.res
+            angle_deg = math.degrees(math.atan2(dy_map, dx_cells)) if (dx_cells or dy_map) else 0.0
+            width_cells = 2 * max(0, int(self.brush_radius.get())) + 1
+            width_cm = width_cells * self.res * 100.0
+            snap_tag = " [Ctrl吸附]" if snapped else ""
+            line_info = (
+                f" | 直线: {len_m:.2f}m ({angle_deg:+.1f}°) 宽={width_cells}格/{width_cm:.0f}cm{snap_tag}"
+            )
         if 0 <= ix < self.w and 0 <= iy < self.h:
             gy = self.h - 1 - iy
             mx = self.origin_x + (ix + 0.5) * self.res
@@ -536,12 +750,12 @@ class TunnelMaskPainterApp:
             in_mask = " [隧道]" if self.mask[iy, ix] else ""
             self.status_var.set(
                 f"地图: {self.w}x{self.h} (res={self.res:.3f}m) | "
-                f"格子: ({ix}, {gy}) | map坐标: ({mx:+.2f}, {my:+.2f})m{in_mask} | "
+                f"格子: ({ix}, {gy}) | map坐标: ({mx:+.2f}, {my:+.2f})m{in_mask}{line_info} | "
                 f"隧道格: {painted} | {base_tag} | 缩放: {self.zoom:.1f}x"
             )
         else:
             self.status_var.set(
-                f"地图: {self.w}x{self.h} (res={self.res:.3f}m) | "
+                f"地图: {self.w}x{self.h} (res={self.res:.3f}m){line_info} | "
                 f"隧道格: {painted} | {base_tag} | 缩放: {self.zoom:.1f}x"
             )
 
@@ -563,6 +777,7 @@ class TunnelMaskPainterApp:
         y1 = min(self.h, int(np.ceil((ch - self.offset_y) / self.zoom)))
 
         self.canvas.delete("all")
+        self._preview_ids = []
         if x0 >= x1 or y0 >= y1:
             self._update_status(-1, -1)
             return
