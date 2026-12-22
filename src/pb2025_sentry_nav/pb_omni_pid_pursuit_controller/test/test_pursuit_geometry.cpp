@@ -319,3 +319,62 @@ TEST(PursuitGeometryTest, SoftCostmapRepulsionZeroInOpenPushesAwayFromWallAndCan
   EXPECT_NEAR(r_corr.x, 0.0, 1e-6);
   EXPECT_NEAR(r_corr.y, 0.0, 1e-6);
 }
+
+TEST(PursuitGeometryTest, OpenFieldDetourSidestepsFrontalObstacleCleanly)
+{
+  OpenFieldDetourParams dp;
+  // Block straight ahead (+X in [0.15, 1.0], |Y| <= 0.25) with open left/right lanes
+  auto frontal_block = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 0.15 && p.x <= 1.0 && std::abs(p.y) <= 0.25) {
+      return uint8_t{254};
+    }
+    return uint8_t{0};
+  };
+  const auto res = selectOpenFieldDetourVelocity(0.0, 1.2, 0, frontal_block, dp);
+  ASSERT_TRUE(res.found);
+  EXPECT_FALSE(res.evasive_retreat);
+  EXPECT_GT(res.vel.x, 0.0);
+  EXPECT_GT(std::abs(res.vel.y), 0.25);
+  EXPECT_LE(std::hypot(res.vel.x, res.vel.y), dp.max_detour_speed + 1e-9);
+}
+
+TEST(PursuitGeometryTest, OpenFieldDetourRespectsSideHysteresis)
+{
+  OpenFieldDetourParams dp;
+  auto sym_block = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 0.15 && p.x <= 1.0 && std::abs(p.y) <= 0.22) {
+      return uint8_t{254};
+    }
+    return uint8_t{0};
+  };
+  const auto left = selectOpenFieldDetourVelocity(0.0, 1.0, 1, sym_block, dp);
+  const auto right = selectOpenFieldDetourVelocity(0.0, 1.0, -1, sym_block, dp);
+  ASSERT_TRUE(left.found);
+  ASSERT_TRUE(right.found);
+  EXPECT_EQ(left.side_sign, 1);
+  EXPECT_GT(left.vel.y, 0.0);
+  EXPECT_EQ(right.side_sign, -1);
+  EXPECT_LT(right.vel.y, 0.0);
+}
+
+TEST(PursuitGeometryTest, OpenFieldDetourRetreatsSafelyWhenFrontAndFlanksBlocked)
+{
+  OpenFieldDetourParams dp;
+  // Block entire forward half-space + lateral flanks -> must choose rear retreat (> 115 deg)
+  auto front_wall = [](const Point2D & p) -> std::optional<uint8_t> {
+    return (p.x >= 0.04 || (p.x >= -0.20 && std::abs(p.y) >= 0.25)) ? uint8_t{254} : uint8_t{0};
+  };
+  const auto res = selectOpenFieldDetourVelocity(0.0, 1.2, 0, front_wall, dp);
+  ASSERT_TRUE(res.found);
+  EXPECT_TRUE(res.evasive_retreat);
+  EXPECT_LT(res.vel.x, 0.0);
+  EXPECT_LE(std::hypot(res.vel.x, res.vel.y), dp.max_evade_speed + 1e-9);
+}
+
+TEST(PursuitGeometryTest, OpenFieldDetourReturnsFalseWhenBoxedIn)
+{
+  OpenFieldDetourParams dp;
+  auto all_lethal = [](const Point2D &) -> std::optional<uint8_t> { return uint8_t{254}; };
+  const auto res = selectOpenFieldDetourVelocity(0.0, 1.0, 0, all_lethal, dp);
+  EXPECT_FALSE(res.found);
+}

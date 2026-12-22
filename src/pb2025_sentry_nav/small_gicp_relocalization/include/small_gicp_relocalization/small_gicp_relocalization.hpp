@@ -83,6 +83,10 @@ private:
   double global_map_max_z_ = 100.0;
   double source_min_rel_z_ = -100.0;
   double source_max_rel_z_ = 100.0;
+  double target_min_z_ = -100.0;
+  double target_max_z_ = 100.0;
+  bool has_target_z_bounds_ = false;
+  double target_z_crop_margin_m_ = 0.45;
   float max_dist_sq_;
   float warmup_max_dist_sq_;
   bool freeze_during_lift_;

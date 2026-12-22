@@ -121,6 +121,13 @@ struct ClearanceParams
   double extra_cloud_floor_cut_m = 0.08;
   // Consecutive frames required before confirming & latching a LOW_CLEARANCE cell.
   int min_low_clearance_confirm_frames = 1;
+  // Consecutive clean open-floor observations (1.00..2.80 m while !frozen_ and lidar_z_offset_ >
+  // robot_height_low + 0.02, with NO overhead hits remaining) required to clear a stale
+  // LOW_CLEARANCE latch without permanently banning the cell.
+  int open_sky_clear_frames = 4;
+  // Fast confirmation frames for dense tall near-field dynamic bodies (<= 3.5 m, span >= 0.22 m,
+  // pts >= 4). <= 0 disables (uses min_obstacle_confirm_frames).
+  int min_tall_obstacle_confirm_frames = 2;
   // When false (strict hollow-only mode), disable floor-less one-sided ring/base_z guessing so
   // solid slopes, highland curbs & solid walls without hollow space underneath NEVER trigger
   // LOW_CLEARANCE; only same-column ground+overhead hollow voxels (Test C), two-sided spanning
@@ -239,6 +246,7 @@ private:
   {
     double min_z = 0.0;
     double max_z = 0.0;
+    double last_stamp = -1e9;
     uint32_t total_points = 0;
   };
 
@@ -273,11 +281,16 @@ private:
     double mapping_wall_y = 0.0;
     double mapping_wall_z = 0.0;
     double overhead_min_z = 0.0;
+    double cluster0_last_stamp = -1e9;
+    double overhead_last_stamp = -1e9;
+    double cluster0_height_span = 0.0;
     double slope_rad = 0.0;
     double last_confirm_obs_stamp = -1e9;
+    double last_confirm_low_stamp = -1e9;
     int consecutive_hard_frames = 0;
     int consecutive_low_frames = 0;
     int confirmed_obs_hits = 0;
+    uint16_t cluster0_points = 0;
     uint16_t pure_free_frames = 0;
   };
 

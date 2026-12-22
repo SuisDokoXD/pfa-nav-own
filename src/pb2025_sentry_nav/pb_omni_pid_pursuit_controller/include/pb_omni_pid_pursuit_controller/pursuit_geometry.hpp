@@ -152,6 +152,31 @@ struct SoftRepulsionParams
 Point2D computeSoftCostmapRepulsion(
   const CostQuery & cost_query, const SoftRepulsionParams & params);
 
+struct OpenFieldDetourParams
+{
+  double probe_dist_m = 0.60;
+  double short_probe_dist_m = 0.35;
+  double step_size_m = 0.05;
+  uint8_t inscribed_cost = 253;
+  double max_detour_speed = 0.95;
+  double max_evade_speed = 0.55;
+  double side_hysteresis_penalty = 0.18;
+};
+
+struct OpenFieldDetourResult
+{
+  bool found = false;
+  bool evasive_retreat = false;
+  int side_sign = 0;  // +1 left, -1 right, 0 straight/reverse
+  Point2D vel{0.0, 0.0};
+};
+
+/// Select a verified collision-free omnidirectional tangential sidestep (or evasive retreat)
+/// velocity in robot frame when the nominal pursuit segment is blocked by a dynamic obstacle.
+OpenFieldDetourResult selectOpenFieldDetourVelocity(
+  double desired_heading_rad, double desired_speed, int prev_side_sign,
+  const CostQuery & cost_query, const OpenFieldDetourParams & params = OpenFieldDetourParams{});
+
 }  // namespace pb_omni_pid_pursuit_controller
 
 #endif  // PB_OMNI_PID_PURSUIT_CONTROLLER__PURSUIT_GEOMETRY_HPP_

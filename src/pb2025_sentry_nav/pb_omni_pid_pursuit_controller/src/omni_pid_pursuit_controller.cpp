@@ -152,6 +152,16 @@ void OmniPidPursuitController::configure(
     node, plugin_name_ + ".repulsion_gain", rclcpp::ParameterValue(0.30));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".max_repulsion_vel", rclcpp::ParameterValue(0.25));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_open_field_detour", rclcpp::ParameterValue(true));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".detour_probe_dist_m", rclcpp::ParameterValue(0.60));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".detour_max_speed", rclcpp::ParameterValue(0.95));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".detour_evade_speed", rclcpp::ParameterValue(0.55));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".detour_max_duration_sec", rclcpp::ParameterValue(3.0));
 
   node->get_parameter(plugin_name_ + ".translation_kp", translation_kp_);
   node->get_parameter(plugin_name_ + ".translation_ki", translation_ki_);
@@ -218,6 +228,14 @@ void OmniPidPursuitController::configure(
   node->get_parameter(plugin_name_ + ".repulsion_cost_threshold", repulsion_cost_threshold_);
   node->get_parameter(plugin_name_ + ".repulsion_gain", repulsion_gain_);
   node->get_parameter(plugin_name_ + ".max_repulsion_vel", max_repulsion_vel_);
+  node->get_parameter(plugin_name_ + ".enable_open_field_detour", enable_open_field_detour_);
+  node->get_parameter(plugin_name_ + ".detour_probe_dist_m", detour_probe_dist_m_);
+  node->get_parameter(plugin_name_ + ".detour_max_speed", detour_max_speed_);
+  node->get_parameter(plugin_name_ + ".detour_evade_speed", detour_evade_speed_);
+  node->get_parameter(plugin_name_ + ".detour_max_duration_sec", detour_max_duration_sec_);
+
+  prev_detour_side_sign_ = 0;
+  detour_active_sec_ = 0.0;
 
   last_velocity_scaling_factor_ = 1.0;
   filtered_lookahead_dist_ = min_lookahead_dist_;
@@ -415,15 +433,51 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   applyApproachVelocityScaling(transformed_plan, lin_vel);
 
   // Check actual robot->carrot motion segment and forward path prefix against inscribed obstacles
-  if (isMotionCollisionDetected(plan_points, carrot_res.point, cost_query)) {
-    throw nav2_core::PlannerException("Collision detected in the trajectory. Stopping the robot!");
-  }
-
+  const bool in_open_field = !tunnel_assist_ || !tunnel_assist_->isTunnelActive();
   double vx = lin_vel * cos(theta_dist);
   double vy = lin_vel * sin(theta_dist);
+  bool using_detour = false;
+
+  if (isMotionCollisionDetected(plan_points, carrot_res.point, cost_query)) {
+    if (
+      in_open_field && !rotating_in_place && enable_open_field_detour_ && lin_vel > 1e-4 &&
+      cost_query && detour_active_sec_ < detour_max_duration_sec_)
+    {
+      OpenFieldDetourParams dp;
+      dp.probe_dist_m = detour_probe_dist_m_;
+      dp.short_probe_dist_m = std::min(0.35, 0.65 * detour_probe_dist_m_);
+      dp.step_size_m = std::max(costmap_->getResolution(), 0.02);
+      dp.inscribed_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+      dp.max_detour_speed = detour_max_speed_;
+      dp.max_evade_speed = detour_evade_speed_;
+      const OpenFieldDetourResult detour = selectOpenFieldDetourVelocity(
+        theta_dist, lin_vel, prev_detour_side_sign_, cost_query, dp);
+      if (detour.found) {
+        detour_active_sec_ += control_duration_;
+        if (detour.side_sign != 0) {
+          prev_detour_side_sign_ = detour.side_sign;
+        }
+        vx = detour.vel.x;
+        vy = detour.vel.y;
+        using_detour = true;
+        RCLCPP_INFO_THROTTLE(
+          logger_, *clock_, 2000,
+          "Open-field detour active (evade=%d side=%d v=(%.2f, %.2f) t=%.2fs/%.2fs).",
+          detour.evasive_retreat ? 1 : 0, detour.side_sign, vx, vy,
+          detour_active_sec_, detour_max_duration_sec_);
+      }
+    }
+    if (!using_detour) {
+      prev_detour_side_sign_ = 0;
+      throw nav2_core::PlannerException("Collision detected in the trajectory. Stopping the robot!");
+    }
+  } else {
+    detour_active_sec_ = 0.0;
+    prev_detour_side_sign_ = 0;
+  }
 
   // Add bounded perpendicular cross-track error (CTE) restoring velocity for omni chassis
-  if (!rotating_in_place && lin_vel > 1e-4 && cte_kp_ > 0.0 && max_cte_vel_ > 0.0) {
+  if (!using_detour && !rotating_in_place && lin_vel > 1e-4 && cte_kp_ > 0.0 && max_cte_vel_ > 0.0) {
     const auto cte = computeCrossTrackVector(plan_points, std::max(lookahead_dist, 1.0));
     double cte_vx = cte_kp_ * cte.perpendicular_error.x;
     double cte_vy = cte_kp_ * cte.perpendicular_error.y;
@@ -439,10 +493,9 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
 
   // Open-field soft costmap repulsion: gently glide away from dynamic obstacles / inflated walls
   // (strictly disabled during tunnel approach/crossing and guarded against pushing into collision).
-  const bool in_open_field = !tunnel_assist_ || !tunnel_assist_->isTunnelActive();
   if (
-    !rotating_in_place && lin_vel > 1e-4 && in_open_field && enable_soft_costmap_repulsion_ &&
-    cost_query)
+    !using_detour && !rotating_in_place && lin_vel > 1e-4 && in_open_field &&
+    enable_soft_costmap_repulsion_ && cost_query)
   {
     SoftRepulsionParams rp;
     rp.sample_radius_m = repulsion_sample_radius_m_;

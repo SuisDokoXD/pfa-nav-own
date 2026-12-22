@@ -526,4 +526,83 @@ Point2D computeSoftCostmapRepulsion(
   return repel;
 }
 
+OpenFieldDetourResult selectOpenFieldDetourVelocity(
+  double desired_heading_rad, double desired_speed, int prev_side_sign,
+  const CostQuery & cost_query, const OpenFieldDetourParams & params)
+{
+  OpenFieldDetourResult res;
+  if (!cost_query || desired_speed <= 1e-4) {
+    return res;
+  }
+
+  constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+  constexpr int kOffsetsDeg[] = {
+    20, -20, 40, -40, 60, -60, 80, -80, 100, -100, 120, -120, 145, -145, 165, -165, 180};
+  const double step = std::max(params.step_size_m, 0.02);
+  const double probes[2] = {params.probe_dist_m, params.short_probe_dist_m};
+
+  for (double probe_dist : probes) {
+    if (probe_dist <= 1e-3) {
+      continue;
+    }
+    bool found_any = false;
+    double best_score = 0.0;
+    double best_phi = 0.0;
+    int best_abs_deg = 180;
+    int best_side = 0;
+
+    for (int deg : kOffsetsDeg) {
+      const double rad = static_cast<double>(deg) * kDegToRad;
+      const double phi = desired_heading_rad + rad;
+      const double ux = std::cos(phi);
+      const double uy = std::sin(phi);
+      const Point2D probe_end{probe_dist * ux, probe_dist * uy};
+      if (isSegmentInCollision(
+            Point2D{0.0, 0.0}, probe_end, cost_query, params.inscribed_cost, step, true))
+      {
+        continue;
+      }
+
+      double cost_sum = 0.0;
+      constexpr int kSamples = 4;
+      for (int s = 1; s <= kSamples; ++s) {
+        const double frac = static_cast<double>(s) / static_cast<double>(kSamples);
+        const auto c_opt = cost_query(Point2D{probe_end.x * frac, probe_end.y * frac});
+        if (!c_opt.has_value() || *c_opt == 255U) {
+          cost_sum += 0.25;
+        } else {
+          cost_sum += std::min(static_cast<double>(*c_opt), 252.0) / 252.0;
+        }
+      }
+      const double mean_cost_norm = cost_sum / static_cast<double>(kSamples);
+      const int side_sign = (deg == 180 || deg == 0) ? 0 : ((deg > 0) ? 1 : -1);
+      const double hyst =
+        (prev_side_sign != 0 && side_sign != 0 && side_sign != prev_side_sign)
+        ? params.side_hysteresis_penalty
+        : 0.0;
+      const double score = 1.10 * std::cos(rad) - 0.85 * mean_cost_norm - hyst;
+
+      if (!found_any || score > best_score) {
+        found_any = true;
+        best_score = score;
+        best_phi = phi;
+        best_abs_deg = std::abs(deg);
+        best_side = side_sign;
+      }
+    }
+
+    if (found_any) {
+      const bool evade = (best_abs_deg > 115);
+      const double spd = std::min(desired_speed, evade ? params.max_evade_speed : params.max_detour_speed);
+      res.found = true;
+      res.evasive_retreat = evade;
+      res.side_sign = best_side;
+      res.vel = Point2D{spd * std::cos(best_phi), spd * std::sin(best_phi)};
+      return res;
+    }
+  }
+
+  return res;
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

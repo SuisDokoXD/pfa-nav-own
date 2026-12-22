@@ -136,6 +136,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("global_map_max_z", global_map_max_z_);
   this->declare_parameter("source_min_rel_z", source_min_rel_z_);
   this->declare_parameter("source_max_rel_z", source_max_rel_z_);
+  this->declare_parameter("target_z_crop_margin_m", target_z_crop_margin_m_);
   this->declare_parameter("max_dist_sq", 1.0);
   this->declare_parameter("warmup_max_dist_sq", 2.5);
   this->declare_parameter("freeze_during_lift", true);
@@ -249,6 +250,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("global_map_max_z", global_map_max_z_);
   this->get_parameter("source_min_rel_z", source_min_rel_z_);
   this->get_parameter("source_max_rel_z", source_max_rel_z_);
+  this->get_parameter("target_z_crop_margin_m", target_z_crop_margin_m_);
   this->get_parameter("max_dist_sq", max_dist_sq_);
   this->get_parameter("warmup_max_dist_sq", warmup_max_dist_sq_);
   this->get_parameter("freeze_during_lift", freeze_during_lift_);
@@ -575,6 +577,25 @@ void SmallGicpRelocalizationNode::loadGlobalMap(const std::string & file_name)
         global_map_min_z_, global_map_max_z_, before_z, write_idx);
     }
   }
+  if (!target_->points.empty()) {
+    double min_z = target_->points[0].z;
+    double max_z = target_->points[0].z;
+    for (const auto & pt : target_->points) {
+      if (pt.z < min_z) {
+        min_z = pt.z;
+      }
+      if (pt.z > max_z) {
+        max_z = pt.z;
+      }
+    }
+    target_min_z_ = min_z;
+    target_max_z_ = max_z;
+    has_target_z_bounds_ = (target_max_z_ > target_min_z_);
+    RCLCPP_INFO(
+      this->get_logger(),
+      "Computed prior map Z bounds: [%.2f, %.2f]m (target_z_crop_margin_m=%.2f)",
+      target_min_z_, target_max_z_, target_z_crop_margin_m_);
+  }
   const auto t4 = std::chrono::steady_clock::now();
 
   small_gicp::estimate_covariances_omp(*target_, num_neighbors_, num_threads_);
@@ -846,25 +867,41 @@ void SmallGicpRelocalizationNode::performRegistration()
   const auto t_reg0 = std::chrono::steady_clock::now();
 
   // Optional gravity-aligned relative-Z crop on live scan batch to match global_map_min/max_z
-  // so stadium ceilings/skybox points never dilute inlier_ratio or waste GICP/KdTree cycles.
-  if (
+  // AND actual prior-map Z bounds so stadium ceilings/open-sky rays never dilute inlier_ratio.
+  const bool use_rel_z_crop =
     has_odom && source_min_rel_z_ < source_max_rel_z_ &&
-    (source_min_rel_z_ > -99.0 || source_max_rel_z_ < 99.0))
-  {
-    const float z_lo = static_cast<float>(odom_body.translation().z() + source_min_rel_z_);
-    const float z_hi = static_cast<float>(odom_body.translation().z() + source_max_rel_z_);
-    auto filtered_batch = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
-    filtered_batch->points.reserve(batch->points.size());
-    for (const auto & pt : batch->points) {
-      if (pt.z >= z_lo && pt.z <= z_hi) {
-        filtered_batch->points.push_back(pt);
-      }
+    (source_min_rel_z_ > -99.0 || source_max_rel_z_ < 99.0);
+  const bool use_target_z_crop = has_target_z_bounds_ && target_z_crop_margin_m_ > 0.0;
+  if (use_rel_z_crop || use_target_z_crop) {
+    float z_lo = -1e6f;
+    float z_hi = 1e6f;
+    if (use_rel_z_crop) {
+      z_lo = static_cast<float>(odom_body.translation().z() + source_min_rel_z_);
+      z_hi = static_cast<float>(odom_body.translation().z() + source_max_rel_z_);
     }
-    if (filtered_batch->points.size() >= 50U) {
-      filtered_batch->width = static_cast<std::uint32_t>(filtered_batch->points.size());
-      filtered_batch->height = 1;
-      filtered_batch->is_dense = true;
-      batch = std::move(filtered_batch);
+    if (use_target_z_crop) {
+      double map_to_odom_z = 0.0;
+      {
+        std::lock_guard<std::mutex> rlock(result_mtx_);
+        map_to_odom_z = previous_result_t_.translation().z();
+      }
+      z_lo = std::max(z_lo, static_cast<float>(target_min_z_ - map_to_odom_z - target_z_crop_margin_m_));
+      z_hi = std::min(z_hi, static_cast<float>(target_max_z_ - map_to_odom_z + target_z_crop_margin_m_));
+    }
+    if (z_lo < z_hi) {
+      auto filtered_batch = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+      filtered_batch->points.reserve(batch->points.size());
+      for (const auto & pt : batch->points) {
+        if (pt.z >= z_lo && pt.z <= z_hi) {
+          filtered_batch->points.push_back(pt);
+        }
+      }
+      if (filtered_batch->points.size() >= 50U) {
+        filtered_batch->width = static_cast<std::uint32_t>(filtered_batch->points.size());
+        filtered_batch->height = 1;
+        filtered_batch->is_dense = true;
+        batch = std::move(filtered_batch);
+      }
     }
   }
 

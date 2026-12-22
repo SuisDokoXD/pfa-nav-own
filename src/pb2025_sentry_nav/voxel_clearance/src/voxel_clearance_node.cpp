@@ -329,6 +329,10 @@ private:
     params_.extra_cloud_floor_cut_m = std::max(0.0, extra_cloud_min_rel_z_);
     params_.min_low_clearance_confirm_frames = declare_parameter<int>(
       "min_low_clearance_confirm_frames", params_.min_low_clearance_confirm_frames);
+    params_.open_sky_clear_frames = declare_parameter<int>(
+      "open_sky_clear_frames", params_.open_sky_clear_frames);
+    params_.min_tall_obstacle_confirm_frames = declare_parameter<int>(
+      "min_tall_obstacle_confirm_frames", params_.min_tall_obstacle_confirm_frames);
     params_.allow_floorless_header_guess = declare_parameter<bool>(
       "allow_floorless_header_guess", params_.allow_floorless_header_guess);
   }
@@ -363,6 +367,10 @@ private:
         params_.mapping_max_range = p.as_double();
       } else if (name == "mapping_wall_hold_sec") {
         params_.mapping_wall_hold_sec = p.as_double();
+      } else if (name == "open_sky_clear_frames") {
+        params_.open_sky_clear_frames = static_cast<int>(p.as_int());
+      } else if (name == "min_tall_obstacle_confirm_frames") {
+        params_.min_tall_obstacle_confirm_frames = static_cast<int>(p.as_int());
       } else if (name == "despeckle_two_cell_open_islands") {
         params_.despeckle_two_cell_open_islands = p.as_bool();
       } else if (name == "require_distinct_scan_confirm") {

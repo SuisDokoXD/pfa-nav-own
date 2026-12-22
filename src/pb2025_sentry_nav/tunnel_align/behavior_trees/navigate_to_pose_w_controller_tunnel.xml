@@ -11,7 +11,7 @@
                               settle_sec="0.30"
                               max_frontier_hops="25">
         <PipelineSequence name="NavigateWithReplanning">
-          <RateController hz="3.0">
+          <RateController hz="6.0">
             <Sequence name="PlanAndSanitizePath">
               <ClampGoalToCostmap input_goal="{goal}"
                                   output_goal="{clamped_goal}"

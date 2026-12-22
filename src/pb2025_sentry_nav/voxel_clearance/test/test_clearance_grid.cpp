@@ -2420,3 +2420,250 @@ TEST(ClearanceGridTest, LoweredLidarOpticalProofRejectsWallOccludedBehindTunnelW
   EXPECT_EQ(grid.queryCell(1.05, 0.05), CellClass::HARD_OBSTACLE);
   EXPECT_EQ(grid.queryCell(1.25, 0.05), CellClass::HARD_OBSTACLE);
 }
+
+TEST(ClearanceGridTest, RealTunnelBeamStillConfirmsAfterCleanFloorSeenFirstAndStaleLatchClearsWhenEmpty)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.low_clearance_latch_time = 18.0;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 1;
+  p.min_low_clearance_confirm_frames = 3;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.open_sky_clear_frames = 5;
+  p.despeckle_isolated_obstacles = true;
+  p.despeckle_two_cell_open_islands = true;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  // Observe clean open floor at x=2.0 m for 5 frames in TOP posture FIRST.
+  // Must NOT permanently poison real tunnel cells!
+  for (int i = 0; i < 5; ++i) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.5, 2.5, -0.5, 0.5, 0.0, 0.05);
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+
+  // Now scan a 0.80 m wide real tunnel with flanking solid walls (y = +-0.45) and 0.25 m beam
+  // across y in [-0.35, +0.35] on 3 distinct scans.
+  for (int i = 0; i < 3; ++i) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.5, 2.5, -0.5, 0.5, 0.0, 0.05);
+    for (int yi = -3; yi <= 4; ++yi) {
+      const double y = -0.05 + 0.10 * yi;
+      pts.push_back({2.05, y, 0.25});
+      pts.push_back({2.05, y, 0.30});
+      pts.push_back({2.05, y, 0.35});
+    }
+    for (double z = 0.05; z <= 0.42; z += 0.05) {
+      pts.push_back({2.05, -0.45, z});
+      pts.push_back({2.05, 0.45, z});
+    }
+    grid.insertPoints(pts, 1.5 + 0.1 * i);
+    grid.classify(1.5 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(2.05, -0.15), CellClass::LOW_CLEARANCE);
+
+  // While overhead bins remain live (t = 3.2 <= 1.7 + 1.5), latch holds.
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.5, 2.5, -0.5, 0.5, 0.0, 0.05);
+  grid.insertPoints(floor_pts, 3.2);
+  grid.classify(3.2);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::LOW_CLEARANCE);
+
+  // After beam bins decay (t > 1.7 + 1.5 = 3.2), 5 pure clean-floor frames clear the stale latch
+  // well before low_clearance_latch_time = 18.0 s.
+  for (int i = 0; i < 5; ++i) {
+    grid.insertPoints(floor_pts, 3.3 + 0.1 * i);
+    grid.classify(3.3 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+}
+
+TEST(ClearanceGridTest, IsolatedDynamicRobotOverhangAndSingleScanGrazeNeverConfirmLowClearance)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.low_clearance_latch_time = 18.0;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 2;
+  p.min_low_clearance_confirm_frames = 3;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.open_sky_clear_frames = 5;
+  p.despeckle_isolated_obstacles = true;
+  p.despeckle_two_cell_open_islands = true;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.5, 2.5, -0.5, 0.5, 0.0, 0.05);
+
+  // (a) 2-cell dynamic robot turret/armor overhang scanned over clean floor for 4 frames
+  // becomes HARD_OBSTACLE, NEVER LOW_CLEARANCE.
+  for (int i = 0; i < 4; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    for (int j = 0; j < 4; ++j) {
+      pts.push_back({2.05, 0.05, 0.25 + 0.02 * j});
+      pts.push_back({2.05, 0.15, 0.25 + 0.02 * j});
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(2.05, 0.15), CellClass::HARD_OBSTACLE);
+
+  // (b) 5-cell wide single-scan grazing burst at t=1.0 followed by floor-only scans at t=1.1..1.4
+  // must NEVER confirm LOW_CLEARANCE.
+  grid.reset();
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+  {
+    std::vector<Point3D> pts = floor_pts;
+    for (int yi = -2; yi <= 2; ++yi) {
+      const double y = 0.05 + 0.10 * yi;
+      pts.push_back({2.05, y, 0.25});
+      pts.push_back({2.05, y, 0.31});
+    }
+    grid.insertPoints(pts, 1.0);
+    grid.classify(1.0);
+    EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+  }
+  for (int i = 1; i <= 4; ++i) {
+    grid.insertPoints(floor_pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+    EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+  }
+
+  // (c) 5-cell-wide spinning robot chassis with 5-cell-wide cantilevered turret rim immediately
+  // adjacent plus a 1-cell protruding barrel tip: ALL overhang & tip cells become HARD_OBSTACLE,
+  // NEVER LOW_CLEARANCE.
+  grid.reset();
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+  for (int i = 0; i < 4; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    for (int yi = -1; yi <= 3; ++yi) {
+      const double y = -0.05 + 0.10 * yi;
+      for (double z = 0.04; z <= 0.34; z += 0.06) {
+        pts.push_back({2.15, y, z});
+      }
+      for (int j = 0; j < 4; ++j) {
+        pts.push_back({2.05, y, 0.25 + 0.02 * j});
+      }
+    }
+    for (int j = 0; j < 4; ++j) {
+      pts.push_back({1.95, 0.05, 0.25 + 0.02 * j});
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+  for (int yi = -1; yi <= 3; ++yi) {
+    const double y = -0.05 + 0.10 * yi;
+    EXPECT_EQ(grid.queryCell(2.05, y), CellClass::HARD_OBSTACLE);
+  }
+  EXPECT_EQ(grid.queryCell(1.95, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, TallNearFieldDynamicBodyConfirmsInTwoFramesWhileThinNoiseTakesFour)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.min_obstacle_confirm_frames = 4;
+  p.min_tall_obstacle_confirm_frames = 2;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  auto pushFrame = [&](double t) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.2, 2.8, -0.8, 0.8, 0.0, 0.05);
+    // Tall dense robot body at (2.05, 0.05): span 0.30 m >= 0.22 m, 6 pts >= 4
+    for (int j = 0; j < 6; ++j) {
+      pts.push_back({2.05, 0.05, 0.04 + 0.06 * j});
+    }
+    // Thin low noise/curb-like blob at (2.05, -0.45): span 0.16 m < 0.22 m
+    pts.push_back({2.05, -0.45, 0.04});
+    pts.push_back({2.05, -0.45, 0.12});
+    pts.push_back({2.05, -0.45, 0.20});
+    grid.insertPoints(pts, t);
+    grid.classify(t);
+  };
+
+  pushFrame(1.0);
+  EXPECT_NE(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_NE(grid.queryCell(2.05, -0.45), CellClass::HARD_OBSTACLE);
+
+  pushFrame(1.1);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_NE(grid.queryCell(2.05, -0.45), CellClass::HARD_OBSTACLE);
+
+  pushFrame(1.2);
+  pushFrame(1.3);
+  EXPECT_EQ(grid.queryCell(2.05, -0.45), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, DepartedPersistentDynamicObstacleClearsQuicklyWhenCleanFloorReturns)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.transient_obstacle_decay_time = 0.30;
+  p.persistent_obstacle_hits = 5;
+  p.min_obstacle_confirm_frames = 2;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  // Establish ground memory first
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.5, 2.5, -0.5, 0.5, 0.0, 0.05);
+  grid.insertPoints(floor_pts, 0.9);
+  grid.classify(0.9);
+
+  // Stationary robot sits at (2.05, 0.05) for 6 scans (> persistent_obstacle_hits=5)
+  for (int i = 0; i < 6; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    for (int j = 0; j < 5; ++j) {
+      pts.push_back({2.05, 0.05, 0.06 + 0.06 * j});
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+
+  // Robot drives away; only clean flat floor hits (2.05, 0.05) for 0.40s (> 0.30s, << 1.50s)
+  for (int i = 0; i < 4; ++i) {
+    grid.insertPoints(floor_pts, 1.6 + 0.1 * i);
+    grid.classify(1.6 + 0.1 * i);
+  }
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+}

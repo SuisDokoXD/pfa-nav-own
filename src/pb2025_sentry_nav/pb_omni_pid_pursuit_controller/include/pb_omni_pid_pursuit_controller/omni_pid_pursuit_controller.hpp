@@ -326,6 +326,13 @@ private:
   int repulsion_cost_threshold_{120};
   double repulsion_gain_{0.40};
   double max_repulsion_vel_{0.35};
+  bool enable_open_field_detour_{true};
+  double detour_probe_dist_m_{0.60};
+  double detour_max_speed_{0.95};
+  double detour_evade_speed_{0.55};
+  double detour_max_duration_sec_{3.0};
+  int prev_detour_side_sign_{0};
+  double detour_active_sec_{0.0};
   tf2::Duration transform_tolerance_;
 
   nav_msgs::msg::Path global_plan_;

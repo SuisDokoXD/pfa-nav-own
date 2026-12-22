@@ -493,10 +493,11 @@ controller_server:
       profile_max_decel: 2.0
       profile_horizon_m: 2.2
       enable_soft_costmap_repulsion: true
-      repulsion_sample_radius_m: 0.28
-      repulsion_cost_threshold: 180
-      repulsion_gain: 0.30
-      max_repulsion_vel: 0.25
+      repulsion_sample_radius_m: 0.36
+      repulsion_cost_threshold: 140
+      repulsion_gain: 0.55
+      max_repulsion_vel: 0.50
+      enable_open_field_detour: true
 
 local_costmap:
   local_costmap:

@@ -81,6 +81,8 @@ voxel_clearance:
     # Real-hardware persistence (0.50 s) suppresses transient wheel-vibration wobble specks without
     # delaying real wall/tunnel registration (keep simulation YAML at 4).
     min_obstacle_confirm_frames: 5
+    min_tall_obstacle_confirm_frames: 2
+    open_sky_clear_frames: 5
     require_distinct_scan_confirm: true
     confirm_min_scan_dt: 0.04
     min_low_clearance_confirm_frames: 3

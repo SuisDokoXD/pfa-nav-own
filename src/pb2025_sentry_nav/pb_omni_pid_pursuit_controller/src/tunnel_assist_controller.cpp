@@ -1442,11 +1442,13 @@ void TunnelAssistController::stepOpenFieldLocked(
   publishTunnelAxis(locked_axis_rad_);
   publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
 
-  char buf[160];
+  char buf[192];
   std::snprintf(
-    buf, sizeof(buf), "axis=%.1fdeg dist=%.2fm dv=%.2fm mask_centered=%d",
+    buf, sizeof(buf), "axis=%.1fdeg dist=%.2fm dv=%.2fm mask_centered=%d by_lc=%d by_nw=%d",
     locked_axis_rad_ * 180.0 / kPi, trig.dist_along_path_m, stage_dv,
-    doorway_mask_centered_ ? 1 : 0);
+    doorway_mask_centered_ ? 1 : 0,
+    trig.by_low_clearance ? 1 : 0,
+    trig.by_narrow_walls ? 1 : 0);
   setStateLocked(TunnelState::PRE_ALIGN_APPROACH, now_t, buf);
   publishStatus(buf);
 

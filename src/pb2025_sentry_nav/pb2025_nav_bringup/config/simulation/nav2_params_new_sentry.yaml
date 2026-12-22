@@ -486,10 +486,11 @@ controller_server:
       profile_max_decel: 2.0                            # 入弯前瞻最大减速度 (m/s^2)
       profile_horizon_m: 2.2                            # 曲率前瞻窗口长度 (m)
       enable_soft_costmap_repulsion: true               # 开阔地势场微调避让（过洞期间严格禁用）
-      repulsion_sample_radius_m: 0.28                   # 局部代价图 8 向采样半径 (m)
-      repulsion_cost_threshold: 180                     # 触发软排斥的膨胀代价值阈值
-      repulsion_gain: 0.30                              # 势场排斥速度增益
-      max_repulsion_vel: 0.25                           # 软排斥速度上限 (m/s)
+      repulsion_sample_radius_m: 0.36                   # 局部代价图 8 向采样半径 (m)
+      repulsion_cost_threshold: 140                     # 触发软排斥的膨胀代价值阈值
+      repulsion_gain: 0.55                              # 势场排斥速度增益
+      max_repulsion_vel: 0.50                           # 软排斥速度上限 (m/s)
+      enable_open_field_detour: true                    # 开阔地遇动态车阻挡时切向滑移绕行
 
 
 local_costmap:
