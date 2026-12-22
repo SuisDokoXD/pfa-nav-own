@@ -255,6 +255,41 @@ bool refineUnmaskedDoorwayCenter(
   const tunnel_align::TunnelEstimate & est,
   bool has_static_mask);
 
+/// Compute confirmation ticks required before OPEN_FIELD -> PRE_ALIGN_APPROACH.
+/// Enables close-range fast-confirm both for static-mask doorways and for aligned,
+/// confirmed unmasked SLAM doorways so TunnelAssistController takes over before
+/// OmniPidPursuitController's 0.60 m local-costmap collision check brakes at narrow mouths.
+int computeTunnelTriggerConfirmTicks(
+  int base_confirm_ticks,
+  bool has_mask_anchor,
+  double dist_along_path_m,
+  double stage_dv_m,
+  bool by_low_clearance,
+  double corridor_width_m);
+
+/// Overhead-beam lookahead distance (m) during PRE_ALIGN_APPROACH.
+/// Keeps 1.15 m on uphill ramps (climb_sin > 0.04) so the lowered belly never snags a ramp lip;
+/// widens unmasked flat-ground lookahead to 2.00 m (masked stays 1.65 m).
+double computePreAlignBeamLookaheadM(bool doorway_mask_centered, double climb_sin);
+
+/// Overhead-beam lookahead distance (m) during ENTRY_GATE.
+/// Keeps 0.95 m on uphill ramps (climb_sin > 0.04); widens flat-ground lookahead to 2.15 m
+/// so staging 0.65 m before outer tunnel side walls still detects the central low beam once
+/// at ENTRY_GATE instead of starting at TOP and braking again mid-corridor.
+double computeEntryGateBeamLookaheadM(double climb_sin);
+
+/// Decide whether CORRIDOR_TRAVERSE should keep publishing `tunnel_ahead_hint=true`.
+/// Releases the hint early once PAST_BEAM, clear of bilateral/single exit walls, and at least
+/// min(0.25 m, 0.5 * exit_clear_distance_m) into open exit space so TrimUnsafeGoalPath can
+/// sanitize wall-hugging goals before EXIT_RESTORE hands control back to OPEN_FIELD.
+bool shouldPublishTraverseAheadHint(
+  BeamPhase beam_phase,
+  bool eligible_for_exit,
+  bool walls_valid,
+  bool single_wall_too_close,
+  double corridor_open_dist_m,
+  double exit_clear_distance_m);
+
 struct BlockedTunnelEntry
 {
   double x = 0.0;
@@ -468,6 +503,7 @@ private:
   uint8_t target_lower_pos_ = 1U;
   bool lifter_commanded_lower_ = false;
   bool lifter_commanded_top_ = false;
+  bool entry_saw_beam_ = false;
   rclcpp::Time lifter_cmd_time_{0, 0, RCL_ROS_TIME};
   bool tried_middle_this_traverse_ = false;
   bool middle_stalled_this_traverse_ = false;

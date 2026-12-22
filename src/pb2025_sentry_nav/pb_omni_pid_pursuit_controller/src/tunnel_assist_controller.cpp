@@ -212,6 +212,66 @@ std::vector<tunnel_align::Point2D> BlockedTunnelRegistry::generateObstaclePoints
   return pts;
 }
 
+int computeTunnelTriggerConfirmTicks(
+  int base_confirm_ticks,
+  bool has_mask_anchor,
+  double dist_along_path_m,
+  double stage_dv_m,
+  bool by_low_clearance,
+  double corridor_width_m)
+{
+  const int req = std::max(1, base_confirm_ticks);
+  if (has_mask_anchor) {
+    if (dist_along_path_m <= 0.75) {
+      return 1;
+    }
+    if (dist_along_path_m <= 1.35) {
+      return std::min(req, 2);
+    }
+    return req;
+  }
+  const bool narrow_or_beam =
+    by_low_clearance || (corridor_width_m > 0.1 && corridor_width_m <= 0.86);
+  if (narrow_or_beam && std::abs(stage_dv_m) <= 0.30) {
+    if (dist_along_path_m <= 0.60) {
+      return 1;
+    }
+    if (dist_along_path_m <= 0.90) {
+      return std::min(req, 2);
+    }
+  }
+  return req;
+}
+
+double computePreAlignBeamLookaheadM(bool doorway_mask_centered, double climb_sin)
+{
+  if (doorway_mask_centered) {
+    return 1.65;
+  }
+  return (climb_sin > 0.04) ? 1.15 : 2.00;
+}
+
+double computeEntryGateBeamLookaheadM(double climb_sin)
+{
+  return (climb_sin > 0.04) ? 0.95 : 2.15;
+}
+
+bool shouldPublishTraverseAheadHint(
+  BeamPhase beam_phase,
+  bool eligible_for_exit,
+  bool walls_valid,
+  bool single_wall_too_close,
+  double corridor_open_dist_m,
+  double exit_clear_distance_m)
+{
+  const double early_release_dist = std::min(0.25, 0.5 * std::max(0.0, exit_clear_distance_m));
+  const bool cleanly_exiting_open =
+    (beam_phase == BeamPhase::PAST_BEAM) && eligible_for_exit &&
+    !walls_valid && !single_wall_too_close &&
+    (corridor_open_dist_m >= early_release_dist);
+  return !cleanly_exiting_open;
+}
+
 void updateTraverseBeamPhase(
   bool overhead_now,
   bool beam_under_or_near,
@@ -1010,6 +1070,7 @@ void TunnelAssistController::setStateLocked(
     beam_phase_ = BeamPhase::BEFORE_BEAM;
     lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
+    entry_saw_beam_ = false;
     tried_middle_this_traverse_ = false;
     middle_stalled_this_traverse_ = false;
     stall_unstick_count_ = 0;
@@ -1022,9 +1083,11 @@ void TunnelAssistController::setStateLocked(
   } else if (next == TunnelState::PRE_ALIGN_APPROACH) {
     lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
+    entry_saw_beam_ = false;
     front_blocked_active_ = false;
   } else if (next == TunnelState::ENTRY_GATE) {
     front_blocked_active_ = false;
+    entry_saw_beam_ = lifter_commanded_lower_;
     // Preserve lifter_commanded_lower_ & lifter_cmd_time_ if PRE_ALIGN_APPROACH already
     // triggered rolling pre-lower, so ENTRY_GATE does not re-issue duplicate lifter commands.
     centering_start_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
@@ -1354,16 +1417,10 @@ void TunnelAssistController::stepOpenFieldLocked(
 
   ahead_confirm_ticks_++;
   publishAheadHint(true, chk_heading, trig.dist_along_path_m);
-  int req_confirm = std::max(1, cfg_.auto_trigger_confirm_ticks);
-  if (perception_.usingStaticTunnelMask() && mask_centered) {
-    // Verified static-mask doorway: fast-confirm at close range (especially after sharp 90-deg
-    // corner turns) so PRE_ALIGN_APPROACH engages before Pure Pursuit hits doorway costmap walls.
-    if (trig.dist_along_path_m <= 0.75) {
-      req_confirm = 1;
-    } else if (trig.dist_along_path_m <= 1.35) {
-      req_confirm = std::min(req_confirm, 2);
-    }
-  }
+  const int req_confirm = computeTunnelTriggerConfirmTicks(
+    cfg_.auto_trigger_confirm_ticks,
+    perception_.usingStaticTunnelMask() && mask_centered,
+    trig.dist_along_path_m, stage_dv, trig.by_low_clearance, chk_dw.opening_width_m);
   if (ahead_confirm_ticks_ < req_confirm) {
     return;
   }
@@ -1457,7 +1514,7 @@ void TunnelAssistController::stepPreAlignApproachLocked(
   // overlaps cleanly with the final 0.70 m approach instead of stopping cold at the doorway.
   // Keep tight 0.25 m gate on uphill ramps (climb_sin > 0.04) so the lowered belly never snags
   // on a ramp lip before the overhead beam.
-  const double beam_lookahead_m = doorway_mask_centered_ ? 1.65 : 1.15;
+  const double beam_lookahead_m = computePreAlignBeamLookaheadM(doorway_mask_centered_, climb_sin);
   const bool beam_near =
     cfg_.enable_lifter_control &&
     perception_.hasLowClearanceAlongAxis(
@@ -1615,11 +1672,18 @@ void TunnelAssistController::stepEntryGateLocked(
   const bool yaw_ok = !lifter.valid || lifter.yaw_aligned || (elapsed >= cfg_.align_timeout_sec);
 
   // 2. Lifter lowering gate (only lower AFTER yaw_ok so gimbal forward-lock finishes at TOP!)
+  const double climb_sin = perception_.computeClimbSin(locked_axis_rad_);
+  const double entry_beam_lookahead_m = computeEntryGateBeamLookaheadM(climb_sin);
+  const bool beam_seen_now =
+    overhead_at_robot ||
+    perception_.hasLowClearanceAlongAxis(
+      pose.pos, locked_axis_rad_, -0.25, entry_beam_lookahead_m, 0.24, 1);
+  if (beam_seen_now) {
+    entry_saw_beam_ = true;
+  }
   const bool need_lower =
     cfg_.enable_lifter_control &&
-    (!cfg_.lifter_lower_only_on_low_clearance ||
-     overhead_at_robot ||
-     perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 0.95, 0.24, 1));
+    (!cfg_.lifter_lower_only_on_low_clearance || entry_saw_beam_);
 
   bool lifter_ok = true;
   if (need_lower && lifter.valid) {
@@ -1778,7 +1842,6 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   publishCmdSpin(0.0);
   publishTunnelAxis(locked_axis_rad_);
   publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
-  publishAheadHint(true, locked_axis_rad_, 0.2);
 
   // Mid-tunnel dynamic goal change / confirmed plan reversal -> smooth centered BACK_OUT!
   if (plan_reversal_triggered_) {
@@ -1864,6 +1927,14 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   }
   last_traverse_odom_ = pose.pos;
   has_last_traverse_odom_ = true;
+
+  const bool keep_ahead_hint = shouldPublishTraverseAheadHint(
+    beam_phase_, eligible_for_exit, est.valid, single_wall_exit.single_wall_too_close,
+    corridor_open_dist_, cfg_.exit_clear_distance);
+  publishAheadHint(
+    keep_ahead_hint,
+    keep_ahead_hint ? locked_axis_rad_ : 0.0,
+    keep_ahead_hint ? 0.2 : 0.0);
 
   // Check tunnel exit completion -> EXIT_RESTORE
   const bool exited_corridor =

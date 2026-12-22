@@ -443,4 +443,49 @@ TEST(AxisRefinementTest, UnmaskedDoorwayCenterRefinesLaterallyOntoBilateralWalls
   EXPECT_NEAR(dw.y, 0.00, 1e-3);
 }
 
+TEST(TriggerConfirmTicksTest, UnmaskedCloseAlignedNarrowOrBeamFastConfirms)
+{
+  // Static mask behavior unchanged
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, true, 0.70, 0.50, false, 1.0), 1);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, true, 1.20, 0.50, false, 1.0), 2);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, true, 1.50, 0.10, true, 0.80), 4);
+
+  // Unmasked close-range aligned narrow wall or low-clearance beam fast-confirms
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.55, 0.15, true, 0.0), 1);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.60, -0.30, false, 0.80), 1);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.85, 0.20, false, 0.84), 2);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.90, 0.00, true, 0.95), 2);
+
+  // Misaligned, wide (no beam), or far unmasked triggers keep full confirmation ticks
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.50, 0.31, true, 0.80), 4);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.50, 0.10, false, 0.90), 4);
+  EXPECT_EQ(computeTunnelTriggerConfirmTicks(4, false, 0.95, 0.05, true, 0.80), 4);
+}
+
+TEST(BeamLookaheadTest, WidensFlatGroundWithoutChangingUphillRampGates)
+{
+  EXPECT_DOUBLE_EQ(computePreAlignBeamLookaheadM(true, 0.0), 1.65);
+  EXPECT_DOUBLE_EQ(computePreAlignBeamLookaheadM(true, 0.10), 1.65);
+  EXPECT_DOUBLE_EQ(computePreAlignBeamLookaheadM(false, 0.0), 2.00);
+  EXPECT_DOUBLE_EQ(computePreAlignBeamLookaheadM(false, 0.04), 2.00);
+  EXPECT_DOUBLE_EQ(computePreAlignBeamLookaheadM(false, 0.08), 1.15);
+
+  EXPECT_DOUBLE_EQ(computeEntryGateBeamLookaheadM(0.0), 2.15);
+  EXPECT_DOUBLE_EQ(computeEntryGateBeamLookaheadM(0.04), 2.15);
+  EXPECT_DOUBLE_EQ(computeEntryGateBeamLookaheadM(0.08), 0.95);
+}
+
+TEST(TraverseAheadHintReleaseTest, ReleasesHintEarlyOnceCleanlyPastBeamAndWalls)
+{
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::BEFORE_BEAM, true, false, false, 0.40, 0.50));
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::UNDER_BEAM, true, false, false, 0.40, 0.50));
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, false, false, false, 0.40, 0.50));
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, true, false, 0.40, 0.50));
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, true, 0.40, 0.50));
+  EXPECT_TRUE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, false, 0.24, 0.50));
+
+  EXPECT_FALSE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, false, 0.25, 0.50));
+  EXPECT_FALSE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, false, 0.15, 0.30));
+}
+
 }  // namespace pb_omni_pid_pursuit_controller
