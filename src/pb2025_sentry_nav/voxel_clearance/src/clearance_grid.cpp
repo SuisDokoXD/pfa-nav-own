@@ -226,6 +226,7 @@ void ClearanceGrid::resetColumnPreservingBins(Column & col, int world_ix, int wo
   col.mapping_wall_y = 0.0;
   col.mapping_wall_z = 0.0;
   col.confirmed_low_clearance = false;
+  col.fast_prior_dynamic = false;
   col.last_ground_z = 0.0;
   col.last_ground_stamp = -1e9;
   col.last_confirm_obs_stamp = -1e9;
@@ -439,7 +440,8 @@ void ClearanceGrid::insertPoints(
 void ClearanceGrid::classify(
   double now_sec,
   const std::function<bool(double, double)> & is_tunnel_mask_cell,
-  bool emit_mapping_cells)
+  bool emit_mapping_cells,
+  const std::function<bool(double, double)> & is_prior_open_floor)
 {
   classified_cells_.clear();
   mapping_cells_.clear();
@@ -486,6 +488,7 @@ void ClearanceGrid::classify(
       ((now_sec - col->last_ground_stamp) <= params_.ground_memory_time);
     col->is_traversable_ground = false;
     col->is_step_obstacle = false;
+    col->fast_prior_dynamic = false;
     col->hard_reason = 0;
     col->has_overhead = false;
     col->overhead_thick = false;
@@ -532,6 +535,9 @@ void ClearanceGrid::classify(
       double fresh_min_z = std::numeric_limits<double>::infinity();
       double fresh_max_z = -std::numeric_limits<double>::infinity();
       uint32_t fresh_pts = 0;
+      double cur_min_z = std::numeric_limits<double>::infinity();
+      double cur_max_z = -std::numeric_limits<double>::infinity();
+      uint32_t cur_pts = 0;
       bool has_old_tail = false;
 
       size_t bw = 0;
@@ -557,6 +563,15 @@ void ClearanceGrid::classify(
             fresh_max_z = bins[br].max_z;
           }
           fresh_pts += bins[br].count;
+          if (age <= 0.16) {
+            if (bins[br].min_z < cur_min_z) {
+              cur_min_z = bins[br].min_z;
+            }
+            if (bins[br].max_z > cur_max_z) {
+              cur_max_z = bins[br].max_z;
+            }
+            cur_pts += bins[br].count;
+          }
         } else if (age > 0.35) {
           has_old_tail = true;
         }
@@ -581,6 +596,33 @@ void ClearanceGrid::classify(
           const ZBin & bin = bins[pr];
           const double age = now_sec - bin.last_stamp;
           if (age > params_.transient_obstacle_decay_time && bin.min_z > fresh_max_z + 0.08) {
+            continue;
+          }
+          if (pw != pr) {
+            bins[pw] = bin;
+          }
+          ++pw;
+        }
+        bins.resize(pw);
+      }
+
+      // Prior-map 2-scan residual clear strictly inside eroded static open floor: require 2
+      // consecutive clean-floor scans (age <= 0.16 s) with no elevated hits before dropping older
+      // elevated bins (age > 0.16 s), preventing single-scan Mid-360 petal gaps from punching holes
+      // in live spinning robots while still clearing departed robots well before decay_time.
+      if (!frozen_ && params_.prior_open_floor_fast_dynamic && is_prior_open_floor &&
+          !col->confirmed_low_clearance &&
+          cur_pts >= 2 && std::isfinite(cur_min_z) && std::isfinite(cur_max_z) &&
+          (cur_max_z - cur_min_z) <= 0.08 &&
+          pose_initialized_ && std::abs(cur_min_z - base_z_) <= params_.max_step_height &&
+          !(is_tunnel_mask_cell && is_tunnel_mask_cell(col_cx, col_cy)) &&
+          is_prior_open_floor(col_cx, col_cy))
+      {
+        size_t pw = 0;
+        for (size_t pr = 0; pr < bins.size(); ++pr) {
+          const ZBin & bin = bins[pr];
+          const double age = now_sec - bin.last_stamp;
+          if (age > 0.16 && bin.min_z > cur_max_z + 0.04) {
             continue;
           }
           if (pw != pr) {
@@ -2204,6 +2246,49 @@ void ClearanceGrid::classify(
     }
   }
 
+  // Pass 4c: Prior-map 1-frame confirmation for dense >= 3-cell thick tall bodies strictly inside
+  // eroded static open floor (single-cell specks & cells near walls still take multi-frame confirm).
+  if (params_.prior_open_floor_fast_dynamic && is_prior_open_floor) {
+    for (Column * col : active_cols) {
+      if (col->classification != CellClass::HARD_OBSTACLE ||
+          !col->cluster0_thick || col->cluster0_height_span < 0.20 ||
+          col->cluster0_points < 4U)
+      {
+        continue;
+      }
+      const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
+      const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
+      const double dx = cx - robot_x_;
+      const double dy = cy - robot_y_;
+      if (pose_initialized_ && (dx * dx + dy * dy) > 4.5 * 4.5) {
+        continue;
+      }
+      if (!is_prior_open_floor(cx, cy)) {
+        continue;
+      }
+      int thick_nb = 0;
+      for (int ody = -1; ody <= 1 && thick_nb < 2; ++ody) {
+        for (int odx = -1; odx <= 1; ++odx) {
+          if (odx == 0 && ody == 0) {
+            continue;
+          }
+          const Column * nb = findColumn(col->world_ix + odx, col->world_iy + ody);
+          if (nb && nb->active && nb->classification == CellClass::HARD_OBSTACLE &&
+              nb->cluster0_thick && nb->cluster0_height_span >= 0.16)
+          {
+            ++thick_nb;
+            if (thick_nb >= 2) {
+              break;
+            }
+          }
+        }
+      }
+      if (thick_nb >= 2) {
+        col->fast_prior_dynamic = true;
+      }
+    }
+  }
+
   // Pass 5: Temporal confirmation for HARD_OBSTACLE and LOW_CLEARANCE to prevent 1-frame glitches
   // from getting stamped into /map or latched for seconds into low_clearance_map.
   const int min_confirm = std::max(1, params_.min_obstacle_confirm_frames);
@@ -2273,9 +2358,12 @@ void ClearanceGrid::classify(
         col->pure_free_frames = 0;
       }
       int eff_min_confirm = min_confirm;
-      if (params_.min_tall_obstacle_confirm_frames > 0 &&
-          col->cluster0_thick && col->cluster0_height_span >= 0.22 &&
-          col->cluster0_points >= 4 && (!pose_initialized_ || c_r2 <= 3.5 * 3.5))
+      if (col->fast_prior_dynamic) {
+        eff_min_confirm = 1;
+      } else if (
+        params_.min_tall_obstacle_confirm_frames > 0 &&
+        col->cluster0_thick && col->cluster0_height_span >= 0.22 &&
+        col->cluster0_points >= 4 && (!pose_initialized_ || c_r2 <= 3.5 * 3.5))
       {
         eff_min_confirm = std::min(min_confirm, params_.min_tall_obstacle_confirm_frames);
       }
@@ -2546,6 +2634,9 @@ void ClearanceGrid::classify(
       out.clearance_m = col->latched_clearance_m;
     }
     out.classification = col->classification;
+    out.is_dynamic_candidate =
+      (out.classification == CellClass::HARD_OBSTACLE) && out.is_live &&
+      static_cast<bool>(is_prior_open_floor) && is_prior_open_floor(cell_x, cell_y);
     if (col->classification == CellClass::HARD_OBSTACLE) {
       if (do_mapping_hold) {
         col->mapping_wall_until = now_sec + params_.mapping_wall_hold_sec;

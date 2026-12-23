@@ -38,6 +38,7 @@
 #include "tf2_sensor_msgs/tf2_sensor_msgs.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "voxel_clearance/clearance_grid.hpp"
+#include "voxel_clearance/dynamic_obstacle_tracker.hpp"
 #include "voxel_clearance/pose_sync_utils.hpp"
 
 namespace voxel_clearance
@@ -147,6 +148,8 @@ public:
       "low_clearance_map", rclcpp::QoS(2).reliable());
     pub_markers_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(
       "clearance_markers", rclcpp::QoS(2).reliable());
+    pub_dyn_markers_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(
+      "dynamic_prediction_markers", rclcpp::QoS(2).reliable());
 
     sub_odom_ = this->create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, 5,
@@ -177,6 +180,17 @@ public:
             tunnel_mask_.info.resolution, tunnel_mask_.header.frame_id.c_str());
         },
         mask_sub_opts);
+    }
+    if (!prior_map_topic_.empty()) {
+      rclcpp::SubscriptionOptions map_sub_opts;
+      map_sub_opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+      sub_prior_map_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
+        prior_map_topic_, rclcpp::QoS(1).transient_local().reliable(),
+        [this](const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg) {
+          std::lock_guard<std::mutex> lock(mtx_);
+          buildPriorOpenFloorMaskLocked(*msg);
+        },
+        map_sub_opts);
     }
 
     for (const auto & topic : extra_cloud_topics_) {
@@ -335,6 +349,101 @@ private:
       "min_tall_obstacle_confirm_frames", params_.min_tall_obstacle_confirm_frames);
     params_.allow_floorless_header_guess = declare_parameter<bool>(
       "allow_floorless_header_guess", params_.allow_floorless_header_guess);
+    params_.prior_open_floor_fast_dynamic = declare_parameter<bool>(
+      "prior_open_floor_fast_dynamic", params_.prior_open_floor_fast_dynamic);
+
+    prior_map_topic_ = declare_parameter<std::string>("prior_map_topic", "");
+    prior_open_floor_margin_m_ =
+      std::max(0.0, declare_parameter<double>("prior_open_floor_margin_m", 0.25));
+    enable_dynamic_prediction_ = declare_parameter<bool>("enable_dynamic_prediction", false);
+    log_dynamic_tracker_stats_ = declare_parameter<bool>("log_dynamic_tracker_stats", false);
+    dyn_params_.cell_resolution_m = params_.xy_resolution;
+    dyn_params_.min_predict_speed_mps =
+      declare_parameter<double>("dyn_min_predict_speed_mps", dyn_params_.min_predict_speed_mps);
+    dyn_params_.predict_horizon_sec =
+      declare_parameter<double>("dyn_predict_horizon_sec", dyn_params_.predict_horizon_sec);
+    dyn_params_.min_soft_cost =
+      declare_parameter<int>("dyn_min_soft_cost", dyn_params_.min_soft_cost);
+    dyn_params_.max_soft_cost =
+      declare_parameter<int>("dyn_max_soft_cost", dyn_params_.max_soft_cost);
+    dyn_tracker_.setParams(dyn_params_);
+  }
+
+  void buildPriorOpenFloorMaskLocked(const nav_msgs::msg::OccupancyGrid & msg)
+  {
+    has_prior_open_floor_ = false;
+    prior_open_floor_mask_.clear();
+    prior_map_info_ = msg.info;
+    prior_map_frame_ = msg.header.frame_id.empty() ? std::string("map") : msg.header.frame_id;
+    const int w = static_cast<int>(msg.info.width);
+    const int h = static_cast<int>(msg.info.height);
+    if (w <= 0 || h <= 0 || msg.info.resolution <= 1e-6f ||
+        msg.data.size() < static_cast<size_t>(w) * static_cast<size_t>(h))
+    {
+      return;
+    }
+    const int rad = std::max(
+      0, static_cast<int>(std::ceil(prior_open_floor_margin_m_ / msg.info.resolution)));
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> horiz(total, 0U);
+    prior_open_floor_mask_.assign(total, 0U);
+    for (int y = 0; y < h; ++y) {
+      const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+      int bad_count = 0;
+      for (int x = 0; x <= std::min(w - 1, rad); ++x) {
+        if (msg.data[row + static_cast<size_t>(x)] != 0) {
+          ++bad_count;
+        }
+      }
+      for (int x = 0; x < w; ++x) {
+        if (bad_count == 0) {
+          horiz[row + static_cast<size_t>(x)] = 1U;
+        }
+        const int leave = x - rad;
+        const int enter = x + rad + 1;
+        if (leave >= 0 && msg.data[row + static_cast<size_t>(leave)] != 0) {
+          --bad_count;
+        }
+        if (enter < w && msg.data[row + static_cast<size_t>(enter)] != 0) {
+          ++bad_count;
+        }
+      }
+    }
+    size_t open_cells = 0U;
+    for (int x = 0; x < w; ++x) {
+      int bad_count = 0;
+      for (int y = 0; y <= std::min(h - 1, rad); ++y) {
+        if (horiz[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] == 0U) {
+          ++bad_count;
+        }
+      }
+      for (int y = 0; y < h; ++y) {
+        if (bad_count == 0) {
+          prior_open_floor_mask_[static_cast<size_t>(y) * static_cast<size_t>(w) +
+                                 static_cast<size_t>(x)] = 1U;
+          ++open_cells;
+        }
+        const int leave = y - rad;
+        const int enter = y + rad + 1;
+        if (leave >= 0 &&
+            horiz[static_cast<size_t>(leave) * static_cast<size_t>(w) +
+                  static_cast<size_t>(x)] == 0U)
+        {
+          --bad_count;
+        }
+        if (enter < h &&
+            horiz[static_cast<size_t>(enter) * static_cast<size_t>(w) +
+                  static_cast<size_t>(x)] == 0U)
+        {
+          ++bad_count;
+        }
+      }
+    }
+    has_prior_open_floor_ = true;
+    RCLCPP_INFO(
+      get_logger(),
+      "Received static prior_map (%dx%d res=%.3fm frame=%s): eroded open floor=%zu cells (margin=%.2fm)",
+      w, h, msg.info.resolution, prior_map_frame_.c_str(), open_cells, prior_open_floor_margin_m_);
   }
 
   rcl_interfaces::msg::SetParametersResult onParametersSet(
@@ -395,6 +504,15 @@ private:
         output_projected_z_ = p.as_double();
       } else if (name == "log_classify_stats") {
         log_classify_stats_ = p.as_bool();
+      } else if (name == "prior_open_floor_fast_dynamic") {
+        params_.prior_open_floor_fast_dynamic = p.as_bool();
+      } else if (name == "enable_dynamic_prediction") {
+        enable_dynamic_prediction_ = p.as_bool();
+        if (!enable_dynamic_prediction_) {
+          dyn_tracker_.reset();
+        }
+      } else if (name == "log_dynamic_tracker_stats") {
+        log_dynamic_tracker_stats_ = p.as_bool();
       } else if (name == "extra_cloud_tag_filter_mask") {
         extra_cloud_tag_filter_mask_ =
           static_cast<uint8_t>(std::clamp<int64_t>(p.as_int(), 0, 255));
@@ -468,6 +586,42 @@ private:
     const double base_z = computeGroundBaseZ(
       latest_lidar_odom_tf_, latest_t_l2b_, has_latest_t_l2b_, current_lidar_z_offset_);
     const double odom_t = rclcpp::Time(msg->header.stamp).seconds();
+    if (has_vel_odom_pose_ && odom_t > 0.0) {
+      if (odom_t < prev_vel_odom_stamp_ - 0.5) {
+        robot_vx_ = 0.0;
+        robot_vy_ = 0.0;
+        prev_vel_odom_x_ = robot_x_;
+        prev_vel_odom_y_ = robot_y_;
+        prev_vel_odom_stamp_ = odom_t;
+      } else {
+        const double vdt = odom_t - prev_vel_odom_stamp_;
+        if (vdt >= 0.005 && vdt <= 0.5) {
+          double ivx = (robot_x_ - prev_vel_odom_x_) / vdt;
+          double ivy = (robot_y_ - prev_vel_odom_y_) / vdt;
+          const double ispd = std::hypot(ivx, ivy);
+          if (ispd > 4.0 && ispd > 1e-6) {
+            ivx *= 4.0 / ispd;
+            ivy *= 4.0 / ispd;
+          }
+          robot_vx_ = 0.4 * ivx + 0.6 * robot_vx_;
+          robot_vy_ = 0.4 * ivy + 0.6 * robot_vy_;
+          prev_vel_odom_x_ = robot_x_;
+          prev_vel_odom_y_ = robot_y_;
+          prev_vel_odom_stamp_ = odom_t;
+        } else if (vdt > 0.5) {
+          robot_vx_ = 0.0;
+          robot_vy_ = 0.0;
+          prev_vel_odom_x_ = robot_x_;
+          prev_vel_odom_y_ = robot_y_;
+          prev_vel_odom_stamp_ = odom_t;
+        }
+      }
+    } else if (odom_t > 0.0) {
+      has_vel_odom_pose_ = true;
+      prev_vel_odom_x_ = robot_x_;
+      prev_vel_odom_y_ = robot_y_;
+      prev_vel_odom_stamp_ = odom_t;
+    }
     if (has_odom_ && !(freeze_during_lift_ && !lifter_transformable_)) {
       const double dbz = std::abs(base_z - latest_base_z_);
       const double cos_tilt = std::clamp(latest_lidar_odom_tf_.getBasis()[2][2], -1.0, 1.0);
@@ -989,11 +1143,79 @@ private:
           };
         }
       }
-      grid_.classify(now_sec, mask_query, want_mapping);
+      std::function<bool(double, double)> prior_open_floor_query;
+      if (has_prior_open_floor_) {
+        tf2::Transform tf_pf_from_odom = tf2::Transform::getIdentity();
+        bool tf_ok = (prior_map_frame_ == odom_frame_);
+        if (!tf_ok) {
+          try {
+            if (tf_buffer_->canTransform(prior_map_frame_, odom_frame_, tf2::TimePointZero)) {
+              auto tf_msg =
+                tf_buffer_->lookupTransform(prior_map_frame_, odom_frame_, tf2::TimePointZero);
+              tf2::fromMsg(tf_msg.transform, tf_pf_from_odom);
+              tf_ok = true;
+            }
+          } catch (const tf2::TransformException &) {
+            tf_ok = false;
+          }
+        }
+        if (tf_ok) {
+          const auto & info = prior_map_info_;
+          const double inv_p_res = 1.0 / static_cast<double>(info.resolution);
+          const auto & b = tf_pf_from_odom.getBasis();
+          const auto & o = tf_pf_from_odom.getOrigin();
+          const double a00 = b[0][0] * inv_p_res;
+          const double a01 = b[0][1] * inv_p_res;
+          const double t0 = (o.x() - info.origin.position.x) * inv_p_res;
+          const double a10 = b[1][0] * inv_p_res;
+          const double a11 = b[1][1] * inv_p_res;
+          const double t1 = (o.y() - info.origin.position.y) * inv_p_res;
+          const int p_w = static_cast<int>(info.width);
+          const int p_h = static_cast<int>(info.height);
+          const uint8_t * pf_data = prior_open_floor_mask_.data();
+          prior_open_floor_query = [a00, a01, t0, a10, a11, t1, p_w, p_h, pf_data](
+            double ox, double oy) -> bool {
+            const int gx = static_cast<int>(std::floor(a00 * ox + a01 * oy + t0));
+            const int gy = static_cast<int>(std::floor(a10 * ox + a11 * oy + t1));
+            if (gx < 0 || gx >= p_w || gy < 0 || gy >= p_h) {
+              return false;
+            }
+            return pf_data[static_cast<size_t>(gy * p_w + gx)] != 0U;
+          };
+        }
+      }
+      grid_.classify(now_sec, mask_query, want_mapping, prior_open_floor_query);
       ++classify_cycles_;
       cycle_count = classify_cycles_;
       min_confirm = std::max(1, grid_.params().min_obstacle_confirm_frames);
       cells_buf_.assign(grid_.classifiedCells().begin(), grid_.classifiedCells().end());
+      if (enable_dynamic_prediction_ && prior_open_floor_query) {
+        auto soft_allowed_query = [&](double ox, double oy) -> bool {
+          return prior_open_floor_query(ox, oy) && !(mask_query && mask_query(ox, oy));
+        };
+        dyn_tracker_.update(
+          now_sec, robot_x_, robot_y_, robot_vx_, robot_vy_, cells_buf_, soft_allowed_query);
+        dyn_tracks_buf_.assign(dyn_tracker_.tracks().begin(), dyn_tracker_.tracks().end());
+        dyn_soft_cells_buf_.assign(
+          dyn_tracker_.softCells().begin(), dyn_tracker_.softCells().end());
+        if (log_dynamic_tracker_stats_) {
+          const auto & ds = dyn_tracker_.lastStats();
+          if ((!logged_first_dyn_pred_ && ds.predicted_tracks > 0U) ||
+              (now_sec - last_dyn_log_sec_) >= 5.0 || now_sec < last_dyn_log_sec_ - 0.5)
+          {
+            logged_first_dyn_pred_ = logged_first_dyn_pred_ || (ds.predicted_tracks > 0U);
+            last_dyn_log_sec_ = now_sec;
+            RCLCPP_INFO(
+              get_logger(),
+              "[DYN_TRK] t=%.2f raw=%zu rej_merged=%zu tracks=%zu pred=%zu sup_recede=%zu soft_cells=%zu",
+              now_sec, ds.raw_clusters, ds.rejected_merged, ds.active_tracks,
+              ds.predicted_tracks, ds.suppressed_receding, ds.emitted_soft_cells);
+          }
+        }
+      } else {
+        dyn_tracks_buf_.clear();
+        dyn_soft_cells_buf_.clear();
+      }
       if (want_mapping) {
         mapping_cells_buf_.assign(grid_.mappingCells().begin(), grid_.mappingCells().end());
       } else {
@@ -1045,6 +1267,9 @@ private:
     const bool want_wall = (pub_wall_cloud_->get_subscription_count() > 0);
     const bool want_lc_map = (pub_low_clearance_map_->get_subscription_count() > 0);
     const bool want_markers = publish_markers_ && (pub_markers_->get_subscription_count() > 0);
+    const bool want_dyn_markers =
+      publish_markers_ && enable_dynamic_prediction_ &&
+      (pub_dyn_markers_->get_subscription_count() > 0);
 
     sensor_msgs::msg::PointCloud2::UniquePtr local_msg;
     sensor_msgs::msg::PointCloud2::UniquePtr ext_msg;
@@ -1165,11 +1390,53 @@ private:
     }
 
     if (want_local && local_msg) {
+      if (!dyn_soft_cells_buf_.empty()) {
+        for (const auto & sc : dyn_soft_cells_buf_) {
+          const double dx = sc.x - robot_x;
+          const double dy = sc.y - robot_y;
+          if ((dx * dx + dy * dy) > local_r_sq) {
+            continue;
+          }
+          const float pint = static_cast<float>(sc.cost);
+          const float pz = project_output_z_ ? proj_z_f : 0.25F;
+          if (expand_2x2) {
+            for (const auto & o : kOff) {
+              appendXYZI(
+                local_msg->data, static_cast<float>(sc.x + o[0] * sub),
+                static_cast<float>(sc.y + o[1] * sub), pz, pint);
+            }
+          } else {
+            appendXYZI(
+              local_msg->data, static_cast<float>(sc.x), static_cast<float>(sc.y), pz, pint);
+          }
+        }
+      }
       finalizeXYZIMsg(*local_msg, stamp, odom_frame_);
       pub_terrain_local_->publish(std::move(local_msg));
     }
 
     if (want_ext && ext_msg) {
+      if (!dyn_soft_cells_buf_.empty()) {
+        for (const auto & sc : dyn_soft_cells_buf_) {
+          const double dx = sc.x - robot_x;
+          const double dy = sc.y - robot_y;
+          if ((dx * dx + dy * dy) > ext_r_sq) {
+            continue;
+          }
+          const float pint = static_cast<float>(sc.cost);
+          const float pz = project_output_z_ ? proj_z_f : 0.25F;
+          if (expand_2x2) {
+            for (const auto & o : kOff) {
+              appendXYZI(
+                ext_msg->data, static_cast<float>(sc.x + o[0] * sub),
+                static_cast<float>(sc.y + o[1] * sub), pz, pint);
+            }
+          } else {
+            appendXYZI(
+              ext_msg->data, static_cast<float>(sc.x), static_cast<float>(sc.y), pz, pint);
+          }
+        }
+      }
       finalizeXYZIMsg(*ext_msg, stamp, odom_frame_);
       pub_terrain_ext_->publish(std::move(ext_msg));
     }
@@ -1253,6 +1520,9 @@ private:
     if (want_markers) {
       publishMarkers(cells, stamp, xy_res);
     }
+    if (want_dyn_markers) {
+      publishDynamicMarkers(stamp, xy_res);
+    }
   }
 
   void publishMarkers(
@@ -1304,12 +1574,83 @@ private:
     pub_markers_->publish(arr);
   }
 
+  void publishDynamicMarkers(const rclcpp::Time & stamp, double xy_res)
+  {
+    visualization_msgs::msg::Marker pred_m;
+    pred_m.header.stamp = stamp;
+    pred_m.header.frame_id = odom_frame_;
+    pred_m.ns = "dynamic_prediction";
+    pred_m.id = 3;
+    pred_m.type = visualization_msgs::msg::Marker::CUBE_LIST;
+    pred_m.action = visualization_msgs::msg::Marker::ADD;
+    pred_m.pose.orientation.w = 1.0;
+    pred_m.scale.x = xy_res * 0.9;
+    pred_m.scale.y = xy_res * 0.9;
+    pred_m.scale.z = 0.05F;
+    pred_m.color.r = 0.70F;
+    pred_m.color.g = 0.25F;
+    pred_m.color.b = 0.95F;
+    pred_m.color.a = 0.55F;
+    for (const auto & sc : dyn_soft_cells_buf_) {
+      geometry_msgs::msg::Point p;
+      p.x = sc.x;
+      p.y = sc.y;
+      p.z = latest_base_z_ + 0.06;
+      pred_m.points.push_back(p);
+    }
+
+    visualization_msgs::msg::MarkerArray arr;
+    arr.markers.push_back(std::move(pred_m));
+
+    visualization_msgs::msg::Marker clear_arrows;
+    clear_arrows.header.stamp = stamp;
+    clear_arrows.header.frame_id = odom_frame_;
+    clear_arrows.ns = "dynamic_tracks";
+    clear_arrows.action = visualization_msgs::msg::Marker::DELETEALL;
+    arr.markers.push_back(std::move(clear_arrows));
+    int aid = 100;
+    for (const auto & tr : dyn_tracks_buf_) {
+      if (!tr.prediction_valid) {
+        continue;
+      }
+      visualization_msgs::msg::Marker arrow;
+      arrow.header.stamp = stamp;
+      arrow.header.frame_id = odom_frame_;
+      arrow.ns = "dynamic_tracks";
+      arrow.id = aid++;
+      arrow.type = visualization_msgs::msg::Marker::ARROW;
+      arrow.action = visualization_msgs::msg::Marker::ADD;
+      arrow.scale.x = 0.06;
+      arrow.scale.y = 0.12;
+      arrow.scale.z = 0.14;
+      arrow.color.r = 0.85F;
+      arrow.color.g = 0.25F;
+      arrow.color.b = 1.0F;
+      arrow.color.a = 0.90F;
+      geometry_msgs::msg::Point p0, p1;
+      p0.x = tr.x;
+      p0.y = tr.y;
+      p0.z = latest_base_z_ + 0.28;
+      p1.x = tr.x + tr.vx * 0.6;
+      p1.y = tr.y + tr.vy * 0.6;
+      p1.z = latest_base_z_ + 0.28;
+      arrow.points.push_back(p0);
+      arrow.points.push_back(p1);
+      arr.markers.push_back(std::move(arrow));
+    }
+    pub_dyn_markers_->publish(arr);
+  }
+
   std::mutex mtx_;
   ClearanceParams params_;
   ClearanceGrid grid_;
   std::vector<Point3D> pts_buf_;
   std::vector<ClassifiedCell> cells_buf_;
   std::vector<MappingCell> mapping_cells_buf_;
+  DynamicTrackerParams dyn_params_;
+  DynamicObstacleTracker dyn_tracker_;
+  std::vector<DynamicTrackSnapshot> dyn_tracks_buf_;
+  std::vector<PredictedSoftCell> dyn_soft_cells_buf_;
 
   std::string odom_topic_;
   std::string scan_topic_;
@@ -1358,6 +1699,17 @@ private:
   double lifter_high_untransformable_since_sec_ = -1.0;
   bool publish_markers_ = true;
   bool log_classify_stats_ = false;
+  bool enable_dynamic_prediction_ = false;
+  bool log_dynamic_tracker_stats_ = false;
+  bool logged_first_dyn_pred_ = false;
+  double last_dyn_log_sec_ = -1e9;
+  double prior_open_floor_margin_m_ = 0.25;
+  bool has_vel_odom_pose_ = false;
+  double prev_vel_odom_x_ = 0.0;
+  double prev_vel_odom_y_ = 0.0;
+  double prev_vel_odom_stamp_ = 0.0;
+  double robot_vx_ = 0.0;
+  double robot_vy_ = 0.0;
 
   double lidar_z_offset_high_ = 0.3003;
   double lidar_z_offset_low_ = 0.2181;
@@ -1387,10 +1739,16 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_scan_;
   rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr sub_lifter_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr sub_tunnel_mask_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr sub_prior_map_;
   std::vector<rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr> extra_subs_;
   std::string tunnel_mask_topic_;
+  std::string prior_map_topic_;
   nav_msgs::msg::OccupancyGrid tunnel_mask_;
   bool has_tunnel_mask_ = false;
+  nav_msgs::msg::MapMetaData prior_map_info_;
+  std::string prior_map_frame_;
+  std::vector<uint8_t> prior_open_floor_mask_;
+  bool has_prior_open_floor_ = false;
 
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_local_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_ext_;
@@ -1398,6 +1756,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_wall_cloud_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_low_clearance_map_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_dyn_markers_;
 
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr dyn_param_handle_;

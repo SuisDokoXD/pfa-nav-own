@@ -145,6 +145,41 @@ TEST(TunnelAssistWatchdogTest, OpenFieldIdleLoweredDoesNotForceRaiseTop)
   EXPECT_FALSE(act.command_raise_top);
   EXPECT_FALSE(act.hold_stop_spin);
   EXPECT_FALSE(act.release_to_open_field);
+  EXPECT_FALSE(act.resume_open_field_spin);
+}
+
+TEST(TunnelAssistWatchdogTest, OpenFieldIdleResumesSpinOnceExternalGuardClears)
+{
+  WatchdogSafetyInputs in;
+  in.state = TunnelState::OPEN_FIELD;
+  in.lifter_valid = true;
+  in.lifter_pos = 0;
+  in.lifter_stationary = true;
+  in.enable_lifter_control = true;
+  in.overhead_low = false;
+  in.align_active = false;
+
+  // Tight wall / passing robot pauses open-field spin.
+  in.spin_zone_blocked = true;
+  in.open_field_spin_paused = false;
+  auto act = evaluateIdleWatchdogSafety(in);
+  EXPECT_TRUE(act.hold_stop_spin);
+  EXPECT_FALSE(act.resume_open_field_spin);
+
+  // Once clear, if watchdog previously paused spin, resume it cleanly.
+  in.spin_zone_blocked = false;
+  in.open_field_spin_paused = true;
+  act = evaluateIdleWatchdogSafety(in);
+  EXPECT_FALSE(act.hold_stop_spin);
+  EXPECT_TRUE(act.resume_open_field_spin);
+  EXPECT_FALSE(act.release_to_open_field);
+
+  // Normal clear idle without pause emits no redundant commands.
+  in.open_field_spin_paused = false;
+  act = evaluateIdleWatchdogSafety(in);
+  EXPECT_FALSE(act.hold_stop_spin);
+  EXPECT_FALSE(act.resume_open_field_spin);
+  EXPECT_FALSE(act.release_to_open_field);
 }
 
 TEST(TunnelAssistWatchdogTest, StateNamesAreHumanReadable)
@@ -486,6 +521,36 @@ TEST(TraverseAheadHintReleaseTest, ReleasesHintEarlyOnceCleanlyPastBeamAndWalls)
 
   EXPECT_FALSE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, false, 0.25, 0.50));
   EXPECT_FALSE(shouldPublishTraverseAheadHint(BeamPhase::PAST_BEAM, true, false, false, 0.15, 0.30));
+}
+
+TEST(DivergedGoalReleaseTest, ReleasesPostBeamOutsideWallsAndBlocksInsideOrUnderBeam)
+{
+  // Single-leg tunnel crossing without a diverged goal stays untouched.
+  EXPECT_FALSE(shouldReleaseTraverseOnDivergedGoal(
+    /*goal_diverged=*/false, /*eligible_for_exit=*/true,
+    BeamPhase::PAST_BEAM, /*walls_valid=*/false, 1.20));
+
+  // Overhead beam or beam ahead blocks release.
+  EXPECT_FALSE(shouldReleaseTraverseOnDivergedGoal(
+    true, false, BeamPhase::PAST_BEAM, false, 1.20));
+
+  // Still enclosed by bilateral walls blocks release.
+  EXPECT_FALSE(shouldReleaseTraverseOnDivergedGoal(
+    true, true, BeamPhase::PAST_BEAM, true, 1.20));
+
+  // Before/under beam and not far past mouth blocks release.
+  EXPECT_FALSE(shouldReleaseTraverseOnDivergedGoal(
+    true, true, BeamPhase::BEFORE_BEAM, false, 0.50));
+  EXPECT_FALSE(shouldReleaseTraverseOnDivergedGoal(
+    true, true, BeamPhase::UNDER_BEAM, false, 0.50));
+
+  // Post-beam outside bilateral walls releases immediately.
+  EXPECT_TRUE(shouldReleaseTraverseOnDivergedGoal(
+    true, true, BeamPhase::PAST_BEAM, false, 0.40));
+
+  // Beamless narrow corridor well past mouth outside bilateral walls releases cleanly.
+  EXPECT_TRUE(shouldReleaseTraverseOnDivergedGoal(
+    true, true, BeamPhase::BEFORE_BEAM, false, 0.80));
 }
 
 }  // namespace pb_omni_pid_pursuit_controller

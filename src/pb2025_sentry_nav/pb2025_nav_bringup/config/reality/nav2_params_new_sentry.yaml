@@ -530,6 +530,7 @@ local_costmap:
         max_obstacle_height: 2.5
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
+        enable_soft_cost_intensity: true
         observation_sources: terrain_map
         terrain_map:
           data_type: PointCloud2
@@ -581,6 +582,7 @@ global_costmap:
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
         clear_negative_intensity: true
+        enable_soft_cost_intensity: true
         observation_sources: terrain_map_ext blocked_tunnel_obstacles
         terrain_map_ext:
           data_type: PointCloud2

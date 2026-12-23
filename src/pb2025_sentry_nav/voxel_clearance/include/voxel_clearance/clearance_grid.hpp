@@ -133,6 +133,10 @@ struct ClearanceParams
   // LOW_CLEARANCE; only same-column ground+overhead hollow voxels (Test C), two-sided spanning
   // bridges, confirmed beams, lowered upward optical proof, or user tunnel masks may emit it.
   bool allow_floorless_header_guess = true;
+  // Prior-map mode optimization: inside eroded static open floor (`is_prior_open_floor` callback),
+  // confirm >= 3-cell thick tall vehicle bodies in 1 frame and prune elevated residuals on the first
+  // clean-floor scan after departure. Disabled unless callback is supplied.
+  bool prior_open_floor_fast_dynamic = false;
 };
 
 struct ClassifyStats
@@ -161,6 +165,7 @@ struct ClassifiedCell
   double slope_rad = 0.0;
   double clearance_m = -1.0;  // >= 0 when overhead cluster detected
   bool is_live = false;       // true when updated within fresh live window
+  bool is_dynamic_candidate = false;  // true for live HARD_OBSTACLE inside eroded prior open floor
   CellClass classification = CellClass::UNKNOWN;
 };
 
@@ -207,10 +212,14 @@ public:
   /// Optional `is_tunnel_mask_cell(x, y)` (in odom frame) marks user-annotated tunnel cells in
   /// prior-map mode so overhead beams inside painted cells stay LOW_CLEARANCE while genuine
   /// floor-band blockers (< h_req_low) still register as HARD_OBSTACLE.
+  /// Optional `is_prior_open_floor(x, y)` (in odom frame) marks eroded static white floor strictly
+  /// away from walls/platforms/unknown cells in prior-map mode for 1-frame dynamic confirm/clear
+  /// and downstream dynamic vehicle tracking.
   void classify(
     double now_sec,
     const std::function<bool(double, double)> & is_tunnel_mask_cell = nullptr,
-    bool emit_mapping_cells = false);
+    bool emit_mapping_cells = false,
+    const std::function<bool(double, double)> & is_prior_open_floor = nullptr);
 
   /// Access classified cells from the most recent `classify()` call.
   const std::vector<ClassifiedCell> & classifiedCells() const { return classified_cells_; }
@@ -269,6 +278,7 @@ private:
     bool overhead_thick = false;
     bool cluster0_thick = false;
     bool confirmed_low_clearance = false;
+    bool fast_prior_dynamic = false;
     uint8_t hard_reason = 0;  // 1=thick, 2=step_live, 3=step_mem, 4=elev_slab, 5=slope, 6=ovh_low, 7=far_ovh
     CellClass classification = CellClass::UNKNOWN;
 

@@ -2667,3 +2667,116 @@ TEST(ClearanceGridTest, DepartedPersistentDynamicObstacleClearsQuicklyWhenCleanF
   }
   EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
 }
+
+TEST(ClearanceGridTest, PriorOpenFloorMultiCellVehicleConfirmsInOneFrameWhileNoiseAndNearWallStillTakeFour)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.min_obstacle_confirm_frames = 4;
+  p.min_tall_obstacle_confirm_frames = 2;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+  p.prior_open_floor_fast_dynamic = true;
+
+  auto is_open_floor = [](double x, double y) {
+    return x >= 1.5 && x <= 2.6 && y >= -0.6 && y <= 0.6;
+  };
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  auto pushFrame = [&](double t) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.2, 3.0, -1.5, 1.5, 0.0, 0.05);
+    // 1) 3-cell tall dense vehicle strictly inside prior open floor at (2.05, -0.05..0.15)
+    for (int yi = -1; yi <= 1; ++yi) {
+      for (int j = 0; j < 5; ++j) {
+        pts.push_back({2.05, 0.05 + 0.10 * yi, 0.05 + 0.07 * j});
+      }
+    }
+    // 2) Single-cell tall outlier inside prior open floor at (2.05, -0.45)
+    for (int j = 0; j < 5; ++j) {
+      pts.push_back({2.05, -0.45, 0.05 + 0.07 * j});
+    }
+    // 3) 3-cell tall body outside prior open floor (near static wall) at (2.05, 1.05..1.25)
+    for (int yi = -1; yi <= 1; ++yi) {
+      for (int j = 0; j < 5; ++j) {
+        pts.push_back({2.05, 1.15 + 0.10 * yi, 0.05 + 0.07 * j});
+      }
+    }
+    grid.insertPoints(pts, t);
+    grid.classify(t, nullptr, false, is_open_floor);
+  };
+
+  // Frame 1: multi-cell vehicle in prior open floor confirms immediately!
+  // Single-cell outlier & near-wall body do NOT confirm yet.
+  pushFrame(1.0);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_NE(grid.queryCell(2.05, -0.45), CellClass::HARD_OBSTACLE);
+  EXPECT_NE(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
+
+  // Frame 2: single-cell outlier & near-wall body confirm on tall 2-frame gate (without prior-open-floor).
+  pushFrame(1.1);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(2.05, -0.45), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, PriorOpenFloorDepartedVehicleClearsInTwoScansWithoutSingleGapFlicker)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.transient_obstacle_decay_time = 0.30;
+  p.persistent_obstacle_hits = 5;
+  p.min_obstacle_confirm_frames = 2;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+  p.prior_open_floor_fast_dynamic = true;
+
+  auto is_open_floor = [](double x, double y) {
+    return x >= 1.5 && x <= 2.5 && y >= -0.5 && y <= 0.5;
+  };
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.2, 2.8, -1.5, 1.5, 0.0, 0.05);
+
+  // Build persistent vehicle inside prior open floor AND static wall outside prior open floor.
+  for (int i = 0; i < 6; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    for (int yi = -1; yi <= 1; ++yi) {
+      for (int j = 0; j < 5; ++j) {
+        pts.push_back({2.05, 0.05 + 0.10 * yi, 0.06 + 0.06 * j});
+        pts.push_back({2.05, 1.15 + 0.10 * yi, 0.06 + 0.06 * j});
+      }
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i, nullptr, false, is_open_floor);
+  }
+  ASSERT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  ASSERT_EQ(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
+
+  // First clean-floor scan (age = 0.10s, single-scan Mid-360 petal miss): MUST stay HARD_OBSTACLE!
+  grid.insertPoints(floor_pts, 1.6);
+  grid.classify(1.6, nullptr, false, is_open_floor);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
+
+  // Second consecutive clean-floor scan (age = 0.20s << transient_obstacle_decay_time 0.30s):
+  // Open-floor vehicle clears cleanly; static wall outside open floor stays HARD_OBSTACLE!
+  grid.insertPoints(floor_pts, 1.7);
+  grid.classify(1.7, nullptr, false, is_open_floor);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
+  EXPECT_EQ(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
+}

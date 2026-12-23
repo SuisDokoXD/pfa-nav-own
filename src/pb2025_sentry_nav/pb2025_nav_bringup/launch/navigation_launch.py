@@ -44,6 +44,7 @@ def generate_launch_description():
     use_voxel_clearance = LaunchConfiguration("use_voxel_clearance")
     voxel_clearance_params_file = LaunchConfiguration("voxel_clearance_params_file")
     voxel_publish_free_cells_ext = LaunchConfiguration("voxel_publish_free_cells_ext")
+    voxel_prior_map_topic = LaunchConfiguration("voxel_prior_map_topic")
     enable_smoother = LaunchConfiguration("enable_smoother")
     enable_waypoint_follower = LaunchConfiguration("enable_waypoint_follower")
     use_lifter_pose_tf = LaunchConfiguration("use_lifter_pose_tf")
@@ -199,6 +200,12 @@ def generate_launch_description():
         description="Include FREE ground cells on terrain_map_ext (needed only for loop_closure_3d).",
     )
 
+    declare_voxel_prior_map_topic_cmd = DeclareLaunchArgument(
+        "voxel_prior_map_topic",
+        default_value="",
+        description="Static prior map OccupancyGrid topic for voxel_clearance (empty in SLAM mode).",
+    )
+
     declare_enable_smoother_cmd = DeclareLaunchArgument(
         "enable_smoother",
         default_value="False",
@@ -308,6 +315,7 @@ def generate_launch_description():
                 "publish_free_cells_ext": ParameterValue(
                     voxel_publish_free_cells_ext, value_type=bool
                 ),
+                "prior_map_topic": voxel_prior_map_topic,
             },
         ],
     )
@@ -602,6 +610,7 @@ def generate_launch_description():
     ld.add_action(declare_use_voxel_clearance_cmd)
     ld.add_action(declare_voxel_clearance_params_file_cmd)
     ld.add_action(declare_voxel_publish_free_cells_ext_cmd)
+    ld.add_action(declare_voxel_prior_map_topic_cmd)
     ld.add_action(declare_enable_smoother_cmd)
     ld.add_action(declare_enable_waypoint_follower_cmd)
     ld.add_action(declare_use_lifter_pose_tf_cmd)

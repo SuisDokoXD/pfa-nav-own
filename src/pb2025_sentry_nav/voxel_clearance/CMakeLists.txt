@@ -34,6 +34,7 @@ find_package(PCL REQUIRED COMPONENTS common)
 
 add_library(voxel_clearance_core SHARED
   src/clearance_grid.cpp
+  src/dynamic_obstacle_tracker.cpp
 )
 target_include_directories(voxel_clearance_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -121,6 +122,12 @@ if(BUILD_TESTING)
   )
   target_include_directories(test_lifter_height_mapper PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_add_gtest(test_dynamic_obstacle_tracker
+    test/test_dynamic_obstacle_tracker.cpp
+  )
+  target_link_libraries(test_dynamic_obstacle_tracker
+    voxel_clearance_core
   )
 endif()
 

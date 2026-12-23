@@ -14,7 +14,10 @@
 
 #include "pb_nav2_plugins/layers/intensity_voxel_layer.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -53,12 +56,19 @@ void IntensityVoxelLayer::onInitialize()
   publish_voxel_ = node->declare_parameter(name_ + ".publish_voxel_map", false);
   clear_negative_intensity_ =
     node->declare_parameter(name_ + ".clear_negative_intensity", false);
+  enable_soft_cost_intensity_ =
+    node->declare_parameter(name_ + ".enable_soft_cost_intensity", false);
+  soft_cost_min_intensity_ =
+    node->declare_parameter(name_ + ".soft_cost_min_intensity", 10.0);
+  soft_cost_max_intensity_ =
+    std::min(220.0, node->declare_parameter(name_ + ".soft_cost_max_intensity", 220.0));
 
   if (publish_voxel_) {
     voxel_pub_ = node->create_publisher<nav2_msgs::msg::VoxelGrid>("voxel_grid", 1);
   }
 
   cleared_cells_.reserve(256);
+  soft_cost_cells_.reserve(256);
   matchSize();
 }
 
@@ -99,12 +109,16 @@ void IntensityVoxelLayer::resetMaps()
   ObstacleLayer::resetMaps();
   voxel_grid_.reset();
   cleared_cells_.clear();
+  soft_cost_cells_.clear();
 }
 
 void IntensityVoxelLayer::updateBounds(
   double robot_x, double robot_y, double robot_yaw, double * min_x, double * min_y, double * max_x,
   double * max_y)
 {
+  last_robot_x_ = robot_x;
+  last_robot_y_ = robot_y;
+
   // update origin information for rolling costmap publication
   if (rolling_window_) {
     updateOrigin(robot_x - getSizeInMetersX() / 2, robot_y - getSizeInMetersY() / 2);
@@ -115,8 +129,19 @@ void IntensityVoxelLayer::updateBounds(
 
   // if not enabled, stop here
   if (!enabled_) {
+    has_prev_soft_bounds_ = false;
     return;
   }
+
+  if (has_prev_soft_bounds_) {
+    touch(prev_soft_min_x_, prev_soft_min_y_, min_x, min_y, max_x, max_y);
+    touch(prev_soft_max_x_, prev_soft_max_y_, min_x, min_y, max_x, max_y);
+  }
+  has_prev_soft_bounds_ = false;
+  double cur_soft_min_x = std::numeric_limits<double>::infinity();
+  double cur_soft_min_y = std::numeric_limits<double>::infinity();
+  double cur_soft_max_x = -std::numeric_limits<double>::infinity();
+  double cur_soft_max_y = -std::numeric_limits<double>::infinity();
 
   // get the maximum sized window required to operate
   useExtraBounds(min_x, min_y, max_x, max_y);
@@ -143,7 +168,9 @@ void IntensityVoxelLayer::updateBounds(
       const bool is_clear = clear_negative_intensity_ && (inten < -0.5f);
       const double inten_d = static_cast<double>(inten);
       const bool is_obs = (inten_d >= min_obstacle_intensity_ && inten_d <= max_obstacle_intensity_);
-      if (!is_clear && !is_obs) {
+      const bool is_soft = enable_soft_cost_intensity_ &&
+        (inten_d >= soft_cost_min_intensity_ && inten_d <= soft_cost_max_intensity_);
+      if (!is_clear && !is_obs && !is_soft) {
         return;
       }
 
@@ -156,6 +183,21 @@ void IntensityVoxelLayer::updateBounds(
       const double dz = pz - oz_orig;
       const double sq_dist = dx * dx + dy * dy + dz * dz;
       if (sq_dist <= sq_obstacle_min_range || sq_dist >= sq_obstacle_max_range) {
+        return;
+      }
+
+      if (is_soft) {
+        unsigned int smx, smy;
+        if (worldToMap(px, py, smx, smy)) {
+          const unsigned char cost =
+            static_cast<unsigned char>(std::clamp(std::lround(inten_d), 1L, 220L));
+          soft_cost_cells_.push_back(SoftCostCell{smx, smy, cost});
+          if (px < cur_soft_min_x) cur_soft_min_x = px;
+          if (py < cur_soft_min_y) cur_soft_min_y = py;
+          if (px > cur_soft_max_x) cur_soft_max_x = px;
+          if (py > cur_soft_max_y) cur_soft_max_y = py;
+          touch(px, py, min_x, min_y, max_x, max_y);
+        }
         return;
       }
 
@@ -216,7 +258,11 @@ void IntensityVoxelLayer::updateBounds(
         std::memcpy(&inten, ptr + i_off, sizeof(float));
         const bool is_clear = clear_negative_intensity_ && (inten < -0.5f);
         const double inten_d = static_cast<double>(inten);
-        if (!is_clear && (inten_d < min_obstacle_intensity_ || inten_d > max_obstacle_intensity_)) {
+        const bool is_soft = enable_soft_cost_intensity_ &&
+          (inten_d >= soft_cost_min_intensity_ && inten_d <= soft_cost_max_intensity_);
+        if (!is_clear && !is_soft &&
+          (inten_d < min_obstacle_intensity_ || inten_d > max_obstacle_intensity_))
+        {
           continue;
         }
         float fx, fy, fz;
@@ -263,6 +309,14 @@ void IntensityVoxelLayer::updateBounds(
     voxel_pub_->publish(grid_msg);
   }
 
+  if (!soft_cost_cells_.empty()) {
+    prev_soft_min_x_ = cur_soft_min_x;
+    prev_soft_min_y_ = cur_soft_min_y;
+    prev_soft_max_x_ = cur_soft_max_x;
+    prev_soft_max_y_ = cur_soft_max_y;
+    has_prev_soft_bounds_ = true;
+  }
+
   updateFootprint(robot_x, robot_y, robot_yaw, min_x, min_y, max_x, max_y);
 }
 
@@ -271,22 +325,52 @@ void IntensityVoxelLayer::updateCosts(
 {
   ObstacleLayer::updateCosts(master_grid, min_i, min_j, max_i, max_j);
 
-  if (!enabled_ || !clear_negative_intensity_ || cleared_cells_.empty()) {
+  if (!enabled_) {
     return;
   }
 
-  for (const auto & cell : cleared_cells_) {
-    const unsigned int mx = cell.first;
-    const unsigned int my = cell.second;
-    if (
-      static_cast<int>(mx) < min_i || static_cast<int>(mx) >= max_i ||
-      static_cast<int>(my) < min_j || static_cast<int>(my) >= max_j)
-    {
-      continue;
+  if (clear_negative_intensity_ && !cleared_cells_.empty()) {
+    for (const auto & cell : cleared_cells_) {
+      const unsigned int mx = cell.first;
+      const unsigned int my = cell.second;
+      if (
+        static_cast<int>(mx) < min_i || static_cast<int>(mx) >= max_i ||
+        static_cast<int>(my) < min_j || static_cast<int>(my) >= max_j)
+      {
+        continue;
+      }
+      const unsigned int index = getIndex(mx, my);
+      if (costmap_[index] != LETHAL_OBSTACLE) {
+        master_grid.setCost(mx, my, FREE_SPACE);
+      }
     }
-    const unsigned int index = getIndex(mx, my);
-    if (costmap_[index] != LETHAL_OBSTACLE) {
-      master_grid.setCost(mx, my, FREE_SPACE);
+  }
+
+  if (enable_soft_cost_intensity_ && !soft_cost_cells_.empty()) {
+    constexpr double kSelfR2 = 0.36 * 0.36;
+    for (const auto & sc : soft_cost_cells_) {
+      if (
+        static_cast<int>(sc.mx) < min_i || static_cast<int>(sc.mx) >= max_i ||
+        static_cast<int>(sc.my) < min_j || static_cast<int>(sc.my) >= max_j)
+      {
+        continue;
+      }
+      double wx = 0.0;
+      double wy = 0.0;
+      mapToWorld(sc.mx, sc.my, wx, wy);
+      const double dx = wx - last_robot_x_;
+      const double dy = wy - last_robot_y_;
+      if ((dx * dx + dy * dy) < kSelfR2) {
+        continue;
+      }
+      const unsigned int index = getIndex(sc.mx, sc.my);
+      if (costmap_[index] == LETHAL_OBSTACLE) {
+        continue;
+      }
+      const unsigned char old_cost = master_grid.getCost(sc.mx, sc.my);
+      if (old_cost == NO_INFORMATION || sc.cost > old_cost) {
+        master_grid.setCost(sc.mx, sc.my, sc.cost);
+      }
     }
   }
 }

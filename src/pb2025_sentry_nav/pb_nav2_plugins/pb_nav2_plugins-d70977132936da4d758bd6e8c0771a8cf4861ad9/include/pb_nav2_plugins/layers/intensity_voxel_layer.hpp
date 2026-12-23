@@ -68,7 +68,24 @@ protected:
 private:
   bool publish_voxel_;
   bool clear_negative_intensity_{false};
+  bool enable_soft_cost_intensity_{false};
+  double soft_cost_min_intensity_{10.0};
+  double soft_cost_max_intensity_{220.0};
+  struct SoftCostCell
+  {
+    unsigned int mx;
+    unsigned int my;
+    unsigned char cost;
+  };
   std::vector<std::pair<unsigned int, unsigned int>> cleared_cells_;
+  std::vector<SoftCostCell> soft_cost_cells_;
+  bool has_prev_soft_bounds_{false};
+  double prev_soft_min_x_{0.0};
+  double prev_soft_min_y_{0.0};
+  double prev_soft_max_x_{0.0};
+  double prev_soft_max_y_{0.0};
+  double last_robot_x_{0.0};
+  double last_robot_y_{0.0};
   rclcpp::Publisher<nav2_msgs::msg::VoxelGrid>::SharedPtr voxel_pub_;
   nav2_voxel_grid::VoxelGrid voxel_grid_;
   double z_resolution_, origin_z_;

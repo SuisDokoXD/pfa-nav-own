@@ -489,6 +489,9 @@ def generate_launch_description():
                     "use_voxel_clearance": use_voxel_clearance,
                     "voxel_clearance_params_file": voxel_clearance_params_file,
                     "voxel_publish_free_cells_ext": use_isam2_loop_closure,
+                    "voxel_prior_map_topic": PythonExpression(
+                        ["'map' if not ", slam, " else ''"]
+                    ),
                     "enable_smoother": enable_smoother,
                     "enable_waypoint_follower": enable_waypoint_follower,
                     "use_lifter_pose_tf": use_lifter_pose_tf,

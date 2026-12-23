@@ -155,6 +155,7 @@ struct WatchdogSafetyInputs
   bool overhead_low = false;
   bool spin_zone_blocked = false;
   bool align_active = false;
+  bool open_field_spin_paused = false;
 };
 
 struct WatchdogSafetyAction
@@ -163,6 +164,7 @@ struct WatchdogSafetyAction
   bool keep_align_locked = false;
   bool command_raise_top = false;
   bool release_to_open_field = false;
+  bool resume_open_field_spin = false;
 };
 
 /// Determine safe idle/cancel watchdog action when FollowPath is not actively stepping.
@@ -304,6 +306,17 @@ struct BlockedTunnelEntry
 /// (ignoring transient 2D global_costmap pinch noise on narrow clear tunnels).
 bool shouldAcceptMidTunnelPlanReversal(bool goal_changed, bool front_blocked_active);
 
+/// Decide whether CORRIDOR_TRAVERSE should immediately release to EXIT_RESTORE when a newly
+/// received goal diverges from `locked_axis_rad` after the robot has already cleared the
+/// overhead beam and bilateral tunnel walls (preventing post-exit wall-ramming when a goal
+/// finishes near a single outer arena wall and the next leg turns perpendicular or back).
+bool shouldReleaseTraverseOnDivergedGoal(
+  bool goal_diverged,
+  bool eligible_for_exit,
+  BeamPhase beam_phase,
+  bool walls_valid,
+  double past_mouth_s);
+
 /// Filter virtual blocked-tunnel obstacle points so no point falls within `min_robot_clearance_m`
 /// of the robot's current odom position. Prevents global_costmap from marking the robot's own
 /// footprint LETHAL (`Starting point in lethal space!`) while the robot is still backing out of
@@ -382,6 +395,9 @@ private:
   void publishTunnelAxis(double axis_odom_rad);
   void publishLifterCmd(uint8_t pos_cmd);
   void publishAheadHint(bool active, double heading_odom_rad, double dist_m);
+  void maybeResumeOpenFieldSpinLocked(
+    const RobotPoseOdom & pose,
+    const std::vector<tunnel_align::Point2D> & wall_pts);
   void publishStatus(const std::string & extra);
   void recordBlockedTunnelLocked(
     const tunnel_align::Point2D & center_odom, double axis_rad, const rclcpp::Time & now_t);
@@ -481,6 +497,7 @@ private:
   int ahead_confirm_ticks_ = 0;
   int reversal_ticks_ = 0;
   bool plan_reversal_triggered_ = false;
+  bool goal_diverged_from_axis_ = false;
   bool reversal_was_goal_change_ = false;
   bool has_locked_goal_ = false;
   tunnel_align::Point2D locked_goal_odom_{0.0, 0.0};
@@ -537,6 +554,7 @@ private:
   // Watchdog idle raise timer
   rclcpp::Time watchdog_raise_start_time_{0, 0, RCL_ROS_TIME};
   bool watchdog_raising_top_ = false;
+  bool open_field_spin_paused_ = false;
 
   // Cached telemetry for RViz 3D HUD markers
   double last_cmd_spin_ = 3.14;

@@ -67,9 +67,11 @@ WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
 
   if (!in_tunnel_state && !in.align_active) {
     // Normal open-field idle: never spam forced TOP raises (lets bench/manual lowering stay put);
-    // only guard spin=0 if squeezed into walls/beam externally.
+    // pause spin if squeezed into walls/beam externally, and restore spin once clear.
     if (in.overhead_low || in.spin_zone_blocked) {
       act.hold_stop_spin = true;
+    } else if (in.open_field_spin_paused) {
+      act.resume_open_field_spin = true;
     }
     return act;
   }
@@ -111,6 +113,17 @@ WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
 bool shouldAcceptMidTunnelPlanReversal(bool goal_changed, bool front_blocked_active)
 {
   return goal_changed || front_blocked_active;
+}
+
+bool shouldReleaseTraverseOnDivergedGoal(
+  bool goal_diverged,
+  bool eligible_for_exit,
+  BeamPhase beam_phase,
+  bool walls_valid,
+  double past_mouth_s)
+{
+  return goal_diverged && eligible_for_exit && !walls_valid &&
+         (beam_phase == BeamPhase::PAST_BEAM || past_mouth_s >= 0.80);
 }
 
 std::vector<tunnel_align::Point2D> filterBlockedObstaclePointsOutsideRobot(
@@ -638,6 +651,7 @@ void TunnelAssistController::activate()
   blocked_tunnels_.clear();
   last_blocked_pub_sec_ = -1e9;
   activated_ = true;
+  open_field_spin_paused_ = false;
   state_ = TunnelState::OPEN_FIELD;
   state_enter_time_ = clock_->now();
   last_compute_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
@@ -1060,6 +1074,7 @@ void TunnelAssistController::setStateLocked(
     ahead_confirm_ticks_ = 0;
     reversal_ticks_ = 0;
     plan_reversal_triggered_ = false;
+    goal_diverged_from_axis_ = false;
     has_locked_goal_ = false;
     turn_away_ticks_ = 0;
     entry_centered_ = false;
@@ -1080,11 +1095,13 @@ void TunnelAssistController::setStateLocked(
     bottom_unstick_surge_ = false;
     front_blocked_active_ = false;
     watchdog_raising_top_ = false;
+    open_field_spin_paused_ = false;
   } else if (next == TunnelState::PRE_ALIGN_APPROACH) {
     lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
     entry_saw_beam_ = false;
     front_blocked_active_ = false;
+    open_field_spin_paused_ = false;
   } else if (next == TunnelState::ENTRY_GATE) {
     front_blocked_active_ = false;
     entry_saw_beam_ = lifter_commanded_lower_;
@@ -1093,6 +1110,7 @@ void TunnelAssistController::setStateLocked(
     centering_start_time_ = rclcpp::Time(0, 0, clock_->get_clock_type());
     reversal_ticks_ = 0;
     plan_reversal_triggered_ = false;
+    goal_diverged_from_axis_ = false;
   } else if (next == TunnelState::CORRIDOR_TRAVERSE) {
     cruise_start_time_ = now_t;
     last_progress_time_ = now_t;
@@ -1108,6 +1126,8 @@ void TunnelAssistController::setStateLocked(
     lifter_commanded_top_ = false;
     reversal_ticks_ = 0;
     plan_reversal_triggered_ = false;
+    goal_diverged_from_axis_ = false;
+    open_field_spin_paused_ = false;
   } else if (next == TunnelState::CORRIDOR_BACK_OUT) {
     back_clear_dist_ = 0.0;
     has_last_back_odom_ = false;
@@ -1120,11 +1140,15 @@ void TunnelAssistController::setStateLocked(
     bottom_unstick_surge_ = false;
     front_blocked_active_ = false;
     plan_reversal_triggered_ = false;
+    goal_diverged_from_axis_ = false;
     reversal_ticks_ = 0;
+    open_field_spin_paused_ = false;
   } else if (next == TunnelState::EXIT_RESTORE) {
     lifter_commanded_top_ = false;
     front_blocked_active_ = false;
     ramp_surge_state_ = 0;
+    goal_diverged_from_axis_ = false;
+    open_field_spin_paused_ = false;
   }
 }
 
@@ -1202,6 +1226,15 @@ void TunnelAssistController::onNewGlobalPlan(const nav_msgs::msg::Path & path)
     if (rev.goal_changed || !has_locked_goal_) {
       locked_goal_odom_ = rev.goal_odom;
       has_locked_goal_ = true;
+    }
+    if (state_ == TunnelState::CORRIDOR_TRAVERSE && rev.goal_changed) {
+      goal_diverged_from_axis_ = (rev.alignment_dot < 0.35);
+      if (goal_diverged_from_axis_) {
+        RCLCPP_INFO(
+          logger_,
+          "TunnelAssistController: post-traverse goal diverged from locked axis (dot=%.2f)",
+          rev.alignment_dot);
+      }
     }
     if (!shouldAcceptMidTunnelPlanReversal(rev.goal_changed, front_blocked_active_)) {
       // Transient 2D global_costmap pinch noise inside narrow 0.795 m tunnels must NOT abort
@@ -1305,6 +1338,34 @@ TunnelStepOutput TunnelAssistController::step(
   return out;
 }
 
+void TunnelAssistController::maybeResumeOpenFieldSpinLocked(
+  const RobotPoseOdom & pose,
+  const std::vector<tunnel_align::Point2D> & wall_pts)
+{
+  if (!open_field_spin_paused_) {
+    return;
+  }
+  std::vector<tunnel_align::Point2D> lazy_wall_pts;
+  std::vector<tunnel_align::Point2D> lazy_live_pts;
+  const auto * pts_ptr = &wall_pts;
+  if (wall_pts.empty() && perception_.usingStaticTunnelMask() && cfg_.trigger_only_on_tunnel_mask) {
+    perception_.getWallPoints(lazy_wall_pts, lazy_live_pts);
+    pts_ptr = &lazy_wall_pts;
+  }
+  const bool overhead_now =
+    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const auto spin_est =
+    tunnel_align::evaluateTunnelAtLockedHeading(*pts_ptr, pose.pos, pose.gimbal_yaw_rad, cfg_.estimator);
+  if (!overhead_now && !spin_est.spin_zone_blocked) {
+    open_field_spin_paused_ = false;
+    publishCmdSpin(cfg_.resume_spin_speed);
+    RCLCPP_INFO(
+      logger_,
+      "TunnelAssistController: open-field spin guard cleared -> resuming spin (%.2f rad/s)",
+      cfg_.resume_spin_speed);
+  }
+}
+
 void TunnelAssistController::stepOpenFieldLocked(
   const RobotPoseOdom & pose,
   const std::vector<tunnel_align::Point2D> & path_odom,
@@ -1322,6 +1383,7 @@ void TunnelAssistController::stepOpenFieldLocked(
   if (path_odom.size() < 2) {
     ahead_confirm_ticks_ = 0;
     publishAheadHint(false, 0.0, 0.0);
+    maybeResumeOpenFieldSpinLocked(pose, wall_pts);
     return;
   }
 
@@ -1347,6 +1409,7 @@ void TunnelAssistController::stepOpenFieldLocked(
   if (!trig.triggered) {
     ahead_confirm_ticks_ = 0;
     publishAheadHint(false, 0.0, 0.0);
+    maybeResumeOpenFieldSpinLocked(pose, wall_pts);
     return;
   }
 
@@ -1393,6 +1456,7 @@ void TunnelAssistController::stepOpenFieldLocked(
     if (same_as_exited) {
       ahead_confirm_ticks_ = 0;
       publishAheadHint(false, 0.0, 0.0);
+      maybeResumeOpenFieldSpinLocked(pose, eff_wall_pts);
       return;
     }
   }
@@ -1412,6 +1476,7 @@ void TunnelAssistController::stepOpenFieldLocked(
   if (!geom_ok) {
     ahead_confirm_ticks_ = 0;
     publishAheadHint(false, 0.0, 0.0);
+    maybeResumeOpenFieldSpinLocked(pose, eff_wall_pts);
     return;
   }
 
@@ -1845,17 +1910,6 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   publishTunnelAxis(locked_axis_rad_);
   publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
 
-  // Mid-tunnel dynamic goal change / confirmed plan reversal -> smooth centered BACK_OUT!
-  if (plan_reversal_triggered_) {
-    if (!reversal_was_goal_change_) {
-      recordBlockedTunnelLocked(doorway_center_odom_, locked_axis_rad_, now_t);
-    }
-    back_out_start_odom_ = pose.pos;
-    setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "dynamic replan reversal");
-    stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
-    return;
-  }
-
   // Track forward distance traveled along locked tunnel axis
   const double traveled =
     (pose.pos.x - traverse_start_odom_.x) * c_ax +
@@ -1863,12 +1917,6 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   const double past_mouth_s =
     (pose.pos.x - doorway_center_odom_.x) * c_ax +
     (pose.pos.y - doorway_center_odom_.y) * s_ax;
-
-  if (traveled > max_progress_s_ + 0.04) {
-    max_progress_s_ = traveled;
-    last_progress_time_ = now_t;
-  }
-  const double stall_sec = (now_t - last_progress_time_).seconds();
 
   // Beam phase tracking: BEFORE_BEAM -> UNDER_BEAM -> PAST_BEAM
   const bool overhead_now =
@@ -1894,6 +1942,40 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, trav_est);
 
+  // Update exit eligibility (past beam or confirmed no beam in [-0.25, +1.35] m & past mouth)
+  const bool beam_still_ahead =
+    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 1.35, 0.24, 1);
+  const bool eligible_for_exit =
+    !overhead_now && !beam_immediately_ahead &&
+    (beam_phase_ == BeamPhase::PAST_BEAM || (!beam_still_ahead && past_mouth_s >= 0.35));
+
+  // If a new goal diverged after clearing the beam and bilateral walls, release immediately to
+  // EXIT_RESTORE instead of driving into a single outer wall until the stall watchdog fires.
+  if (shouldReleaseTraverseOnDivergedGoal(
+        goal_diverged_from_axis_, eligible_for_exit, beam_phase_, est.valid, past_mouth_s))
+  {
+    setStateLocked(TunnelState::EXIT_RESTORE, now_t, "post-beam goal diverged");
+    stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    return;
+  }
+
+  // Mid-tunnel dynamic goal change / confirmed plan reversal -> smooth centered BACK_OUT!
+  if (plan_reversal_triggered_) {
+    if (!reversal_was_goal_change_) {
+      recordBlockedTunnelLocked(doorway_center_odom_, locked_axis_rad_, now_t);
+    }
+    back_out_start_odom_ = pose.pos;
+    setStateLocked(TunnelState::CORRIDOR_BACK_OUT, now_t, "dynamic replan reversal");
+    stepCorridorBackOutLocked(pose, wall_pts, live_pts, now_t, out);
+    return;
+  }
+
+  if (traveled > max_progress_s_ + 0.04) {
+    max_progress_s_ = traveled;
+    last_progress_time_ = now_t;
+  }
+  const double stall_sec = (now_t - last_progress_time_).seconds();
+
   // In unmasked mode (e.g. online SLAM), gently track tight bilateral walls before PAST_BEAM
   // so initial oblique tangents never stay frozen into a wall-grazing heading.
   if (refineLockedTunnelAxis(
@@ -1910,13 +1992,6 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   // Single-wall exit clearance check (prevents spinning near a retaining wall on asymmetric exits)
   const auto single_wall_exit =
     tunnel_align::evaluateSingleWallExitClearance(wall_pts, pose.pos, locked_axis_rad_, 0.40, 0.48);
-
-  // Update corridor_open_dist_ ONLY once past beam (or confirmed no beam in [-0.25, +1.35] m & past mouth)
-  const bool beam_still_ahead =
-    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.25, 1.35, 0.24, 1);
-  const bool eligible_for_exit =
-    !overhead_now && !beam_immediately_ahead &&
-    (beam_phase_ == BeamPhase::PAST_BEAM || (!beam_still_ahead && past_mouth_s >= 0.35));
 
   if (has_last_traverse_odom_) {
     const double step_d = std::hypot(
@@ -2701,10 +2776,14 @@ void TunnelAssistController::watchdogCallback()
   win.overhead_low = overhead_low;
   win.spin_zone_blocked = est.spin_zone_blocked;
   win.align_active = align_active_;
+  win.open_field_spin_paused = open_field_spin_paused_;
 
   const WatchdogSafetyAction act = evaluateIdleWatchdogSafety(win);
 
   if (act.hold_stop_spin) {
+    if (state_ == TunnelState::OPEN_FIELD && !align_active_) {
+      open_field_spin_paused_ = true;
+    }
     publishCmdSpin(0.0);
   }
   if (act.keep_align_locked) {
@@ -2725,7 +2804,16 @@ void TunnelAssistController::watchdogCallback()
     }
     return;
   }
+  if (act.resume_open_field_spin) {
+    open_field_spin_paused_ = false;
+    publishCmdSpin(cfg_.resume_spin_speed);
+    RCLCPP_INFO(
+      logger_,
+      "TunnelAssistController Watchdog: open-field spin guard cleared -> resuming spin (%.2f rad/s)",
+      cfg_.resume_spin_speed);
+  }
   if (act.release_to_open_field) {
+    open_field_spin_paused_ = false;
     publishTunnelAlign(false, 0.0);
     publishCmdSpin(cfg_.resume_spin_speed);
     publishAheadHint(false, 0.0, 0.0);
