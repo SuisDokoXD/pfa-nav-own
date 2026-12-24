@@ -48,6 +48,223 @@ def default_mask_yaml_path(map_yaml_path: Path) -> Path:
     return map_yaml_path.parent / f"{map_yaml_path.stem}_tunnel_mask.yaml"
 
 
+def default_pcd_path(map_yaml_path: Path):
+    """Auto-discover companion 3D PCD map for a 2D ROS map YAML."""
+    map_yaml_path = Path(map_yaml_path).resolve()
+    candidates = []
+    if len(map_yaml_path.parents) >= 3:
+        candidates.append(
+            map_yaml_path.parents[2] / "pcd" / map_yaml_path.parent.name / f"{map_yaml_path.stem}.pcd"
+        )
+    candidates.append(map_yaml_path.with_suffix(".pcd"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def default_pcd_pose(map_yaml_path: Path) -> list:
+    """Auto-read `old_lidar_pose` from sibling bringup nav2_params_new_sentry.yaml if present."""
+    map_yaml_path = Path(map_yaml_path).resolve()
+    if len(map_yaml_path.parents) < 3:
+        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    cfg_path = (
+        map_yaml_path.parents[2]
+        / "config"
+        / map_yaml_path.parent.name
+        / "nav2_params_new_sentry.yaml"
+    )
+    if not cfg_path.is_file():
+        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        for node_name in ("prior_pcd_publisher", "small_gicp_relocalization"):
+            node_cfg = cfg.get(node_name) or {}
+            params = node_cfg.get("ros__parameters") or {}
+            pose = params.get("old_lidar_pose")
+            if isinstance(pose, (list, tuple)) and len(pose) >= 6:
+                return [float(v) for v in pose[:6]]
+    except Exception:
+        pass
+    return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def _transform_xyz_pose(xyz: np.ndarray, pose6) -> np.ndarray:
+    """Apply rigid [x, y, z, roll, pitch, yaw] transform matching prior_pcd_publisher.py."""
+    if xyz.size == 0 or not pose6 or len(pose6) < 6:
+        return xyz
+    tx, ty, tz, roll, pitch, yaw = [float(v) for v in pose6[:6]]
+    if all(abs(v) < 1e-12 for v in (tx, ty, tz, roll, pitch, yaw)):
+        return xyz
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float32)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float32)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rot = rz @ ry @ rx
+    out = xyz @ rot.T
+    out[:, 0] += np.float32(tx)
+    out[:, 1] += np.float32(ty)
+    out[:, 2] += np.float32(tz)
+    return out
+
+
+def _pcd_scalar_dtype(type_ch: str, size_b: int):
+    t = type_ch.upper()
+    if t == "F":
+        if size_b == 4:
+            return "<f4"
+        if size_b == 8:
+            return "<f8"
+    elif t == "I":
+        if size_b in (1, 2, 4, 8):
+            return f"<i{size_b}"
+    elif t == "U":
+        if size_b in (1, 2, 4, 8):
+            return f"<u{size_b}"
+    raise ValueError(f"Unsupported PCD field type/size: {type_ch}/{size_b}")
+
+
+def load_pcd_xyz(pcd_path: Path, pose6=None) -> np.ndarray:
+    """Load finite (N, 3) float32 XYZ points from a binary or ASCII PCD file."""
+    pcd_path = Path(pcd_path).resolve()
+    header = {}
+    with open(pcd_path, "rb") as f:
+        while True:
+            raw = f.readline()
+            if not raw:
+                raise ValueError(f"Truncated PCD header: {pcd_path}")
+            line = raw.decode("ascii", errors="ignore").strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            key = parts[0].upper()
+            header[key] = parts[1:]
+            if key == "DATA":
+                break
+        data_mode = (header.get("DATA") or [""])[0].lower()
+        fields = header.get("FIELDS") or []
+        sizes = [int(v) for v in (header.get("SIZE") or [])]
+        types = header.get("TYPE") or ["F"] * len(fields)
+        counts = [int(v) for v in (header.get("COUNT") or ["1"] * len(fields))]
+        if not fields or len(fields) != len(sizes):
+            raise ValueError(f"Invalid PCD header fields in {pcd_path}")
+        if len(types) != len(fields):
+            raise ValueError(f"PCD TYPE length mismatch in {pcd_path}")
+        if len(counts) != len(fields):
+            counts = [1] * len(fields)
+        n_pts = int((header.get("POINTS") or ["0"])[0])
+        if n_pts <= 0:
+            w = int((header.get("WIDTH") or ["0"])[0])
+            h = int((header.get("HEIGHT") or ["1"])[0])
+            n_pts = max(0, w * h)
+        if not all(axis in fields for axis in ("x", "y", "z")):
+            raise ValueError(f"PCD missing x/y/z fields: {fields}")
+
+        if data_mode == "binary":
+            dtype_fields = []
+            used_names = set()
+            for idx, (fname, sz, tp, cnt) in enumerate(zip(fields, sizes, types, counts)):
+                name = fname if fname not in used_names else f"_{fname}_{idx}"
+                used_names.add(name)
+                sdt = _pcd_scalar_dtype(tp, sz)
+                dtype_fields.append((name, sdt) if cnt == 1 else (name, sdt, (cnt,)))
+            rec_dtype = np.dtype(dtype_fields)
+            payload = f.read()
+            max_pts = len(payload) // rec_dtype.itemsize
+            use_pts = min(n_pts, max_pts) if n_pts > 0 else max_pts
+            arr = np.frombuffer(payload, dtype=rec_dtype, count=use_pts)
+            xyz = np.column_stack((arr["x"], arr["y"], arr["z"])).astype(np.float32, copy=False)
+        elif data_mode == "ascii":
+            ix, iy, iz = fields.index("x"), fields.index("y"), fields.index("z")
+            col_offsets = []
+            cur = 0
+            for cnt in counts:
+                col_offsets.append(cur)
+                cur += cnt
+            mat = np.loadtxt(f, dtype=np.float32, ndmin=2)
+            xyz = mat[:, [col_offsets[ix], col_offsets[iy], col_offsets[iz]]].copy()
+        else:
+            raise ValueError(f"Unsupported PCD DATA mode '{data_mode}' in {pcd_path}")
+
+    finite = np.all(np.isfinite(xyz), axis=1)
+    xyz = xyz[finite]
+    if pose6 is not None:
+        xyz = _transform_xyz_pose(xyz, pose6)
+    return xyz
+
+
+def estimate_pcd_floor_z(xyz: np.ndarray) -> float:
+    """Estimate ground plane Z from lower points using a 2 cm histogram peak."""
+    if xyz.size == 0:
+        return 0.0
+    zs = xyz[:, 2]
+    band = zs[(zs >= -0.6) & (zs <= 0.4)]
+    if band.size >= 200:
+        bins = np.arange(-0.6, 0.42, 0.02, dtype=np.float32)
+        hist, edges = np.histogram(band, bins=bins)
+        peak_idx = int(np.argmax(hist))
+        if hist[peak_idx] >= 20:
+            return float(0.5 * (edges[peak_idx] + edges[peak_idx + 1]))
+    return float(np.percentile(zs, 5))
+
+
+def build_pcd_projection_layers(
+    xyz: np.ndarray,
+    h: int,
+    w: int,
+    origin_x: float,
+    origin_y: float,
+    res: float,
+    z_floor: float,
+    z_wall_min: float = 0.08,
+    z_wall_max: float = 0.24,
+    z_beam_max: float = 0.48,
+    min_pts: int = 2,
+):
+    """Project 3D XYZ points into (wall_mask, beam_mask) boolean (H, W) overlays."""
+    wall_mask = np.zeros((h, w), dtype=bool)
+    beam_mask = np.zeros((h, w), dtype=bool)
+    if xyz.size == 0 or res <= 1e-9:
+        return wall_mask, beam_mask
+
+    ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
+    gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
+    iy = (h - 1) - gy
+    in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    if not np.any(in_bounds):
+        return wall_mask, beam_mask
+
+    ix = ix[in_bounds]
+    iy = iy[in_bounds]
+    z_rel = xyz[in_bounds, 2] - np.float32(z_floor)
+
+    is_wall = (z_rel >= np.float32(z_wall_min)) & (z_rel <= np.float32(z_wall_max))
+    if np.any(is_wall):
+        wall_counts = np.zeros((h, w), dtype=np.int32)
+        np.add.at(wall_counts, (iy[is_wall], ix[is_wall]), 1)
+        wall_mask = wall_counts >= min_pts
+
+    is_beam = (z_rel > np.float32(z_wall_max)) & (z_rel <= np.float32(z_beam_max))
+    if np.any(is_beam):
+        beam_counts = np.zeros((h, w), dtype=np.int32)
+        np.add.at(beam_counts, (iy[is_beam], ix[is_beam]), 1)
+        beam_mask = (beam_counts >= min_pts) & (~wall_mask)
+
+    return wall_mask, beam_mask
+
+
+def parse_pose6_str(pose_str: str):
+    if not pose_str:
+        return None
+    parts = [p.strip() for p in pose_str.replace(";", ",").split(",") if p.strip()]
+    if len(parts) != 6:
+        raise ValueError(f"--pcd-pose expects 6 comma-separated floats (x,y,z,r,p,y), got: {pose_str}")
+    return [float(v) for v in parts]
+
+
 def load_existing_mask(mask_yaml_path: Path, expected_shape) -> np.ndarray:
     """Load an existing boolean tunnel mask (H, W) aligned with the base map."""
     h, w = expected_shape
@@ -130,12 +347,13 @@ def save_tunnel_mask(
 class TunnelMaskPainterApp:
     """Lightweight tkinter + PIL grid painter for ROS 2 occupancy maps."""
 
-    def __init__(self, root, map_yaml_path: Path, mask_yaml_path: Path):
+    def __init__(self, root, map_yaml_path: Path, mask_yaml_path: Path, pcd_path=None, pcd_pose=None):
         import tkinter as tk
-        from tkinter import messagebox, ttk
+        from tkinter import filedialog, messagebox, ttk
 
         self.tk = tk
         self.ttk = ttk
+        self.filedialog = filedialog
         self.messagebox = messagebox
         from PIL import ImageTk
 
@@ -168,11 +386,27 @@ class TunnelMaskPainterApp:
         self.show_grid = tk.BooleanVar(value=True)
         self.clear_obstacles_var = tk.BooleanVar(value=False)
 
+        # Display-only 3D PCD projection layer (never touches base_arr, mask, or map_id)
+        self.pcd_pose = list(pcd_pose) if pcd_pose is not None else default_pcd_pose(self.map_yaml_path)
+        self.pcd_path = Path(pcd_path).resolve() if pcd_path else default_pcd_path(self.map_yaml_path)
+        self.pcd_xyz = np.empty((0, 3), dtype=np.float32)
+        self.pcd_floor_z = 0.0
+        self.pcd_wall_mask = np.zeros((self.h, self.w), dtype=bool)
+        self.pcd_beam_mask = np.zeros((self.h, self.w), dtype=bool)
+        self.pcd_load_msg = "未加载PCD"
+        self.show_pcd = tk.BooleanVar(value=False)
+        self.z_wall_min = tk.DoubleVar(value=0.08)
+        self.z_wall_max = tk.DoubleVar(value=0.24)
+        self.z_beam_max = tk.DoubleVar(value=0.48)
+
         self._pan_start = None
         self._rect_start = None
         self._rect_preview_id = None
         self._tk_img = None
         self._stroke_snapshot_saved = False
+
+        if self.pcd_path is not None and self.pcd_path.is_file():
+            self._load_pcd_file(self.pcd_path, notify_error=False)
 
         self.root.title(f"离线地图修图与隧道栅格标注工具 - {self.map_yaml_path.name}")
         self.root.geometry("1240x840")
@@ -180,10 +414,78 @@ class TunnelMaskPainterApp:
         self._bind_events()
         self._render()
 
+    def _load_pcd_file(self, pcd_path: Path, notify_error: bool = True):
+        try:
+            xyz = load_pcd_xyz(pcd_path, pose6=self.pcd_pose)
+            self.pcd_path = Path(pcd_path).resolve()
+            self.pcd_xyz = xyz
+            self.pcd_floor_z = estimate_pcd_floor_z(xyz)
+            self._recompute_pcd_layers(render=False)
+            self.show_pcd.set(True)
+            self.pcd_load_msg = f"PCD: {self.pcd_path.name} ({xyz.shape[0]}点, 地面z={self.pcd_floor_z:+.2f}m)"
+        except Exception as exc:
+            self.pcd_xyz = np.empty((0, 3), dtype=np.float32)
+            self.pcd_wall_mask[:] = False
+            self.pcd_beam_mask[:] = False
+            self.show_pcd.set(False)
+            self.pcd_load_msg = f"PCD加载失败: {exc}"
+            if notify_error:
+                self.messagebox.showerror("PCD加载失败", str(exc), parent=self.root)
+
+    def _recompute_pcd_layers(self, render: bool = True):
+        if self.pcd_xyz.size == 0:
+            self.pcd_wall_mask[:] = False
+            self.pcd_beam_mask[:] = False
+        else:
+            try:
+                z_wmin = float(self.z_wall_min.get())
+                z_wmax = float(self.z_wall_max.get())
+                z_bmax = float(self.z_beam_max.get())
+            except Exception:
+                return
+            if z_wmax < z_wmin:
+                z_wmax = z_wmin
+            if z_bmax < z_wmax:
+                z_bmax = z_wmax
+            self.pcd_wall_mask, self.pcd_beam_mask = build_pcd_projection_layers(
+                self.pcd_xyz,
+                self.h,
+                self.w,
+                self.origin_x,
+                self.origin_y,
+                self.res,
+                self.pcd_floor_z,
+                z_wall_min=z_wmin,
+                z_wall_max=z_wmax,
+                z_beam_max=z_bmax,
+            )
+        if render:
+            self._render()
+
+    def _choose_pcd(self):
+        init_dir = str(self.pcd_path.parent) if self.pcd_path and self.pcd_path.parent.is_dir() else str(self.map_yaml_path.parent)
+        chosen = self.filedialog.askopenfilename(
+            title="选择参考 3D PCD 点云文件",
+            initialdir=init_dir,
+            filetypes=[("PCD point cloud", "*.pcd"), ("All files", "*.*")],
+            parent=self.root,
+        )
+        if chosen:
+            self._load_pcd_file(Path(chosen), notify_error=True)
+            if hasattr(self, "pcd_info_var"):
+                self.pcd_info_var.set(self.pcd_load_msg)
+            self._render()
+
+    def _toggle_pcd(self):
+        if self.pcd_xyz.size == 0 and not self.show_pcd.get():
+            return
+        self.show_pcd.set(not self.show_pcd.get())
+        self._render()
+
     def _build_ui(self):
         tk, ttk = self.tk, self.ttk
 
-        bar = ttk.Frame(self.root, padding=6)
+        bar = ttk.Frame(self.root, padding=(6, 6, 6, 2))
         bar.pack(side=tk.TOP, fill=tk.X)
 
         mode_frame = ttk.LabelFrame(bar, text="编辑模式 [1/2/3]", padding=(6, 2))
@@ -225,6 +527,40 @@ class TunnelMaskPainterApp:
         ttk.Button(bar, text="还原底图", command=self.reset_base_map).pack(side=tk.RIGHT, padx=3)
         ttk.Button(bar, text="重置视角 [0]", command=self.reset_view).pack(side=tk.RIGHT, padx=3)
         ttk.Button(bar, text="保存 [Ctrl+S]", command=self.save).pack(side=tk.RIGHT, padx=3)
+
+        pcd_bar = ttk.Frame(self.root, padding=(8, 2, 8, 2))
+        pcd_bar.pack(side=tk.TOP, fill=tk.X)
+        ttk.Checkbutton(
+            pcd_bar, text="显示3D点云投影 [P]", variable=self.show_pcd, command=self._render
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(pcd_bar, text="墙体下限(m):").pack(side=tk.LEFT)
+        z_wmin_sb = ttk.Spinbox(
+            pcd_bar, from_=-0.20, to=1.00, increment=0.02, width=5,
+            textvariable=self.z_wall_min, command=lambda: self._recompute_pcd_layers(True)
+        )
+        z_wmin_sb.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(pcd_bar, text="矮梁下限(m):").pack(side=tk.LEFT)
+        z_wmax_sb = ttk.Spinbox(
+            pcd_bar, from_=0.05, to=1.50, increment=0.02, width=5,
+            textvariable=self.z_wall_max, command=lambda: self._recompute_pcd_layers(True)
+        )
+        z_wmax_sb.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(pcd_bar, text="矮梁上限(m):").pack(side=tk.LEFT)
+        z_bmax_sb = ttk.Spinbox(
+            pcd_bar, from_=0.10, to=2.00, increment=0.02, width=5,
+            textvariable=self.z_beam_max, command=lambda: self._recompute_pcd_layers(True)
+        )
+        z_bmax_sb.pack(side=tk.LEFT, padx=(2, 10))
+        for sb in (z_wmin_sb, z_wmax_sb, z_bmax_sb):
+            sb.bind("<Return>", lambda _e: self._recompute_pcd_layers(True))
+            sb.bind("<FocusOut>", lambda _e: self._recompute_pcd_layers(True))
+
+        ttk.Label(
+            pcd_bar, text="蓝=侧墙/柱  青=悬空矮梁(洞口顶)  橙=已涂隧道", foreground="#1b5e7a"
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(pcd_bar, text="加载PCD...", command=self._choose_pcd).pack(side=tk.RIGHT, padx=3)
+        self.pcd_info_var = tk.StringVar(value=self.pcd_load_msg)
+        ttk.Label(pcd_bar, textvariable=self.pcd_info_var, foreground="#555555").pack(side=tk.RIGHT, padx=6)
 
         self.help_var = tk.StringVar(value="")
         help_lbl = ttk.Label(self.root, textvariable=self.help_var, padding=(8, 2))
@@ -280,6 +616,8 @@ class TunnelMaskPainterApp:
         self.root.bind("3", lambda _e: (self.edit_mode.set("base_wall"), self._update_mode_hint()))
         self.root.bind("r", lambda _e: self.rect_mode.set(not self.rect_mode.get()))
         self.root.bind("g", lambda _e: (self.show_grid.set(not self.show_grid.get()), self._render()))
+        self.root.bind("p", lambda _e: self._toggle_pcd())
+        self.root.bind("P", lambda _e: self._toggle_pcd())
         self.root.bind("0", lambda _e: self.reset_view())
         self.root.bind("+", lambda _e: self._zoom_center(1.25))
         self.root.bind("=", lambda _e: self._zoom_center(1.25))
@@ -547,6 +885,13 @@ class TunnelMaskPainterApp:
 
     def _compose_rgb(self) -> np.ndarray:
         rgb = np.stack([self.base_arr, self.base_arr, self.base_arr], axis=-1).astype(np.float32)
+        if self.show_pcd.get():
+            if np.any(self.pcd_wall_mask):
+                blue = np.array([40.0, 110.0, 255.0], dtype=np.float32)
+                rgb[self.pcd_wall_mask] = 0.48 * rgb[self.pcd_wall_mask] + 0.52 * blue
+            if np.any(self.pcd_beam_mask):
+                cyan = np.array([0.0, 220.0, 210.0], dtype=np.float32)
+                rgb[self.pcd_beam_mask] = 0.38 * rgb[self.pcd_beam_mask] + 0.62 * cyan
         if np.any(self.mask):
             # Bright orange-red translucent tint over painted tunnel cells
             tint = np.array([255.0, 92.0, 32.0], dtype=np.float32)
@@ -600,6 +945,18 @@ def main():
         default="",
         help="Optional output tunnel mask .yaml path (default: <map_stem>_tunnel_mask.yaml)",
     )
+    parser.add_argument(
+        "--pcd",
+        type=str,
+        default="",
+        help="Optional companion 3D .pcd file for display-only height-sliced projection overlay",
+    )
+    parser.add_argument(
+        "--pcd-pose",
+        type=str,
+        default="",
+        help="Optional rigid transform 'x,y,z,roll,pitch,yaw' applied to --pcd (auto-read from nav2_params if omitted)",
+    )
     args = parser.parse_args()
 
     import tkinter as tk
@@ -626,7 +983,9 @@ def main():
 
     map_path = Path(map_yaml).resolve()
     mask_path = Path(args.out).resolve() if args.out else default_mask_yaml_path(map_path)
-    TunnelMaskPainterApp(root, map_path, mask_path)
+    pcd_path = Path(args.pcd).resolve() if args.pcd else None
+    pcd_pose = parse_pose6_str(args.pcd_pose) if args.pcd_pose else None
+    TunnelMaskPainterApp(root, map_path, mask_path, pcd_path=pcd_path, pcd_pose=pcd_pose)
     root.mainloop()
 
 
