@@ -14,6 +14,7 @@ def launch_setup(context):
     selected_world = LaunchConfiguration("world").perform(context)
     robot_model = LaunchConfiguration("robot_model").perform(context)
     headless = LaunchConfiguration("headless").perform(context)
+    enable_referee = LaunchConfiguration("enable_referee").perform(context).lower() == "true"
 
     world_sdf_path = os.path.join(
         pkg_simulator, "resource", "worlds", f"{selected_world}_world.sdf"
@@ -41,13 +42,16 @@ def launch_setup(context):
         }.items(),
     )
 
-    referee_system_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(pkg_simulator, "launch", "referee_system.launch.py")
+    actions = [gazebo_launch, spawn_robots_launch]
+    if enable_referee:
+        referee_system_launch = IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(pkg_simulator, "launch", "referee_system.launch.py")
+            )
         )
-    )
+        actions.append(referee_system_launch)
 
-    return [gazebo_launch, spawn_robots_launch, referee_system_launch]
+    return actions
 
 
 def generate_launch_description():
@@ -73,6 +77,11 @@ def generate_launch_description():
             "headless",
             default_value="False",
             description="Run Ignition Gazebo server-only (-s) without 3D GUI window to free iGPU for RViz.",
+        ),
+        DeclareLaunchArgument(
+            "enable_referee",
+            default_value="True",
+            description="Launch the 4-node referee_system stack (set False for lighter multi-car nav benchmarks).",
         ),
         OpaqueFunction(function=launch_setup),
     ])

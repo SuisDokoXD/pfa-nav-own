@@ -183,3 +183,37 @@ TEST(ImuOdomPredictorTest, AnchorResetBlendsDiscrepancySmoothlyWithoutSnap)
     Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
   EXPECT_NEAR(pred.state().pos.x(), 2.00, 1e-6);
 }
+
+TEST(ImuOdomPredictorTest, BackloggedAnchorResetAtExtrapCapNeverFreezesOrTeleports)
+{
+  ImuOdomPredictorParams params;
+  params.max_extrap_sec = 0.20;
+  params.anchor_blend_tau_sec = 0.08;
+  params.max_blend_pos_m = 0.50;
+  ImuOdomPredictor pred(params);
+
+  const Eigen::Vector3d gravity(0.0, 0.0, -9.81);
+  const Eigen::Vector3d acc_flat(0.0, 0.0, 9.81);
+  const Eigen::Vector3d vel(2.0, 0.0, 0.0);
+
+  // Live IMU is already 0.60 s ahead of the 10 Hz LIO anchors (t = 1.00 .. 1.90)
+  for (int i = 0; i <= 180; ++i) {
+    pred.pushAndIntegrateImu(1.00 + i * 0.005, Eigen::Vector3d::Zero(), acc_flat);
+  }
+
+  double prev_x = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    const double t_anchor = 1.00 + 0.10 * k;
+    const double x_anchor = 2.0 * (t_anchor - 1.00);
+    pred.resetAnchorAndReplay(
+      t_anchor, Eigen::Vector3d(x_anchor, 0.0, 0.0), Eigen::Matrix3d::Identity(),
+      vel, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), gravity);
+    const double cur_x = pred.state().pos.x();
+    if (k > 0) {
+      const double step_dx = cur_x - prev_x;
+      EXPECT_GT(step_dx, 0.15);
+      EXPECT_LT(step_dx, 0.25);
+    }
+    prev_x = cur_x;
+  }
+}

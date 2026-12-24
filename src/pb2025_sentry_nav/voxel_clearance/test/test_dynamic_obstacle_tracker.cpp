@@ -165,7 +165,7 @@ TEST(DynamicObstacleTrackerTest, OncomingMovingRobotEmitsBoundedSoftCostRibbonEx
   bool found_ahead = false;
   for (const auto & sc : tracker.softCells()) {
     EXPECT_GE(sc.cost, 90);
-    EXPECT_LE(sc.cost, 185);
+    EXPECT_LE(sc.cost, 215);
     EXPECT_LT(sc.cost, 253);
     EXPECT_GE(std::hypot(sc.x, sc.y), 0.42 - 1e-6);
     EXPECT_TRUE(allow_cell(sc.x, sc.y));
@@ -185,4 +185,79 @@ TEST(DynamicObstacleTrackerTest, FixedRadiusRayOffsetRecoversStableChassisCenter
   const auto & tr = tracker.tracks().front();
   EXPECT_NEAR(tr.x, 2.0, 0.06);
   EXPECT_NEAR(tr.y, 0.0, 0.06);
+}
+
+TEST(DynamicObstacleTrackerTest, FastSpinner6RadSProducesZeroPrediction)
+{
+  DynamicObstacleTracker tracker;
+  for (int i = 0; i < 20; ++i) {
+    const double t = 1.0 + 0.1 * i;
+    const double ang = 6.0 * t;
+    const double cx = 2.0 + 0.09 * std::cos(ang);
+    const double cy = 0.0 + 0.09 * std::sin(ang);
+    const int half = (i % 2 == 0) ? 2 : 3;
+    const auto cells = makeRobotCells(cx, cy, half, half);
+    tracker.update(t, 0.0, 0.0, 0.0, 0.0, cells);
+    EXPECT_TRUE(tracker.softCells().empty()) << "frame=" << i;
+    for (const auto & tr : tracker.tracks()) {
+      EXPECT_FALSE(tr.prediction_valid) << "frame=" << i;
+    }
+  }
+}
+
+TEST(DynamicObstacleTrackerTest, HighSpeedHeadOn28MpsLocksQuicklyAndEmitsLongRibbon)
+{
+  DynamicObstacleTracker tracker;
+  int locked_frame = -1;
+  int initial_id = -1;
+  // Simulate 10 Hz scans from x=5.0 moving at -2.8 m/s, with one dropped frame at t=1.5 (gap 0.20 s).
+  const std::vector<double> times = {1.0, 1.1, 1.2, 1.3, 1.4, 1.6, 1.7, 1.8};
+  for (size_t i = 0; i < times.size(); ++i) {
+    const double t = times[i];
+    const double cx = 5.0 - 2.8 * (t - 1.0);
+    const auto cells = makeRobotCells(cx, 0.0, 2, 2);
+    tracker.update(t, 0.0, 0.0, 0.0, 0.0, cells);
+    ASSERT_EQ(tracker.tracks().size(), 1U) << "frame=" << i << " t=" << t;
+    const auto & tr = tracker.tracks().front();
+    if (i == 0U) {
+      initial_id = tr.id;
+    } else {
+      EXPECT_EQ(tr.id, initial_id) << "track dropped at t=" << t;
+    }
+    if (tr.prediction_valid && locked_frame < 0) {
+      locked_frame = static_cast<int>(i);
+    }
+  }
+  ASSERT_GE(locked_frame, 0);
+  EXPECT_LE(locked_frame, 4);
+  ASSERT_EQ(tracker.tracks().size(), 1U);
+  const auto & tr = tracker.tracks().front();
+  EXPECT_TRUE(tr.prediction_valid);
+  EXPECT_NEAR(tr.vx, -2.8, 0.35);
+  EXPECT_NEAR(tr.vy, 0.0, 0.20);
+  ASSERT_FALSE(tracker.softCells().empty());
+  double min_soft_x = tr.x;
+  for (const auto & sc : tracker.softCells()) {
+    EXPECT_LE(sc.cost, 215);
+    EXPECT_LT(sc.cost, 253);
+    min_soft_x = std::min(min_soft_x, sc.x);
+  }
+  EXPECT_GE(tr.x - min_soft_x, 1.8);
+}
+
+TEST(DynamicObstacleTrackerTest, FastSpinnerShortBurstWobbleProducesZeroPrediction)
+{
+  DynamicObstacleTracker tracker;
+  for (int i = 0; i < 20; ++i) {
+    const double t = 1.0 + 0.1 * i;
+    const double ang = 6.0 * t;
+    const double cx = 2.0 + 0.10 * std::cos(ang);
+    const double cy = 0.0 + 0.10 * std::sin(ang);
+    const auto cells = makeRobotCells(cx, cy, 2, 2);
+    tracker.update(t, 0.0, 0.0, 0.0, 0.0, cells);
+    EXPECT_TRUE(tracker.softCells().empty()) << "frame=" << i;
+    for (const auto & tr : tracker.tracks()) {
+      EXPECT_FALSE(tr.prediction_valid) << "frame=" << i;
+    }
+  }
 }

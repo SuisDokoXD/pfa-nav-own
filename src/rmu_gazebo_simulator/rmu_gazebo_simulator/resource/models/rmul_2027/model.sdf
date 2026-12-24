@@ -8,6 +8,7 @@
       <kinematic>0</kinematic>
       <gravity>1</gravity>
       <visual name='visual'>
+        <cast_shadows>false</cast_shadows>
         <geometry>
           <mesh>
             <uri>model://rmul_2027/meshes/rmul_2027_visual.stl</uri>

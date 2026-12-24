@@ -61,6 +61,7 @@ struct LioHealthDecision
   LioHealthFault fault = LioHealthFault::OK;
   bool allow_publish = true;
   bool request_ekf_reset = false;
+  bool soft_vel_clamp_recommended = false;
   double pos_jump_m = 0.0;
   double z_jump_m = 0.0;
   double speed_m_s = 0.0;
@@ -128,11 +129,21 @@ public:
       return out;
     }
 
+    if (has_last_good_) {
+      const double dt = stamp_sec - last_good_stamp_sec_;
+      if (dt >= -0.5) {
+        out.pos_jump_m = (pos - last_good_pos_).norm();
+        out.z_jump_m = std::abs(pos.z() - last_good_pos_.z());
+      }
+    }
+
     const double speed = vel.norm();
     out.speed_m_s = speed;
     if (params_.max_speed_m_s > 0.0 && speed > params_.max_speed_m_s) {
       out.fault = LioHealthFault::SPEED_EXCEEDED;
       out.allow_publish = false;
+      out.soft_vel_clamp_recommended =
+        (!has_last_good_) || (out.pos_jump_m < 0.80 && out.z_jump_m < 0.40);
       ++consec_faults_;
       ++total_blocked_frames_;
       out.request_ekf_reset =
@@ -148,10 +159,8 @@ public:
         return out;
       }
 
-      const double jump_3d = (pos - last_good_pos_).norm();
-      const double jump_z = std::abs(pos.z() - last_good_pos_.z());
-      out.pos_jump_m = jump_3d;
-      out.z_jump_m = jump_z;
+      const double jump_3d = out.pos_jump_m;
+      const double jump_z = out.z_jump_m;
 
       // Scale jump ceiling gently only when dt exceeds a normal 0.15s scan interval
       const double dt_scale = std::max(1.0, dt / 0.15);

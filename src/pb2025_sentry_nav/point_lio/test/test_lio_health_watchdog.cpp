@@ -99,4 +99,27 @@ TEST(LioHealthWatchdogTest, DistinguishesNonLiftZJumpFromLiftMotion)
   EXPECT_TRUE(d_lift.allow_publish);
 }
 
+TEST(LioHealthWatchdogTest, SpeedExceededReportsRealPosJumpAndRecommendsSoftVelClamp)
+{
+  LioHealthWatchdog wd;
+  const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+  wd.evaluateFrame(2.0, Eigen::Vector3d(5.0, 0.0, 0.0), I, Eigen::Vector3d(1.0, 0.0, 0.0), false);
+
+  // Healthy position (+0.20 m) with collision velocity spike (11.1 m/s) -> clamp recommended
+  auto d_clamp = wd.evaluateFrame(
+    2.1, Eigen::Vector3d(5.2, 0.0, 0.0), I, Eigen::Vector3d(11.1, 0.0, 0.0), false);
+  EXPECT_EQ(d_clamp.fault, LioHealthFault::SPEED_EXCEEDED);
+  EXPECT_FALSE(d_clamp.allow_publish);
+  EXPECT_NEAR(d_clamp.pos_jump_m, 0.20, 1e-6);
+  EXPECT_NEAR(d_clamp.z_jump_m, 0.0, 1e-6);
+  EXPECT_TRUE(d_clamp.soft_vel_clamp_recommended);
+
+  // Diverged position (+1.00 m >= 0.80 m) with velocity spike -> no soft clamp
+  auto d_noc = wd.evaluateFrame(
+    2.2, Eigen::Vector3d(6.0, 0.0, 0.0), I, Eigen::Vector3d(11.1, 0.0, 0.0), false);
+  EXPECT_EQ(d_noc.fault, LioHealthFault::SPEED_EXCEEDED);
+  EXPECT_NEAR(d_noc.pos_jump_m, 1.00, 1e-6);
+  EXPECT_FALSE(d_noc.soft_vel_clamp_recommended);
+}
+
 }  // namespace point_lio

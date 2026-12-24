@@ -358,10 +358,22 @@ private:
     enable_dynamic_prediction_ = declare_parameter<bool>("enable_dynamic_prediction", false);
     log_dynamic_tracker_stats_ = declare_parameter<bool>("log_dynamic_tracker_stats", false);
     dyn_params_.cell_resolution_m = params_.xy_resolution;
+    dyn_params_.max_track_range_m =
+      declare_parameter<double>("dyn_max_track_range_m", dyn_params_.max_track_range_m);
     dyn_params_.min_predict_speed_mps =
       declare_parameter<double>("dyn_min_predict_speed_mps", dyn_params_.min_predict_speed_mps);
+    dyn_params_.max_predict_speed_mps =
+      declare_parameter<double>("dyn_max_predict_speed_mps", dyn_params_.max_predict_speed_mps);
     dyn_params_.predict_horizon_sec =
       declare_parameter<double>("dyn_predict_horizon_sec", dyn_params_.predict_horizon_sec);
+    dyn_params_.max_predict_horizon_sec =
+      declare_parameter<double>("dyn_max_predict_horizon_sec", dyn_params_.max_predict_horizon_sec);
+    dyn_params_.max_predict_distance_m =
+      declare_parameter<double>("dyn_max_predict_distance_m", dyn_params_.max_predict_distance_m);
+    dyn_params_.ttc_max_sec =
+      declare_parameter<double>("dyn_ttc_max_sec", dyn_params_.ttc_max_sec);
+    dyn_params_.ttc_conflict_dist_m =
+      declare_parameter<double>("dyn_ttc_conflict_dist_m", dyn_params_.ttc_conflict_dist_m);
     dyn_params_.min_soft_cost =
       declare_parameter<int>("dyn_min_soft_cost", dyn_params_.min_soft_cost);
     dyn_params_.max_soft_cost =
@@ -1200,21 +1212,56 @@ private:
           dyn_tracker_.softCells().begin(), dyn_tracker_.softCells().end());
         if (log_dynamic_tracker_stats_) {
           const auto & ds = dyn_tracker_.lastStats();
+          const bool dyn_active = (ds.cand_cells > 0U || ds.active_tracks > 0U);
+          const double min_log_dt = dyn_active ? 1.0 : 5.0;
           if ((!logged_first_dyn_pred_ && ds.predicted_tracks > 0U) ||
-              (now_sec - last_dyn_log_sec_) >= 5.0 || now_sec < last_dyn_log_sec_ - 0.5)
+              (now_sec - last_dyn_log_sec_) >= min_log_dt || now_sec < last_dyn_log_sec_ - 0.5)
           {
             logged_first_dyn_pred_ = logged_first_dyn_pred_ || (ds.predicted_tracks > 0U);
             last_dyn_log_sec_ = now_sec;
             RCLCPP_INFO(
               get_logger(),
-              "[DYN_TRK] t=%.2f raw=%zu rej_merged=%zu tracks=%zu pred=%zu sup_recede=%zu soft_cells=%zu",
-              now_sec, ds.raw_clusters, ds.rejected_merged, ds.active_tracks,
-              ds.predicted_tracks, ds.suppressed_receding, ds.emitted_soft_cells);
+              "[DYN_TRK] t=%.2f cand=%zu raw=%zu rej_m=%zu tracks=%zu pred=%zu sup=%zu soft=%zu "
+              "rej(sz=%zu sp=%zu res=%zu db=%zu) max_v=%.2f",
+              now_sec, ds.cand_cells, ds.raw_clusters, ds.rejected_merged, ds.active_tracks,
+              ds.predicted_tracks, ds.suppressed_receding, ds.emitted_soft_cells,
+              ds.rejected_size_jump, ds.rejected_speed_jump, ds.rejected_ols_res,
+              ds.rejected_deadband, ds.max_track_speed_mps);
           }
         }
       } else {
         dyn_tracks_buf_.clear();
         dyn_soft_cells_buf_.clear();
+      }
+      // Belt-and-suspenders: never emit unmasked LOW_CLEARANCE on top of an active dynamic track
+      // (e.g., overhanging turret/barrel of a tracked robot).
+      lc_dyn_suppressed_buf_.clear();
+      if (!dyn_tracks_buf_.empty()) {
+        constexpr double kDynLcSuppressR2 = 0.60 * 0.60;
+        for (size_t ci = 0; ci < cells_buf_.size(); ++ci) {
+          const auto & c = cells_buf_[ci];
+          if (c.classification != CellClass::LOW_CLEARANCE) {
+            continue;
+          }
+          if (mask_query && mask_query(c.x, c.y)) {
+            continue;
+          }
+          bool near_track = false;
+          for (const auto & tr : dyn_tracks_buf_) {
+            const double dx = c.x - tr.x;
+            const double dy = c.y - tr.y;
+            if ((dx * dx + dy * dy) <= kDynLcSuppressR2) {
+              near_track = true;
+              break;
+            }
+          }
+          if (near_track) {
+            if (lc_dyn_suppressed_buf_.empty()) {
+              lc_dyn_suppressed_buf_.assign(cells_buf_.size(), 0U);
+            }
+            lc_dyn_suppressed_buf_[ci] = 1U;
+          }
+        }
       }
       if (want_mapping) {
         mapping_cells_buf_.assign(grid_.mappingCells().begin(), grid_.mappingCells().end());
@@ -1304,8 +1351,11 @@ private:
     size_t lc_cell_count = 0;
 
     if (!published_first_obstacles_ || want_local || want_ext || want_wall || want_lc_map) {
-      for (const auto & c : cells) {
-        if (c.classification == CellClass::LOW_CLEARANCE) {
+      for (size_t ci = 0; ci < cells.size(); ++ci) {
+        const auto & c = cells[ci];
+        const bool lc_suppressed =
+          (ci < lc_dyn_suppressed_buf_.size() && lc_dyn_suppressed_buf_[ci] != 0U);
+        if (c.classification == CellClass::LOW_CLEARANCE && !lc_suppressed) {
           ++lc_cell_count;
         }
         const double dx = c.x - robot_x;
@@ -1493,14 +1543,17 @@ private:
         const size_t map_cells = static_cast<size_t>(grid_width * grid_width);
         lc_map->data.assign(map_cells, static_cast<int8_t>(-1));
 
-        for (const auto & c : cells) {
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+          const auto & c = cells[ci];
           const int gx = c.world_ix - min_ix;
           const int gy = c.world_iy - min_iy;
           if (gx < 0 || gx >= grid_width || gy < 0 || gy >= grid_width) {
             continue;
           }
+          const bool lc_suppressed =
+            (ci < lc_dyn_suppressed_buf_.size() && lc_dyn_suppressed_buf_[ci] != 0U);
           const size_t idx = static_cast<size_t>(gy * grid_width + gx);
-          if (c.classification == CellClass::LOW_CLEARANCE) {
+          if (c.classification == CellClass::LOW_CLEARANCE && !lc_suppressed) {
             // Two-tier clearance encoding (both >= 50 for full backwards compatibility):
             //  60  = medium-low (>= 0.274 m in sim, matching MIDDLE height ~0.264 m + 10 mm margin)
             //  100 = ultra-low (< 0.274 m in sim, requires full BOTTOM posture).
@@ -1551,14 +1604,17 @@ private:
     auto low_m = makeCubeList(1, "low_clearance", 0.95F, 0.85F, 0.1F, 0.08F);
     auto hard_m = makeCubeList(2, "hard_obstacle", 0.95F, 0.2F, 0.2F, 0.25F);
 
-    for (const auto & c : cells) {
+    for (size_t ci = 0; ci < cells.size(); ++ci) {
+      const auto & c = cells[ci];
+      const bool lc_suppressed =
+        (ci < lc_dyn_suppressed_buf_.size() && lc_dyn_suppressed_buf_[ci] != 0U);
       geometry_msgs::msg::Point p;
       p.x = c.x;
       p.y = c.y;
       if (c.classification == CellClass::FREE) {
         p.z = c.surface_z;
         free_m.points.push_back(p);
-      } else if (c.classification == CellClass::LOW_CLEARANCE) {
+      } else if (c.classification == CellClass::LOW_CLEARANCE && !lc_suppressed) {
         p.z = c.surface_z + 0.04;
         low_m.points.push_back(p);
       } else if (c.classification == CellClass::HARD_OBSTACLE) {
@@ -1651,6 +1707,7 @@ private:
   DynamicObstacleTracker dyn_tracker_;
   std::vector<DynamicTrackSnapshot> dyn_tracks_buf_;
   std::vector<PredictedSoftCell> dyn_soft_cells_buf_;
+  std::vector<uint8_t> lc_dyn_suppressed_buf_;
 
   std::string odom_topic_;
   std::string scan_topic_;

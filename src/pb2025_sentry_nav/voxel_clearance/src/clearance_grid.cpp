@@ -2167,6 +2167,40 @@ void ClearanceGrid::classify(
       if (is_tunnel_mask_cell && is_tunnel_mask_cell(cx, cy)) {
         continue;
       }
+      if (is_prior_open_floor) {
+        static constexpr int kWallDirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+        static constexpr double kWallDirLen[4] = {
+          1.0, 1.0, 1.4142135623730951, 1.4142135623730951};
+        const int r_wall = std::max(3, static_cast<int>(std::ceil(0.85 / res)));
+        bool has_bilateral_prior_walls = false;
+        for (int di = 0; di < 4 && !has_bilateral_prior_walls; ++di) {
+          const int dx = kWallDirs[di][0];
+          const int dy = kWallDirs[di][1];
+          const double step_len = res * kWallDirLen[di];
+          bool wall_pos = false;
+          bool wall_neg = false;
+          for (int step = 1; step <= r_wall; ++step) {
+            const double dist = static_cast<double>(step) * step_len;
+            if (dist > 0.85 + 1e-6) {
+              break;
+            }
+            if (!wall_pos && !is_prior_open_floor(cx + step * dx * res, cy + step * dy * res)) {
+              wall_pos = true;
+            }
+            if (!wall_neg && !is_prior_open_floor(cx - step * dx * res, cy - step * dy * res)) {
+              wall_neg = true;
+            }
+            if (wall_pos && wall_neg) {
+              has_bilateral_prior_walls = true;
+              break;
+            }
+          }
+        }
+        if (!has_bilateral_prior_walls) {
+          to_revert_lc_buf_.push_back(col);
+          continue;
+        }
+      }
       int lc_neighbors = 0;
       int hard_neighbors = 0;
       int confirmed_lc_neighbors = 0;
@@ -2249,41 +2283,57 @@ void ClearanceGrid::classify(
   // Pass 4c: Prior-map 1-frame confirmation for dense >= 3-cell thick tall bodies strictly inside
   // eroded static open floor (single-cell specks & cells near walls still take multi-frame confirm).
   if (params_.prior_open_floor_fast_dynamic && is_prior_open_floor) {
+    auto is_dyn_body_col = [&](const Column * c) -> bool {
+      if (!c || !c->active || c->classification != CellClass::HARD_OBSTACLE || c->bins.empty()) {
+        return false;
+      }
+      uint64_t fresh_elev_pts = 0;
+      double max_elev_z = -std::numeric_limits<double>::infinity();
+      for (const auto & b : c->bins) {
+        if ((now_sec - b.last_stamp) <= 0.18 &&
+            b.max_z >= base_z_ + 0.06 && b.min_z < base_z_ + 0.55)
+        {
+          fresh_elev_pts += b.count;
+          if (b.max_z > max_elev_z) {
+            max_elev_z = b.max_z;
+          }
+        }
+      }
+      if (fresh_elev_pts < 2U || max_elev_z < base_z_ + 0.14) {
+        return false;
+      }
+      return c->cluster0_thick || c->is_step_obstacle || c->has_overhead;
+    };
     for (Column * col : active_cols) {
-      if (col->classification != CellClass::HARD_OBSTACLE ||
-          !col->cluster0_thick || col->cluster0_height_span < 0.20 ||
-          col->cluster0_points < 4U)
-      {
+      if (!is_dyn_body_col(col)) {
         continue;
       }
       const double cx = (static_cast<double>(col->world_ix) + 0.5) * res;
       const double cy = (static_cast<double>(col->world_iy) + 0.5) * res;
       const double dx = cx - robot_x_;
       const double dy = cy - robot_y_;
-      if (pose_initialized_ && (dx * dx + dy * dy) > 4.5 * 4.5) {
+      if (pose_initialized_ && (dx * dx + dy * dy) > 5.8 * 5.8) {
         continue;
       }
       if (!is_prior_open_floor(cx, cy)) {
         continue;
       }
-      int thick_nb = 0;
-      for (int ody = -1; ody <= 1 && thick_nb < 2; ++ody) {
+      int body_nb = 0;
+      for (int ody = -1; ody <= 1 && body_nb < 2; ++ody) {
         for (int odx = -1; odx <= 1; ++odx) {
           if (odx == 0 && ody == 0) {
             continue;
           }
           const Column * nb = findColumn(col->world_ix + odx, col->world_iy + ody);
-          if (nb && nb->active && nb->classification == CellClass::HARD_OBSTACLE &&
-              nb->cluster0_thick && nb->cluster0_height_span >= 0.16)
-          {
-            ++thick_nb;
-            if (thick_nb >= 2) {
+          if (is_dyn_body_col(nb)) {
+            ++body_nb;
+            if (body_nb >= 2) {
               break;
             }
           }
         }
       }
-      if (thick_nb >= 2) {
+      if (body_nb >= 2) {
         col->fast_prior_dynamic = true;
       }
     }
@@ -2540,6 +2590,7 @@ void ClearanceGrid::classify(
     // For HARD_OBSTACLE cells, export the exact XY centroid of chassis-band obstacle points
     // ([floor_z + 0.06, floor_z + h_req_low]) so neither voxel quantization nor overhead beams
     // inside jamb cells shrink narrow 0.795 m competition tunnels inward in /map or wall fitting!
+    uint64_t fresh_dyn_pts = 0;
     if (col->classification == CellClass::HARD_OBSTACLE && !col->bins.empty()) {
       double low_sx = 0.0;
       double low_sy = 0.0;
@@ -2585,16 +2636,23 @@ void ClearanceGrid::classify(
       const double live_obs_min_z = live_floor_z + 0.055;
       const double live_obs_max_z = live_floor_z + std::max(0.14, h_req_low_clear - 0.020);
       uint64_t fresh_low_pts = 0;
+      const double dyn_obs_max_z = live_floor_z + 0.55;
       const double floor_z = col->has_ground
         ? std::min(col->surface_z, col->bins.front().min_z)
         : col->bins.front().min_z;
       const double wall_z_thresh = floor_z + 0.06;
       const double wall_z_max = floor_z + wall_z_max_off;
       for (const auto & b : col->bins) {
-        if ((now_sec - b.last_stamp) <= 0.40 &&
+        const double bin_age = now_sec - b.last_stamp;
+        if (bin_age <= 0.40 &&
             b.max_z >= live_obs_min_z && b.min_z < live_obs_max_z)
         {
           fresh_low_pts += b.count;
+        }
+        if (bin_age <= 0.18 &&
+            b.max_z >= live_obs_min_z && b.min_z < dyn_obs_max_z)
+        {
+          fresh_dyn_pts += b.count;
         }
         all_sx += b.sum_x;
         all_sy += b.sum_y;
@@ -2635,7 +2693,7 @@ void ClearanceGrid::classify(
     }
     out.classification = col->classification;
     out.is_dynamic_candidate =
-      (out.classification == CellClass::HARD_OBSTACLE) && out.is_live &&
+      (out.classification == CellClass::HARD_OBSTACLE) && (fresh_dyn_pts >= 2U) &&
       static_cast<bool>(is_prior_open_floor) && is_prior_open_floor(cell_x, cell_y);
     if (col->classification == CellClass::HARD_OBSTACLE) {
       if (do_mapping_hold) {

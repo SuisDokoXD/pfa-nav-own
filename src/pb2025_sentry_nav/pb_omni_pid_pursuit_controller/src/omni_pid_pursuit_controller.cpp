@@ -492,17 +492,23 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   }
 
   // Open-field soft costmap repulsion: gently glide away from dynamic obstacles / inflated walls
-  // (strictly disabled during tunnel approach/crossing and guarded against pushing into collision).
+  // (strictly disabled during tunnel approach/crossing, tapered smoothly to 0 near the final goal
+  // to avoid GNRON lockups, and guarded against pushing into collision).
+  const double remaining_goal_dist =
+    cumulative_arc_lengths.empty() ? 0.0 : cumulative_arc_lengths.back();
+  const double goal_repel_scale =
+    computeGoalProximityRepulsionScale(remaining_goal_dist, 0.90, 0.25);
+  const double base_speed = hypot(vx, vy);
   if (
-    !using_detour && !rotating_in_place && lin_vel > 1e-4 && in_open_field &&
-    enable_soft_costmap_repulsion_ && cost_query)
+    !using_detour && !rotating_in_place && base_speed > 1e-4 && in_open_field &&
+    goal_repel_scale > 1e-4 && enable_soft_costmap_repulsion_ && cost_query)
   {
     SoftRepulsionParams rp;
     rp.sample_radius_m = repulsion_sample_radius_m_;
     rp.cost_threshold = static_cast<uint8_t>(std::clamp(repulsion_cost_threshold_, 1, 252));
     rp.inscribed_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
-    rp.gain = repulsion_gain_;
-    rp.max_vel = max_repulsion_vel_;
+    rp.gain = repulsion_gain_ * goal_repel_scale;
+    rp.max_vel = std::min(max_repulsion_vel_, 0.65 * base_speed) * goal_repel_scale;
     const Point2D repel = computeSoftCostmapRepulsion(cost_query, rp);
     const double cand_vx = vx + repel.x;
     const double cand_vy = vy + repel.y;

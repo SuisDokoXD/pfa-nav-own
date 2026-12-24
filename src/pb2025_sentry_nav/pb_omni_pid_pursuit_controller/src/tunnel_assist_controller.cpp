@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <utility>
 
 #include "nav2_util/node_utils.hpp"
@@ -262,6 +263,63 @@ double computePreAlignBeamLookaheadM(bool doorway_mask_centered, double climb_si
     return 1.65;
   }
   return (climb_sin > 0.04) ? 1.15 : 2.00;
+}
+
+bool hasBilateralWallsForUnmaskedLowClearance(
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const tunnel_align::Point2D & center_odom,
+  double heading_rad,
+  const tunnel_align::TunnelEstimatorParams & base_est)
+{
+  if (wall_pts.empty()) {
+    return false;
+  }
+  tunnel_align::TunnelEstimatorParams est = base_est;
+  est.roi_min_x = -0.80;
+  est.roi_max_x = 1.60;
+  est.min_corridor_width = 0.45;
+  est.max_corridor_width = 1.45;
+  est.min_slices_per_side = 2;
+  est.min_wall_length = 0.25;
+  est.min_bilateral_overlap = 0.20;
+  const auto est_res =
+    tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, center_odom, heading_rad, est);
+  if (est_res.valid) {
+    return true;
+  }
+
+  // Fallback bilateral jamb/pillar check for short gantry arches (~0.35 m deep).
+  const double ch = std::cos(heading_rad);
+  const double sh = std::sin(heading_rad);
+  int left_cnt = 0;
+  int right_cnt = 0;
+  double min_left_v = std::numeric_limits<double>::infinity();
+  double max_right_v = -std::numeric_limits<double>::infinity();
+  for (const auto & p : wall_pts) {
+    const double dx = p.x - center_odom.x;
+    const double dy = p.y - center_odom.y;
+    const double u = dx * ch + dy * sh;
+    if (u < -0.60 || u > 1.30) {
+      continue;
+    }
+    const double v = -dx * sh + dy * ch;
+    if (v >= 0.30 && v <= 0.90) {
+      ++left_cnt;
+      if (v < min_left_v) {
+        min_left_v = v;
+      }
+    } else if (v <= -0.30 && v >= -0.90) {
+      ++right_cnt;
+      if (v > max_right_v) {
+        max_right_v = v;
+      }
+    }
+  }
+  if (left_cnt >= 3 && right_cnt >= 3) {
+    const double gap = min_left_v - max_right_v;
+    return gap >= 0.50 && gap <= 1.45;
+  }
+  return false;
 }
 
 double computeEntryGateBeamLookaheadM(double climb_sin)
@@ -1435,6 +1493,21 @@ void TunnelAssistController::stepOpenFieldLocked(
   {
     chk_heading = chk_dw.axis_heading_rad;
     chk_center = chk_dw.center_odom;
+  }
+
+  if (!(perception_.usingStaticTunnelMask() && mask_centered) &&
+      trig.by_low_clearance && !trig.by_narrow_walls &&
+      !hasBilateralWallsForUnmaskedLowClearance(eff_wall_pts, chk_center, chk_heading, cfg_.estimator))
+  {
+    RCLCPP_INFO_THROTTLE(
+      logger_, *clock_, 3000,
+      "TunnelAssistController: rejected unmasked open-field by_lc=1 trigger lacking bilateral "
+      "flanking walls (axis=%.1fdeg dist=%.2fm)",
+      chk_heading * 180.0 / kPi, trig.dist_along_path_m);
+    ahead_confirm_ticks_ = 0;
+    publishAheadHint(false, 0.0, 0.0);
+    maybeResumeOpenFieldSpinLocked(pose, eff_wall_pts);
+    return;
   }
 
   const double ch = std::cos(chk_heading);

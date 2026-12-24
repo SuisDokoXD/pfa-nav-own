@@ -320,6 +320,15 @@ TEST(PursuitGeometryTest, SoftCostmapRepulsionZeroInOpenPushesAwayFromWallAndCan
   EXPECT_NEAR(r_corr.y, 0.0, 1e-6);
 }
 
+TEST(PursuitGeometryTest, GoalProximityRepulsionScaleTapersSmoothlyToZeroNearGoal)
+{
+  EXPECT_DOUBLE_EQ(computeGoalProximityRepulsionScale(1.50, 0.90, 0.25), 1.0);
+  EXPECT_DOUBLE_EQ(computeGoalProximityRepulsionScale(0.90, 0.90, 0.25), 1.0);
+  EXPECT_NEAR(computeGoalProximityRepulsionScale(0.575, 0.90, 0.25), 0.5, 1e-9);
+  EXPECT_DOUBLE_EQ(computeGoalProximityRepulsionScale(0.25, 0.90, 0.25), 0.0);
+  EXPECT_DOUBLE_EQ(computeGoalProximityRepulsionScale(0.05, 0.90, 0.25), 0.0);
+}
+
 TEST(PursuitGeometryTest, OpenFieldDetourSidestepsFrontalObstacleCleanly)
 {
   OpenFieldDetourParams dp;

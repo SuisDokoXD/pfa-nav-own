@@ -22,9 +22,9 @@ point_lio:
     init_map_size: 10
     point_filter_num: 3                                 # Balanced ray density (+33% vs 4) while keeping full ~0.95 RTF
     space_down_sample: True
-    filter_size_surf: 0.15                              # Finer surface voxel (0.20->0.15m) enabled by CPU headroom
-    filter_size_map: 0.15                               # Finer local iVox map density (0.20->0.15m)
-    ivox_nearby_type: 18                                # Options: 0, 6, 18, 26
+    filter_size_surf: 0.18                              # Lightened surface voxel (0.15->0.18m) to prevent multi-car sim backlog
+    filter_size_map: 0.18                               # Lightened local iVox map density (0.15->0.18m)
+    ivox_nearby_type: 6                                 # 6-neighbor iVox lookup (3x faster than 18, matches real robot)
     runtime_pos_log_enable: False                       # Option: True
 
     common:
@@ -35,6 +35,7 @@ point_lio:
       cut_frame: False                                  # True: if you need to cut one LiDAR frame into several subframes
       cut_frame_time_interval: 0.05                     # should be integral fraction of 1 / LiDAR frequency
       time_diff_lidar_to_imu: 0.0                       # Time offset between LiDAR and IMU calibrated by other algorithms, e.g., LI-Init (find in Readme)
+      max_lidar_buffer_size: 2                          # Drop oldest pending LiDAR scans beyond 2 frames to prevent 0.8s stall backlog under multi-car sim load
 
     prior_pcd:
       enable: False
@@ -486,10 +487,10 @@ controller_server:
       profile_max_decel: 2.0                            # 入弯前瞻最大减速度 (m/s^2)
       profile_horizon_m: 2.2                            # 曲率前瞻窗口长度 (m)
       enable_soft_costmap_repulsion: true               # 开阔地势场微调避让（过洞期间严格禁用）
-      repulsion_sample_radius_m: 0.36                   # 局部代价图 8 向采样半径 (m)
-      repulsion_cost_threshold: 140                     # 触发软排斥的膨胀代价值阈值
-      repulsion_gain: 0.55                              # 势场排斥速度增益
-      max_repulsion_vel: 0.50                           # 软排斥速度上限 (m/s)
+      repulsion_sample_radius_m: 0.55                   # 局部代价图 8 向采样半径 (m)
+      repulsion_cost_threshold: 115                     # 触发软排斥的膨胀代价值阈值
+      repulsion_gain: 0.85                              # 势场排斥速度增益
+      max_repulsion_vel: 0.85                           # 软排斥速度上限 (m/s)
       enable_open_field_detour: true                    # 开阔地遇动态车阻挡时切向滑移绕行
 
 
@@ -644,7 +645,7 @@ planner_server:
       max_iterations: 1000000             # 搜索的最大总迭代次数（28x15m 跨场路径不得提前截断；由 max_planning_time 封顶耗时）
       max_on_approach_iterations: 1000    # 一旦在容差范围内，尝试到达目标的最大迭代次数
       max_planning_time: 1.0              # 规划、平滑和上采样的最大时间（秒）。将根据规划后的剩余时间缩放最大平滑和上采样时间。
-      cost_travel_multiplier: 2.0         # For 2D: 应用于搜索的代价乘数，以避开高代价区域。较大的值将更精确地放置在通道的中心（如果存在非“FREE”代价势场），但计算时间稍长。为了优化速度，1.0是合理的值。合理的折衷值是2.0。0.0的值有效地禁用避开障碍物的功能，像一个简单的二进制搜索A*。
+      cost_travel_multiplier: 3.5         # For 2D: 应用于搜索的代价乘数，以避开高代价区域。较大的值将更精确地放置在通道的中心（如果存在非“FREE”代价势场），但计算时间稍长。为了优化速度，1.0是合理的值。合理的折衷值是2.0。0.0的值有效地禁用避开障碍物的功能，像一个简单的二进制搜索A*。
       motion_model_for_search: "MOORE"    # 8-connected grid search for an omnidirectional base
       angle_quantization_bins: 64         # For Hybrid nodes: 搜索的角度桶数，对于2D节点必须为1（无角度搜索）
       analytic_expansion_ratio: 3.5       # For Hybrid/Lattice nodes: 在搜索过程中尝试解析扩展的比例，用于最终接近。

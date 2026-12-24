@@ -496,6 +496,16 @@ int main(int argc, char ** argv)
   executor.add_node(nh);
 
   readParameters(nh);
+  {
+    point_lio::LioHealthWatchdogParams wd_params;
+    wd_params.reset_confirm_frames = 4;
+    lio_health_watchdog.setParams(wd_params);
+  }
+  bool has_last_good_lio_pose = false;
+  Eigen::Vector3d last_good_lio_pos = Eigen::Vector3d::Zero();
+  double last_good_lio_yaw = 0.0;
+  bool watchdog_reset_pending = false;
+  bool watchdog_restore_pose_pending = false;
   pcd_save_accumulator.configure(pcd_save_acc_params);
   if (pcd_save_en) {
     RCLCPP_INFO(
@@ -631,6 +641,10 @@ int main(int argc, char ** argv)
     nh->create_publisher<nav_msgs::msg::Odometry>("aft_mapped_fast", 10);
   point_lio_fast::ImuOdomPredictorParams fast_odom_params;
   fast_odom_params.rate_hz = fast_odom_rate_hz;
+  fast_odom_params.max_extrap_sec = 0.20;
+  fast_odom_params.max_world_accel_mps2 = 8.0;
+  fast_odom_params.max_world_speed_mps = 3.5;
+  fast_odom_params.anchor_blend_tau_sec = 0.08;
   point_lio_fast::ImuOdomPredictor imu_odom_predictor(fast_odom_params);
   std::mutex fast_odom_mtx;
   auto publish_fast_odom_if_due = [&](bool force) {
@@ -738,13 +752,22 @@ int main(int argc, char ** argv)
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
           state_in = state_input();
+          if (watchdog_reset_pending && has_last_good_lio_pose) {
+            state_in.pos << last_good_lio_pos(0), last_good_lio_pos(1), last_good_lio_pos(2);
+            watchdog_restore_pose_pending = true;
+          }
           kf_input.change_x(state_in);
           kf_input.change_P(P_init);
         } else {
           state_out = state_output();
+          if (watchdog_reset_pending && has_last_good_lio_pose) {
+            state_out.pos << last_good_lio_pos(0), last_good_lio_pos(1), last_good_lio_pos(2);
+            watchdog_restore_pose_pending = true;
+          }
           kf_output.change_x(state_out);
           kf_output.change_P(P_init_output);
         }
+        watchdog_reset_pending = false;
         lio_health_watchdog.reset();
         flg_first_scan = true;
         is_first_frame = true;
@@ -834,11 +857,26 @@ int main(int argc, char ** argv)
           // V3D tmp_gravity << VEC_FROM_ARRAY(gravity_init);
           M3D rot_init;
           p_imu->Set_init(tmp_gravity, rot_init);
-          kf_input.x_.rot = rot_init;
-          kf_output.x_.rot = rot_init;
-          // kf_input.x_.rot; //.normalize();
-          // kf_output.x_.rot; //.normalize();
-          kf_output.x_.acc = -rot_init.transpose() * kf_output.x_.gravity;
+          if (watchdog_restore_pose_pending && has_last_good_lio_pose) {
+            const M3D rot_restored =
+              Eigen::AngleAxisd(last_good_lio_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+              rot_init;
+            kf_input.x_.pos << last_good_lio_pos(0), last_good_lio_pos(1), last_good_lio_pos(2);
+            kf_output.x_.pos << last_good_lio_pos(0), last_good_lio_pos(1), last_good_lio_pos(2);
+            kf_input.x_.rot = rot_restored;
+            kf_output.x_.rot = rot_restored;
+            kf_output.x_.acc = -rot_restored.transpose() * kf_output.x_.gravity;
+            watchdog_restore_pose_pending = false;
+            RCLCPP_WARN(
+              LOGGER,
+              "[PLIO_WATCHDOG] Restored last good pose (%.2f, %.2f, %.2f) yaw=%.1fdeg after EKF reset",
+              last_good_lio_pos(0), last_good_lio_pos(1), last_good_lio_pos(2),
+              last_good_lio_yaw * 180.0 / M_PI);
+          } else {
+            kf_input.x_.rot = rot_init;
+            kf_output.x_.rot = rot_init;
+            kf_output.x_.acc = -rot_init.transpose() * kf_output.x_.gravity;
+          }
 
           // ---- 重力参数一致性自检（只读：不修改 gravity / rot_init / EKF 状态）----
           if (imu_en) {
@@ -1517,14 +1555,34 @@ int main(int argc, char ** argv)
         const auto wd_dec = lio_health_watchdog.evaluateFrame(
           lidar_end_time, cur_pos, cur_rot, cur_vel, wd_lifting, wd_wall_s);
         if (!wd_dec.allow_publish) {
+          const bool soft_clamped =
+            (wd_dec.fault == point_lio::LioHealthFault::SPEED_EXCEEDED &&
+             wd_dec.soft_vel_clamp_recommended && !wd_dec.request_ekf_reset);
+          if (soft_clamped) {
+            auto clampVelNorm = [](auto & kf, double max_spd) {
+              const Eigen::Vector3d v(kf.x_.vel(0), kf.x_.vel(1), kf.x_.vel(2));
+              const double n = v.norm();
+              if (n > max_spd && n > 1e-9) {
+                const Eigen::Vector3d vc = v * (max_spd / n);
+                kf.x_.vel << vc(0), vc(1), vc(2);
+              }
+            };
+            if (use_imu_as_input) {
+              clampVelNorm(kf_input, 3.0);
+            } else {
+              clampVelNorm(kf_output, 3.0);
+            }
+          }
           RCLCPP_ERROR_THROTTLE(
             LOGGER, *nh->get_clock(), 1000,
             "[PLIO_WATCHDOG] Blocked dirty LIO frame (%s): jump=%.2fm dz=%.2fm spd=%.2fm/s "
-            "consec=%zu reset=%s",
+            "consec=%zu reset=%s%s",
             point_lio::lioHealthFaultToString(wd_dec.fault), wd_dec.pos_jump_m, wd_dec.z_jump_m,
             wd_dec.speed_m_s, lio_health_watchdog.consecutiveFaults(),
-            wd_dec.request_ekf_reset ? "YES" : "no");
+            wd_dec.request_ekf_reset ? "YES" : "no",
+            soft_clamped ? " (clamped vel -> 3.0m/s)" : "");
           if (wd_dec.request_ekf_reset) {
+            watchdog_reset_pending = true;
             flg_reset = true;
             std::lock_guard<std::mutex> lk(fast_odom_mtx);
             imu_odom_predictor.reset();
@@ -1532,6 +1590,9 @@ int main(int argc, char ** argv)
           rate.sleep();
           continue;
         }
+        last_good_lio_pos = cur_pos;
+        last_good_lio_yaw = std::atan2(cur_rot(1, 0), cur_rot(0, 0));
+        has_last_good_lio_pose = true;
       }
 
       /******* Publish odometry downsample *******/

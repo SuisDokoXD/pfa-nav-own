@@ -18,7 +18,7 @@ voxel_clearance:
     # 4.0 m so true same-column hollow voxels (ground + overhead beam) resolve directly AND solid
     # walls/slopes receive continuous vertical coverage all the way to the floor!
     extra_cloud_min_rel_z: -0.30
-    extra_cloud_max_range: 4.0
+    extra_cloud_max_range: 5.8
 
     # Output rates & ranges matching terrain_map / terrain_map_ext consumers
     publish_rate_hz: 10.0

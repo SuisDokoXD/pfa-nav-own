@@ -2780,3 +2780,73 @@ TEST(ClearanceGridTest, PriorOpenFloorDepartedVehicleClearsInTwoScansWithoutSing
   EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::FREE);
   EXPECT_EQ(grid.queryCell(2.05, 1.15), CellClass::HARD_OBSTACLE);
 }
+
+TEST(ClearanceGridTest, PriorOpenFloorVehicleOverhangNeverConfirmsLowClearanceWhileFlankedTunnelDoes)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 8.0;
+  p.decay_time = 1.5;
+  p.low_clearance_latch_time = 18.0;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 2;
+  p.min_low_clearance_confirm_frames = 3;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.max_suspended_overhead_range = 6.0;
+  p.despeckle_isolated_obstacles = true;
+  p.despeckle_two_cell_open_islands = true;
+
+  // Open arena with a 0.90 m flanked tunnel (walls at |y| >= 0.45 for x in [1.8, 2.6],
+  // eroded open floor |y| < 0.20 inside tunnel and wide open floor everywhere around x in [3.5, 5.0]).
+  auto is_open_floor = [](double x, double y) {
+    if (x >= 1.7 && x <= 2.7) {
+      return std::abs(y) < 0.20;
+    }
+    return x >= 0.5 && x <= 5.5 && std::abs(y) <= 2.5;
+  };
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.5, 2.9, -0.8, 0.8, 0.0, 0.05);
+  appendFlatSurface(floor_pts, 3.5, 4.7, -0.8, 0.8, 0.0, 0.05);
+
+  for (int i = 0; i < 4; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    // Real flanked tunnel beam at x in [2.05, 2.35], y in [-0.15, 0.15], z in [0.25, 0.31]
+    for (double x = 2.05; x <= 2.36; x += 0.10) {
+      for (double y = -0.15; y <= 0.16; y += 0.10) {
+        for (int j = 0; j < 4; ++j) {
+          pts.push_back({x, y, 0.25 + 0.02 * j});
+        }
+      }
+    }
+    // Wide 4x4 open-field vehicle turret overhang at x in [3.85, 4.15], y in [-0.15, 0.15]
+    for (double x = 3.85; x <= 4.16; x += 0.10) {
+      for (double y = -0.15; y <= 0.16; y += 0.10) {
+        for (int j = 0; j < 4; ++j) {
+          pts.push_back({x, y, 0.25 + 0.02 * j});
+        }
+      }
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i, nullptr, false, is_open_floor);
+  }
+
+  for (double x = 2.05; x <= 2.36; x += 0.10) {
+    for (double y = -0.15; y <= 0.16; y += 0.10) {
+      EXPECT_EQ(grid.queryCell(x, y), CellClass::LOW_CLEARANCE);
+    }
+  }
+  for (double x = 3.85; x <= 4.16; x += 0.10) {
+    for (double y = -0.15; y <= 0.16; y += 0.10) {
+      EXPECT_EQ(grid.queryCell(x, y), CellClass::HARD_OBSTACLE);
+    }
+  }
+}

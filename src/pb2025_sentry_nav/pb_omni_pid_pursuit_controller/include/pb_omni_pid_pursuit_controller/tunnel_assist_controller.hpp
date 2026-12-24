@@ -269,6 +269,14 @@ int computeTunnelTriggerConfirmTicks(
   bool by_low_clearance,
   double corridor_width_m);
 
+/// Verify bilateral static flanking wall support around an unmasked low-clearance doorway
+/// trigger so open-field vehicles (turret overhangs) can never engage PRE_ALIGN_APPROACH.
+bool hasBilateralWallsForUnmaskedLowClearance(
+  const std::vector<tunnel_align::Point2D> & wall_pts,
+  const tunnel_align::Point2D & center_odom,
+  double heading_rad,
+  const tunnel_align::TunnelEstimatorParams & base_est);
+
 /// Overhead-beam lookahead distance (m) during PRE_ALIGN_APPROACH.
 /// Keeps 1.15 m on uphill ramps (climb_sin > 0.04) so the lowered belly never snags a ramp lip;
 /// widens unmasked flat-ground lookahead to 2.00 m (masked stays 1.65 m).

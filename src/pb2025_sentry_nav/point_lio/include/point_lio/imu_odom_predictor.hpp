@@ -176,6 +176,7 @@ public:
     while (recent_imu_.size() > 1U && recent_imu_.front().stamp_sec < anchor_stamp_sec - 0.05) {
       recent_imu_.pop_front();
     }
+    bool hit_extrap_cap = false;
     for (const auto & s : recent_imu_) {
       if (s.stamp_sec <= anchor_stamp_sec) {
         prev_omega_ = clampVec(s.gyro_rad_s - bg_, params_.max_gyro_rad_s);
@@ -184,14 +185,22 @@ public:
         raw_.omega_body = prev_omega_;
         continue;
       }
+      if ((s.stamp_sec - anchor_stamp_sec_) > params_.max_extrap_sec) {
+        hit_extrap_cap = true;
+        break;
+      }
       integrateRawStep(s);
     }
 
     // Absorb 10 Hz LIO anchor discrepancy into a fast-decaying residual offset so the published
     // 50 Hz pose is C0-continuous (eliminating 10 Hz sawtooth trembling) while raw_ stays exact.
-    if (had_prev && params_.anchor_blend_tau_sec > 1e-4) {
+    // Never latch a blend offset when replay hit max_extrap_sec or lagged >= 50 ms behind
+    // prev_out_stamp: otherwise err_pos_ freezes cur_.pos until delta_pos > max_blend_pos_m snaps.
+    const double dt_adv = raw_.stamp_sec - prev_out_stamp;
+    if (had_prev && params_.anchor_blend_tau_sec > 1e-4 && !hit_extrap_cap &&
+        dt_adv > -0.05 && dt_adv < 0.05)
+    {
       Eigen::Vector3d expected_prev_pos = prev_out_pos;
-      const double dt_adv = raw_.stamp_sec - prev_out_stamp;
       if (dt_adv > 0.0 && dt_adv < 0.05) {
         expected_prev_pos += prev_vel_world * dt_adv;
       }

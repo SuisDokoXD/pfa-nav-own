@@ -125,6 +125,7 @@ void DynamicObstacleTracker::update(
     cell_lookup.emplace(key, cand_cells.size());
     cand_cells.push_back(&c);
   }
+  last_stats_.cand_cells = cand_cells.size();
 
   // 8-connected BFS clustering.
   std::vector<uint8_t> visited(cand_cells.size(), 0U);
@@ -228,10 +229,9 @@ void DynamicObstacleTracker::update(
                   : 0U;
       const double s_front = along_vals[q_idx];
       const double depth_span = s_max - s_min;
-      const double est_s =
-        (depth_span >= 1.5 * params_.assumed_chassis_radius_m)
-        ? (0.5 * (s_min + s_max))
-        : (s_front + params_.assumed_chassis_radius_m);
+      const double r_ch = params_.assumed_chassis_radius_m;
+      const double blend = std::clamp((depth_span - 0.8 * r_ch) / std::max(1e-3, r_ch), 0.0, 1.0);
+      const double est_s = (1.0 - blend) * (s_front + r_ch) + blend * (0.5 * (s_min + s_max));
       const double est_lat = 0.5 * (lat_min + lat_max);
       est_cx = robot_x + est_s * ux + est_lat * px;
       est_cy = robot_y + est_s * uy + est_lat * py;
@@ -245,7 +245,10 @@ void DynamicObstacleTracker::update(
   matches.reserve(tracks_.size() * observations.size());
   for (size_t ti = 0; ti < tracks_.size(); ++ti) {
     for (size_t oi = 0; oi < observations.size(); ++oi) {
-      const double d = std::hypot(observations[oi].cx - tracks_[ti].x, observations[oi].cy - tracks_[ti].y);
+      const double pred_dt = std::clamp(now_sec - tracks_[ti].last_seen_sec, 0.0, params_.track_timeout_sec);
+      const double pred_x = tracks_[ti].x + (tracks_[ti].has_vel ? tracks_[ti].vx * pred_dt : 0.0);
+      const double pred_y = tracks_[ti].y + (tracks_[ti].has_vel ? tracks_[ti].vy * pred_dt : 0.0);
+      const double d = std::hypot(observations[oi].cx - pred_x, observations[oi].cy - pred_y);
       if (d <= params_.match_max_dist_m) {
         matches.push_back(MatchCandidate{ti, oi, d});
       }
@@ -273,8 +276,9 @@ void DynamicObstacleTracker::update(
 
     // Guardrail #3b: merge/split size jump or teleport step resets velocity history immediately.
     const bool size_jump =
-      std::abs(obs.extent_m - tr.ema_extent) >
-      params_.max_size_jump_ratio * std::max(0.35, tr.ema_extent);
+      (std::max(obs.extent_m, tr.ema_extent) > 0.78) &&
+      (std::abs(obs.extent_m - tr.ema_extent) >
+       params_.max_size_jump_ratio * std::max(0.35, tr.ema_extent));
     const bool speed_jump =
       (dt > 1e-3) && ((raw_step / dt) > params_.max_raw_step_speed_mps);
 
@@ -284,6 +288,12 @@ void DynamicObstacleTracker::update(
     tr.last_seen_sec = now_sec;
 
     if (obs.merged || size_jump || speed_jump) {
+      if (size_jump) {
+        last_stats_.rejected_size_jump++;
+      }
+      if (speed_jump) {
+        last_stats_.rejected_speed_jump++;
+      }
       tr.history.clear();
       tr.vx = 0.0;
       tr.vy = 0.0;
@@ -369,8 +379,12 @@ void DynamicObstacleTracker::update(
 
     const double speed = std::hypot(tr.vx, tr.vy);
     const double ols_speed = std::hypot(vx_ols, vy_ols);
+    const double net_disp = std::hypot(
+      tr.history.back().x - tr.history.front().x,
+      tr.history.back().y - tr.history.front().y);
     if (speed >= params_.min_predict_speed_mps &&
         ols_speed >= params_.min_predict_speed_mps &&
+        net_disp >= params_.min_net_displacement_m &&
         rms_res <= params_.max_ols_residual_m)
     {
       const double vel_angle = std::atan2(vy_ols, vx_ols);
@@ -381,8 +395,15 @@ void DynamicObstacleTracker::update(
       }
       tr.last_vel_angle = vel_angle;
       tr.has_vel_angle = true;
-      tr.prediction_valid = (tr.consistent_dir_frames >= std::max(1, params_.min_consistent_dir_frames));
+      const int base_dir_frames = std::max(1, params_.min_consistent_dir_frames);
+      const int req_dir_frames = (speed >= 1.1) ? base_dir_frames : (base_dir_frames + 1);
+      tr.prediction_valid = (tr.consistent_dir_frames >= req_dir_frames);
     } else {
+      if (rms_res > params_.max_ols_residual_m) {
+        last_stats_.rejected_ols_res++;
+      } else {
+        last_stats_.rejected_deadband++;
+      }
       tr.consistent_dir_frames = 0;
       tr.prediction_valid = false;
     }
@@ -426,6 +447,9 @@ void DynamicObstacleTracker::update(
 
   for (const auto & tr : tracks_) {
     const double spd = std::hypot(tr.vx, tr.vy);
+    if (spd > last_stats_.max_track_speed_mps) {
+      last_stats_.max_track_speed_mps = spd;
+    }
     snapshots_.push_back(
       DynamicTrackSnapshot{tr.id, tr.x, tr.y, tr.vx, tr.vy, spd, tr.ema_extent, tr.prediction_valid});
     if (!tr.prediction_valid) {
@@ -452,12 +476,17 @@ void DynamicObstacleTracker::update(
 
     last_stats_.predicted_tracks++;
 
-    // Guardrail #4: fading gradient soft-cost ribbon strictly in [min_cost, max_cost] (< 253).
-    const double t_span = std::max(1e-3, horizon_t - start_t);
-    for (double t = start_t; t <= horizon_t + 1e-6; t += step_t) {
+    // Guardrail #4: speed-adaptive fading soft-cost ribbon strictly in [min_cost, max_cost] (< 253).
+    const double speed_alpha = std::clamp((spd - 1.2) / 1.2, 0.0, 1.0);
+    double eff_horizon = horizon_t +
+      speed_alpha * std::max(0.0, params_.max_predict_horizon_sec - horizon_t);
+    if (spd > 1e-3 && params_.max_predict_distance_m > 0.0) {
+      eff_horizon = std::min(eff_horizon, params_.max_predict_distance_m / spd);
+    }
+    eff_horizon = std::max(start_t, eff_horizon);
+    const double t_span = std::max(1e-3, eff_horizon - start_t);
+    for (double t = start_t; t <= eff_horizon + 1e-6; t += step_t) {
       const double frac = std::clamp((t - start_t) / t_span, 0.0, 1.0);
-      const uint8_t cost = static_cast<uint8_t>(std::clamp<long>(
-        std::lround(max_cost - frac * (max_cost - min_cost)), min_cost, max_cost));
       const double px = tr.x + tr.vx * t;
       const double py = tr.y + tr.vy * t;
       const int gcx = static_cast<int>(std::floor(px / res));
@@ -481,12 +510,19 @@ void DynamicObstacleTracker::update(
           if (is_allowed_soft_cell && !is_allowed_soft_cell(wx, wy)) {
             continue;
           }
+          const double dist_r = std::sqrt(dpx * dpx + dpy * dpy);
+          const double core_r = std::min(0.30, ribbon_r * 0.55);
+          const double r_frac = std::clamp(
+            (dist_r - core_r) / std::max(0.05, ribbon_r - core_r), 0.0, 1.0);
+          const double fade = std::clamp(0.60 * frac + 0.55 * r_frac, 0.0, 1.0);
+          const uint8_t cell_cost = static_cast<uint8_t>(std::clamp<long>(
+            std::lround(max_cost - fade * (max_cost - min_cost)), min_cost, max_cost));
           const int64_t key = packCellKey(gx, gy);
           auto it = soft_grid.find(key);
           if (it == soft_grid.end()) {
-            soft_grid.emplace(key, cost);
-          } else if (cost > it->second) {
-            it->second = cost;
+            soft_grid.emplace(key, cell_cost);
+          } else if (cell_cost > it->second) {
+            it->second = cell_cost;
           }
         }
       }

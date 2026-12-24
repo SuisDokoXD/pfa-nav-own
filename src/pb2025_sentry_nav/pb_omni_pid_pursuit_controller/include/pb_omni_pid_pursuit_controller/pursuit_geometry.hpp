@@ -152,6 +152,12 @@ struct SoftRepulsionParams
 Point2D computeSoftCostmapRepulsion(
   const CostQuery & cost_query, const SoftRepulsionParams & params);
 
+/// Smoothly taper soft costmap repulsion to 0 as the robot approaches the final goal
+/// (eliminates GNRON potential-field local minima near wall-adjacent goals while preserving
+/// full open-field dynamic avoidance during cruising).
+double computeGoalProximityRepulsionScale(
+  double remaining_goal_dist_m, double fade_start_m = 0.90, double fade_end_m = 0.25);
+
 struct OpenFieldDetourParams
 {
   double probe_dist_m = 0.60;

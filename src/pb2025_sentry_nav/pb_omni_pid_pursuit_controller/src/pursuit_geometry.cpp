@@ -526,6 +526,15 @@ Point2D computeSoftCostmapRepulsion(
   return repel;
 }
 
+double computeGoalProximityRepulsionScale(
+  double remaining_goal_dist_m, double fade_start_m, double fade_end_m)
+{
+  if (fade_start_m <= fade_end_m) {
+    return (remaining_goal_dist_m > fade_end_m) ? 1.0 : 0.0;
+  }
+  return std::clamp((remaining_goal_dist_m - fade_end_m) / (fade_start_m - fade_end_m), 0.0, 1.0);
+}
+
 OpenFieldDetourResult selectOpenFieldDetourVelocity(
   double desired_heading_rad, double desired_speed, int prev_side_sign,
   const CostQuery & cost_query, const OpenFieldDetourParams & params)

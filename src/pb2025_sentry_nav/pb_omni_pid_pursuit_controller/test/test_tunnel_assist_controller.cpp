@@ -553,4 +553,45 @@ TEST(DivergedGoalReleaseTest, ReleasesPostBeamOutsideWallsAndBlocksInsideOrUnder
     true, true, BeamPhase::BEFORE_BEAM, false, 0.80));
 }
 
+TEST(UnmaskedLowClearanceWallGuardTest, RejectsOpenFieldAndVehicleAcceptsCorridorAndArch)
+{
+  const tunnel_align::TunnelEstimatorParams est;
+  const tunnel_align::Point2D center{2.0, 0.0};
+
+  // Empty open field -> rejected
+  EXPECT_FALSE(hasBilateralWallsForUnmaskedLowClearance({}, center, 0.0, est));
+
+  // Single-side wall only -> rejected
+  std::vector<tunnel_align::Point2D> single_wall;
+  for (double x = 1.4; x <= 3.0; x += 0.1) {
+    single_wall.push_back({x, 0.45});
+  }
+  EXPECT_FALSE(hasBilateralWallsForUnmaskedLowClearance(single_wall, center, 0.0, est));
+
+  // Centered vehicle cluster (|v| <= 0.28 m) -> rejected
+  std::vector<tunnel_align::Point2D> vehicle_cluster;
+  for (double x = 1.8; x <= 2.3; x += 0.1) {
+    for (double y = -0.25; y <= 0.26; y += 0.1) {
+      vehicle_cluster.push_back({x, y});
+    }
+  }
+  EXPECT_FALSE(hasBilateralWallsForUnmaskedLowClearance(vehicle_cluster, center, 0.0, est));
+
+  // Standard 0.85 m corridor -> accepted
+  std::vector<tunnel_align::Point2D> corridor;
+  for (double x = 1.4; x <= 3.0; x += 0.1) {
+    corridor.push_back({x, 0.425});
+    corridor.push_back({x, -0.425});
+  }
+  EXPECT_TRUE(hasBilateralWallsForUnmaskedLowClearance(corridor, center, 0.0, est));
+
+  // Short 0.40 m wide-mouth 1.10 m gantry arch flanked by bilateral pillars -> accepted
+  std::vector<tunnel_align::Point2D> arch;
+  for (double x = 1.9; x <= 2.301; x += 0.1) {
+    arch.push_back({x, 0.55});
+    arch.push_back({x, -0.55});
+  }
+  EXPECT_TRUE(hasBilateralWallsForUnmaskedLowClearance(arch, center, 0.0, est));
+}
+
 }  // namespace pb_omni_pid_pursuit_controller
