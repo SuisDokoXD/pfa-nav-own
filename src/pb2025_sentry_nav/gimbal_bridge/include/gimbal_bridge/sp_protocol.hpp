@@ -41,10 +41,13 @@ constexpr uint16_t STATUS_LOADER_ACTIVE_BIT = (1U << 3);
 constexpr uint16_t STATUS_JAMMED_BIT = (1U << 4);
 constexpr uint16_t STATUS_VISION_FOLLOW_BIT = (1U << 5);
 constexpr uint16_t STATUS_COMM_TEST_REQ_BIT = (1U << 6);
+constexpr uint16_t STATUS_LAUNCH_VALID_BIT = (1U << 7);
 constexpr uint16_t STATUS_MODE_SHIFT = 8U;
 constexpr uint16_t STATUS_LIFTER_POS_SHIFT = 10U;
 constexpr uint16_t STATUS_TRANSFORMABLE_BIT = (1U << 12);
 constexpr uint16_t STATUS_TUNNEL_ALIGNED_BIT = (1U << 13);
+constexpr uint16_t STATUS_FRIC_ON_BIT = (1U << 14);
+constexpr uint16_t STATUS_FRIC_READY_BIT = (1U << 15);
 
 inline uint8_t encodeLifterWireBits(uint8_t ros_pos)
 {
@@ -140,7 +143,7 @@ static_assert(offsetof(VisionToGimbal, tunnel_align_angle_cdeg) == 39, "tunnel_a
 static_assert(offsetof(VisionToGimbal, cmd_seq) == 41, "cmd_seq offset must be 41");
 static_assert(offsetof(VisionToGimbal, crc16) == 42, "VisionToGimbal crc16 offset must be 42");
 
-/// C board -> host (V2). 58 bytes (< 64 B USB FS single packet, zero ZLP).
+/// C board -> host (V2+fric). 63 bytes (< 64 B USB FS single packet, zero ZLP).
 struct GimbalToVision
 {
   uint8_t head[2] = {'S', 'P'};
@@ -163,8 +166,11 @@ struct GimbalToVision
   uint32_t mcu_time_us = 0;           // DM-IMU euler arrival timestamp (us, DWT 32-bit wrap)
   int16_t yaw_torque_mNm = 0;         // yaw motor feedback torque (mN·m)
   int16_t pitch_torque_mNm = 0;       // pitch motor feedback torque (mN·m)
-  uint16_t status_flags = 0;          // b0..6 low flags, b8..9 mode, b10..11 lifter_pos, b12 xfm, b13 aligned
+  uint16_t status_flags = 0;          // b0..7 low flags, b8..9 mode, b10..11 lifter_pos, b12 xfm, b13 aligned, b14..15 fric
   uint8_t ack_cmd_seq = 0;            // echo of last valid VisionToGimbal.cmd_seq
+  int16_t fric_l_rpm = 0;             // left friction wheel speed (rpm, negative in normal firing)
+  int16_t fric_r_rpm = 0;             // right friction wheel speed (rpm, positive in normal firing)
+  uint8_t fric_temp_c = 0;            // max motor temperature of both friction wheels (deg C)
   uint16_t crc16 = 0;
 
   uint8_t lowFlags() const { return static_cast<uint8_t>(status_flags & 0x00FFU); }
@@ -175,11 +181,14 @@ struct GimbalToVision
   }
   bool isTransformable() const { return (status_flags & STATUS_TRANSFORMABLE_BIT) != 0U; }
   bool tunnelYawAligned() const { return (status_flags & STATUS_TUNNEL_ALIGNED_BIT) != 0U; }
+  bool isLaunchValid() const { return (status_flags & STATUS_LAUNCH_VALID_BIT) != 0U; }
+  bool isFricOn() const { return (status_flags & STATUS_FRIC_ON_BIT) != 0U; }
+  bool isFricReady() const { return (status_flags & STATUS_FRIC_READY_BIT) != 0U; }
   float lifterHeightMeters() const { return static_cast<float>(lifter_height_01mm) * 1.0e-4F; }
   float chassisVxMps() const { return static_cast<float>(chassis_vx_mms) * 1.0e-3F; }
   float chassisVyMps() const { return static_cast<float>(chassis_vy_mms) * 1.0e-3F; }
 };
-static_assert(sizeof(GimbalToVision) == 58, "GimbalToVision must be 58 bytes (V2, single USB FS packet)");
+static_assert(sizeof(GimbalToVision) == 63, "GimbalToVision must be 63 bytes (V2+fric, single USB FS packet)");
 static_assert(offsetof(GimbalToVision, yaw) == 2, "yaw offset must be 2");
 static_assert(offsetof(GimbalToVision, game_state) == 32, "game_state offset must be 32");
 static_assert(offsetof(GimbalToVision, lifter_height_01mm) == 35, "lifter_height_01mm offset must be 35");
@@ -191,7 +200,10 @@ static_assert(offsetof(GimbalToVision, yaw_torque_mNm) == 49, "yaw_torque_mNm of
 static_assert(offsetof(GimbalToVision, pitch_torque_mNm) == 51, "pitch_torque_mNm offset must be 51");
 static_assert(offsetof(GimbalToVision, status_flags) == 53, "status_flags offset must be 53");
 static_assert(offsetof(GimbalToVision, ack_cmd_seq) == 55, "ack_cmd_seq offset must be 55");
-static_assert(offsetof(GimbalToVision, crc16) == 56, "GimbalToVision crc16 offset must be 56");
+static_assert(offsetof(GimbalToVision, fric_l_rpm) == 56, "fric_l_rpm offset must be 56");
+static_assert(offsetof(GimbalToVision, fric_r_rpm) == 58, "fric_r_rpm offset must be 58");
+static_assert(offsetof(GimbalToVision, fric_temp_c) == 60, "fric_temp_c offset must be 60");
+static_assert(offsetof(GimbalToVision, crc16) == 61, "GimbalToVision crc16 offset must be 61");
 
 #pragma pack(pop)
 

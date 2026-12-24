@@ -36,6 +36,9 @@ using gimbal_bridge::QuatWXYZ;
 using gimbal_bridge::reconstructGimbalQuat;
 using gimbal_bridge::sanitizeModeByte;
 using gimbal_bridge::sanitizeTransformStateCenti;
+using gimbal_bridge::STATUS_FRIC_ON_BIT;
+using gimbal_bridge::STATUS_FRIC_READY_BIT;
+using gimbal_bridge::STATUS_LAUNCH_VALID_BIT;
 using gimbal_bridge::STATUS_LINK_OK_BIT;
 using gimbal_bridge::STATUS_PITCH_SAT_BIT;
 using gimbal_bridge::STATUS_VISION_FOLLOW_BIT;
@@ -87,39 +90,61 @@ TEST(GimbalBridgeTest, ProtocolCrcRoundTripAndJellyfishCrossVectors)
   EXPECT_EQ(tx.crc16, 0xD6EEU);
   EXPECT_EQ(std::memcmp(&tx, expected_tx_bytes, sizeof(expected_tx_bytes)), 0);
 
-  const uint8_t rx_vec_bytes[58] = {
-    0x53, 0x50, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x80, 0xBE, 0x00, 0x00,
-    0x00, 0x3E, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xC4, 0x41, 0x7B, 0x00,
-    0xC8, 0x01, 0x90, 0x01, 0xDC, 0x05, 0x88, 0x13, 0x04, 0x2B, 0x01, 0x54,
-    0x04, 0x00, 0x00, 0x40, 0x3F, 0xE2, 0x04, 0xAC, 0xFE, 0x15, 0xCD, 0x5B,
-    0x07, 0xDC, 0x05, 0x42, 0xF5, 0x25, 0x39, 0x2A, 0x40, 0x52
+  // Real captured 63-byte V2+fric C-board packet matching Jellyfish chassis @ 015d664.
+  const uint8_t rx_hw_bytes[63] = {
+    0x53, 0x50, 0x99, 0xFB, 0x84, 0xC2, 0x00, 0xB0, 0x25, 0x3C, 0xD7, 0xB2,
+    0x0A, 0x3E, 0x00, 0x00, 0x74, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0xCA,
+    0x02, 0x11, 0x7C, 0x46, 0xC0, 0x00, 0x00, 0x00, 0x00, 0xF6, 0x17, 0x70,
+    0x7B, 0xFE, 0xFF, 0x02, 0x00, 0x80, 0x05, 0x48, 0x00, 0x00, 0x00, 0x00,
+    0x19, 0xD5, 0x76
   };
   GimbalToVision rx;
-  std::memcpy(&rx, rx_vec_bytes, sizeof(rx));
+  std::memcpy(&rx, rx_hw_bytes, sizeof(rx));
   EXPECT_TRUE(checkRx(rx));
-  EXPECT_EQ(rx.crc16, 0x5240U);
-  EXPECT_FLOAT_EQ(rx.yaw, 0.5F);
-  EXPECT_FLOAT_EQ(rx.pitch, 0.125F);
-  EXPECT_FLOAT_EQ(rx.bullet_speed, 24.5F);
+  EXPECT_EQ(rx.crc16, 0x76D5U);
   EXPECT_EQ(rx.game_state, 4U);
-  EXPECT_EQ(rx.lifter_height_01mm, 1108U);
-  EXPECT_NEAR(rx.lifterHeightMeters(), 0.1108F, 1.0e-5F);
-  EXPECT_FLOAT_EQ(rx.gimbal_rel_yaw_rad, 0.75F);
-  EXPECT_NEAR(rx.chassisVxMps(), 1.25F, 1.0e-5F);
-  EXPECT_NEAR(rx.chassisVyMps(), -0.34F, 1.0e-5F);
-  EXPECT_EQ(rx.mcu_time_us, 123456789U);
-  EXPECT_EQ(rx.yaw_torque_mNm, 1500);
-  EXPECT_EQ(rx.pitch_torque_mNm, -2750);
-  EXPECT_EQ(rx.lowFlags(), STATUS_LINK_OK_BIT | STATUS_PITCH_SAT_BIT | STATUS_VISION_FOLLOW_BIT);
+  EXPECT_EQ(rx.lifter_height_01mm, 714U);
+  EXPECT_NEAR(rx.lifterHeightMeters(), 0.0714F, 1.0e-5F);
+  EXPECT_NEAR(rx.gimbal_rel_yaw_rad, -3.10132F, 1.0e-4F);
+  EXPECT_EQ(rx.status_flags, 0x0580U);
   EXPECT_EQ(rx.gimbalMode(), 1U);
-  EXPECT_EQ(rx.lifterCurrentPos(), LIFTER_MIDDLE);
-  EXPECT_TRUE(rx.isTransformable());
-  EXPECT_TRUE(rx.tunnelYawAligned());
-  EXPECT_EQ(rx.ack_cmd_seq, 42U);
+  EXPECT_EQ(rx.lifterCurrentPos(), LIFTER_BOTTOM);
+  EXPECT_TRUE(rx.isLaunchValid());
+  EXPECT_FALSE(rx.isFricOn());
+  EXPECT_FALSE(rx.isFricReady());
+  EXPECT_EQ(rx.ack_cmd_seq, 0x48U);
+  EXPECT_EQ(rx.fric_l_rpm, 0);
+  EXPECT_EQ(rx.fric_r_rpm, 0);
+  EXPECT_EQ(rx.fric_temp_c, 25U);
+
+  // Synthetic 63-byte V2+fric frame exercising friction telemetry & status flag bits.
+  GimbalToVision rx_fric = makeValidRxFrame(42U, LIFTER_MIDDLE, 0.75F);
+  rx_fric.status_flags = static_cast<uint16_t>(
+    packStatusFlags(STATUS_LINK_OK_BIT | STATUS_PITCH_SAT_BIT | STATUS_VISION_FOLLOW_BIT |
+                      STATUS_LAUNCH_VALID_BIT,
+                    1U, LIFTER_MIDDLE, true, true) |
+    STATUS_FRIC_ON_BIT | STATUS_FRIC_READY_BIT);
+  rx_fric.fric_l_rpm = -6500;
+  rx_fric.fric_r_rpm = 6500;
+  rx_fric.fric_temp_c = 42U;
+  rx_fric.crc16 = crc16(
+    reinterpret_cast<const uint8_t *>(&rx_fric), sizeof(rx_fric) - sizeof(rx_fric.crc16));
+  EXPECT_TRUE(checkRx(rx_fric));
+  EXPECT_EQ(rx_fric.lifterCurrentPos(), LIFTER_MIDDLE);
+  EXPECT_TRUE(rx_fric.isTransformable());
+  EXPECT_TRUE(rx_fric.tunnelYawAligned());
+  EXPECT_TRUE(rx_fric.isLaunchValid());
+  EXPECT_TRUE(rx_fric.isFricOn());
+  EXPECT_TRUE(rx_fric.isFricReady());
+  EXPECT_EQ(rx_fric.fric_l_rpm, -6500);
+  EXPECT_EQ(rx_fric.fric_r_rpm, 6500);
+  EXPECT_EQ(rx_fric.fric_temp_c, 42U);
+  EXPECT_EQ(rx_fric.ack_cmd_seq, 42U);
 
   // Flip a payload bit -> CRC must reject.
-  rx.status_flags ^= STATUS_PITCH_SAT_BIT;
-  EXPECT_FALSE(checkRx(rx));
+  rx_fric.status_flags ^= STATUS_PITCH_SAT_BIT;
+  EXPECT_FALSE(checkRx(rx_fric));
 }
 
 TEST(GimbalBridgeTest, HelpersEncodeLifterAnglePercentAndQuaternion)

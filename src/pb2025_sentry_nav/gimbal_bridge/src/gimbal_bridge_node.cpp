@@ -137,7 +137,7 @@ public:
       "/gimbal_connected", rclcpp::QoS(1).transient_local());
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
     pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("/lifter_state", 10);
-    // V2 58 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
+    // V2+fric 63 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
     pub_chassis_twist_ =
       create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
     pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rel_yaw", 10);

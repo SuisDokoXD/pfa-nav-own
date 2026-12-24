@@ -154,7 +154,7 @@ inline VisionToGimbal buildSafeStopFrame(uint8_t cmd_seq)
   return tx;
 }
 
-/// Extract all valid 58-byte V2 GimbalToVision frames from an accumulating byte buffer.
+/// Extract all valid 63-byte V2+fric GimbalToVision frames from an accumulating byte buffer.
 /// Handles leading noise, false 'S','P' headers inside payloads, sticky back-to-back
 /// frames, and split trailing frames cleanly without dropping partial tail bytes.
 inline std::size_t extractValidRxFrames(
