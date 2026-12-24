@@ -1233,11 +1233,14 @@ private:
         dyn_tracks_buf_.clear();
         dyn_soft_cells_buf_.clear();
       }
-      // Belt-and-suspenders: never emit unmasked LOW_CLEARANCE on top of an active dynamic track
-      // (e.g., overhanging turret/barrel of a tracked robot).
+      // Belt-and-suspenders: never emit unmasked LOW_CLEARANCE on top of a genuinely moving
+      // dynamic track (e.g., overhanging turret/barrel of a moving enemy robot). Stationary
+      // tracks (`!prediction_valid && speed < 0.25`) are ignored so unmapped static tunnel side
+      // walls inside SLAM-built prior maps never suppress the real tunnel opening beside them.
       lc_dyn_suppressed_buf_.clear();
       if (!dyn_tracks_buf_.empty()) {
         constexpr double kDynLcSuppressR2 = 0.60 * 0.60;
+        constexpr double kDynLcMinMovingSpeedMps = 0.25;
         for (size_t ci = 0; ci < cells_buf_.size(); ++ci) {
           const auto & c = cells_buf_[ci];
           if (c.classification != CellClass::LOW_CLEARANCE) {
@@ -1248,6 +1251,9 @@ private:
           }
           bool near_track = false;
           for (const auto & tr : dyn_tracks_buf_) {
+            if (!tr.prediction_valid && tr.speed < kDynLcMinMovingSpeedMps) {
+              continue;
+            }
             const double dx = c.x - tr.x;
             const double dy = c.y - tr.y;
             if ((dx * dx + dy * dy) <= kDynLcSuppressR2) {
@@ -1367,9 +1373,9 @@ private:
 
         const bool is_obstacle =
           (c.classification == CellClass::HARD_OBSTACLE) ||
-          (treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
+          (c.classification == CellClass::LOW_CLEARANCE && (treat_low_as_obs || lc_suppressed));
         const bool is_passable_low_clearance =
-          (!treat_low_as_obs && c.classification == CellClass::LOW_CLEARANCE);
+          (!treat_low_as_obs && !lc_suppressed && c.classification == CellClass::LOW_CLEARANCE);
         if (is_obstacle) {
           ++ext_obstacle_count;
         }
@@ -1617,7 +1623,8 @@ private:
       } else if (c.classification == CellClass::LOW_CLEARANCE && !lc_suppressed) {
         p.z = c.surface_z + 0.04;
         low_m.points.push_back(p);
-      } else if (c.classification == CellClass::HARD_OBSTACLE) {
+      } else if (c.classification == CellClass::HARD_OBSTACLE ||
+                 (c.classification == CellClass::LOW_CLEARANCE && lc_suppressed)) {
         p.z = c.surface_z + 0.125;
         hard_m.points.push_back(p);
       }

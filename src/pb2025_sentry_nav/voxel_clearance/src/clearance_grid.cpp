@@ -2196,7 +2196,60 @@ void ClearanceGrid::classify(
             }
           }
         }
+        bool has_live_static_wall = false;
         if (!has_bilateral_prior_walls) {
+          // Real SLAM-built 2D maps (e.g. wooden test tunnels or thin plywood arches) can omit
+          // tunnel side walls from the static PGM so `is_prior_open_floor` stays true there.
+          // Accept static hollow beams flanked within 0.85 m by a confirmed multi-cell live
+          // HARD_OBSTACLE wall (>= min_obstacle_confirm_frames distinct scans, excluding transient
+          // moving vehicles); floating open-field overhangs without any wall and 1-cell vehicle
+          // turret rims remain rejected (the latter by `isInteriorCoreLc` below).
+          const int min_static_wall_hits = std::max(2, params_.min_obstacle_confirm_frames);
+          static constexpr int kLiveDirs[8][2] = {
+            {1, 0}, {0, 1}, {1, 1}, {1, -1}, {2, 1}, {1, 2}, {2, -1}, {1, -2}};
+          static constexpr double kLiveDirLen[8] = {
+            1.0, 1.0, 1.4142135623730951, 1.4142135623730951,
+            2.23606797749979, 2.23606797749979, 2.23606797749979, 2.23606797749979};
+          auto isConfirmedWallCell = [&](const Column * w) -> bool {
+            if (!w || !w->active || w->classification != CellClass::HARD_OBSTACLE ||
+                w->confirmed_obs_hits < min_static_wall_hits)
+            {
+              return false;
+            }
+            for (int wdy = -1; wdy <= 1; ++wdy) {
+              for (int wdx = -1; wdx <= 1; ++wdx) {
+                if (wdx == 0 && wdy == 0) {
+                  continue;
+                }
+                const Column * wn = findColumn(w->world_ix + wdx, w->world_iy + wdy);
+                if (wn && wn->active && wn->classification == CellClass::HARD_OBSTACLE) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          };
+          for (int di = 0; di < 8 && !has_live_static_wall; ++di) {
+            const int dx = kLiveDirs[di][0];
+            const int dy = kLiveDirs[di][1];
+            const double step_len = res * kLiveDirLen[di];
+            for (int step = 1; step <= r_wall; ++step) {
+              const double dist = static_cast<double>(step) * step_len;
+              if (dist > 0.85 + 1e-6) {
+                break;
+              }
+              if (isConfirmedWallCell(
+                    findColumn(col->world_ix + step * dx, col->world_iy + step * dy)) ||
+                  isConfirmedWallCell(
+                    findColumn(col->world_ix - step * dx, col->world_iy - step * dy)))
+              {
+                has_live_static_wall = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!has_bilateral_prior_walls && !has_live_static_wall) {
           to_revert_lc_buf_.push_back(col);
           continue;
         }

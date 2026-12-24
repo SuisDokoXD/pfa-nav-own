@@ -2850,3 +2850,85 @@ TEST(ClearanceGridTest, PriorOpenFloorVehicleOverhangNeverConfirmsLowClearanceWh
     }
   }
 }
+
+TEST(ClearanceGridTest, PriorOpenFloorUnmappedStaticTunnelWithLiveWallConfirmsWhileVehicleRimRejects)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 8.0;
+  p.decay_time = 1.5;
+  p.low_clearance_latch_time = 18.0;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 4;
+  p.min_low_clearance_confirm_frames = 3;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.max_suspended_overhead_range = 6.0;
+  p.despeckle_isolated_obstacles = true;
+  p.despeckle_two_cell_open_islands = true;
+
+  // Simulate a SLAM-built prior 2D map where thin wooden tunnel walls were NOT stamped into the
+  // PGM, so `is_prior_open_floor` returns true across the entire test region.
+  auto is_open_floor = [](double x, double y) {
+    return x >= 0.5 && x <= 5.5 && std::abs(y) <= 2.5;
+  };
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.3003);
+
+  std::vector<Point3D> floor_pts;
+  appendFlatSurface(floor_pts, 1.4, 4.6, -1.2, 1.2, 0.0, 0.05);
+
+  // Feed 8 scans (0.8 s):
+  // 1) Unmapped static wooden tunnel at x in [2.05, 2.35], y in [-0.15, 0.25] (z=0.28 m beam)
+  //    flanked by a real static wooden side wall at y = +0.45, x in [1.95, 2.45] (z=0.05..0.40 m).
+  // 2) Stationary compact enemy vehicle at x in [3.85, 4.05], y in [-0.05, 0.15] (solid chassis)
+  //    with a 1-cell overhanging turret rim at x = 3.75, y in [-0.05, 0.15] (z=0.26 m).
+  for (int i = 0; i < 8; ++i) {
+    std::vector<Point3D> pts = floor_pts;
+    // Unmapped static tunnel roof
+    for (double x = 2.05; x <= 2.36; x += 0.10) {
+      for (double y = -0.15; y <= 0.26; y += 0.10) {
+        for (int j = 0; j < 4; ++j) {
+          pts.push_back({x, y, 0.27 + 0.02 * j});
+        }
+      }
+    }
+    // Live static wooden side wall flanking the tunnel
+    for (double x = 1.95; x <= 2.46; x += 0.10) {
+      for (double z = 0.05; z <= 0.41; z += 0.05) {
+        pts.push_back({x, 0.45, z});
+      }
+    }
+    // Stationary enemy vehicle solid chassis + 1-cell overhanging turret rim
+    for (double x = 3.85; x <= 4.06; x += 0.10) {
+      for (double y = -0.05; y <= 0.16; y += 0.10) {
+        for (double z = 0.05; z <= 0.35; z += 0.05) {
+          pts.push_back({x, y, z});
+        }
+      }
+    }
+    for (double y = -0.05; y <= 0.16; y += 0.10) {
+      for (int j = 0; j < 4; ++j) {
+        pts.push_back({3.75, y, 0.26 + 0.02 * j});
+      }
+    }
+    grid.insertPoints(pts, 1.0 + 0.1 * i);
+    grid.classify(1.0 + 0.1 * i, nullptr, false, is_open_floor);
+  }
+
+  // Real unmapped static tunnel opening MUST confirm as LOW_CLEARANCE once its side wall confirms.
+  for (double x = 2.05; x <= 2.36; x += 0.10) {
+    for (double y = -0.15; y <= 0.26; y += 0.10) {
+      EXPECT_EQ(grid.queryCell(x, y), CellClass::LOW_CLEARANCE);
+    }
+  }
+  // Stationary enemy vehicle overhang rim MUST remain HARD_OBSTACLE.
+  for (double y = -0.05; y <= 0.16; y += 0.10) {
+    EXPECT_EQ(grid.queryCell(3.75, y), CellClass::HARD_OBSTACLE);
+  }
+}
