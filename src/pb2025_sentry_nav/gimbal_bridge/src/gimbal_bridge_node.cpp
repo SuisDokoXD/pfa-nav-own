@@ -55,7 +55,13 @@ public:
       declare_parameter<double>("lifter_stationary_unfreeze_sec", 2.0);
     lifter_filter_.setConfig(lifter_cfg);
     default_mode_ = static_cast<uint8_t>(
-      std::clamp<int64_t>(declare_parameter<int>("default_mode", 0), 0, 255));
+      std::clamp<int64_t>(declare_parameter<int>("default_mode", 0), 0, 3));
+    lifter_h_min_m_ = static_cast<float>(declare_parameter<double>("lifter_h_min_m", 0.0619));
+    lifter_h_max_m_ = static_cast<float>(declare_parameter<double>("lifter_h_max_m", 0.1597));
+    publish_compat_lifter_joint_rad_ =
+      declare_parameter<bool>("publish_compat_lifter_joint_rad", false);
+    lifter_hip_q_min_rad_ =
+      static_cast<float>(declare_parameter<double>("lifter_hip_q_min_rad", -1.260266));
     print_tx_ = declare_parameter<bool>("print_tx", false);
     cmd_.mode = default_mode_;
 
@@ -131,11 +137,14 @@ public:
       "/gimbal_connected", rclcpp::QoS(1).transient_local());
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
     pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("/lifter_state", 10);
-    // 91 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
+    // V2 58 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
     pub_chassis_twist_ =
       create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
     pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rel_yaw", 10);
-    pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("/lifter_joint_rad", 10);
+    pub_lifter_height_m_ = create_publisher<std_msgs::msg::Float32>("/lifter_height_m", 10);
+    if (publish_compat_lifter_joint_rad_) {
+      pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("/lifter_joint_rad", 10);
+    }
     pub_mcu_flags_ = create_publisher<std_msgs::msg::UInt8>("/mcu_feedback_flags", 10);
 
     publishConnected(false);
@@ -273,7 +282,7 @@ private:
     uint8_t prev_lifter_pos = LIFTER_NO_CHANGE;
     uint8_t prev_transformable = 0U;
     uint8_t prev_aligned = 0U;
-    uint8_t prev_flags = 0U;
+    uint16_t prev_status_flags = 0U;
     int frames_since = 0;
     int logged_tx = 0;
     int consecutive_tx_eagain = 0;
@@ -385,27 +394,32 @@ private:
             const auto rx_now = Clock::now();
             const double rx_sec = std::chrono::duration<double>(rx_now.time_since_epoch()).count();
             for (const auto & frame : rx_frames) {
+              const float height_m = frame.lifterHeightMeters();
+              const float transform_pct =
+                computeLifterPercent(height_m, lifter_h_min_m_, lifter_h_max_m_);
+              const uint8_t raw_mode = frame.gimbalMode();
+              const uint8_t raw_pos = frame.lifterCurrentPos();
+              const uint8_t raw_aligned = frame.tunnelYawAligned() ? 1U : 0U;
               const uint8_t filtered_xfm = lifter_filter_.update(
-                rx_sec, frame.lifter_current_pos, frame.is_transformable != 0U,
-                frame.transform_state) ? 1U : 0U;
+                rx_sec, raw_pos, frame.isTransformable(), transform_pct) ? 1U : 0U;
               const bool state_edge = !has_prev_state ||
-                frame.mode != prev_mode ||
-                frame.lifter_current_pos != prev_lifter_pos ||
+                raw_mode != prev_mode ||
+                raw_pos != prev_lifter_pos ||
                 filtered_xfm != prev_transformable ||
-                frame.tunnel_yaw_aligned != prev_aligned ||
-                frame.flags != prev_flags;
+                raw_aligned != prev_aligned ||
+                frame.status_flags != prev_status_flags;
               const double since_pub = has_prev_state
                 ? std::chrono::duration<double>(rx_now - last_pub).count()
                 : 1e9;
               if (state_edge || since_pub >= min_pub_period_sec) {
-                publishState(frame, filtered_xfm);
+                publishState(frame, filtered_xfm, transform_pct);
                 last_pub = rx_now;
                 has_prev_state = true;
-                prev_mode = frame.mode;
-                prev_lifter_pos = frame.lifter_current_pos;
+                prev_mode = raw_mode;
+                prev_lifter_pos = raw_pos;
                 prev_transformable = filtered_xfm;
-                prev_aligned = frame.tunnel_yaw_aligned;
-                prev_flags = frame.flags;
+                prev_aligned = raw_aligned;
+                prev_status_flags = frame.status_flags;
               }
             }
           }
@@ -442,10 +456,10 @@ private:
             RCLCPP_INFO(
               get_logger(),
               "tx seq=%u mode=%u yaw=%.3f pitch=%.3f vx=%.3f vy=%.3f vw=%.3f "
-              "lifter=%u align=%u/%.1fdeg crc=0x%04X",
-              tx.cmd_seq, tx.mode, tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
-              tx.desire_lifter_pos, tx.tunnel_align_active,
-              tx.tunnel_align_angle_deg, tx.crc16);
+              "lifter_wire=%u align=%u/%.2fdeg crc=0x%04X",
+              tx.cmd_seq, tx.mode(), tx.yaw, tx.pitch, tx.vx, tx.vy, tx.vw,
+              tx.lifterWirePos(), tx.tunnelAlignActive() ? 1U : 0U,
+              tx.tunnelAlignAngleDeg(), tx.crc16);
             ++logged_tx;
           }
         } else if (w < 0) {
@@ -491,51 +505,59 @@ private:
     }
   }
 
-  void publishState(const GimbalToVision & f, uint8_t filtered_transformable)
+  void publishState(
+    const GimbalToVision & f, uint8_t filtered_transformable, float transform_pct)
   {
     if (!rclcpp::ok()) {
       return;
     }
     const auto stamp = now();
+    const QuatWXYZ q = reconstructGimbalQuat(f.yaw, f.pitch);
 
     sensor_msgs::msg::Imu imu;
     imu.header.stamp = stamp;
     imu.header.frame_id = "gimbal";
-    imu.orientation.w = f.q[0];
-    imu.orientation.x = f.q[1];
-    imu.orientation.y = f.q[2];
-    imu.orientation.z = f.q[3];
+    imu.orientation.w = q.w;
+    imu.orientation.x = q.x;
+    imu.orientation.y = q.y;
+    imu.orientation.z = q.z;
     imu.angular_velocity.x = f.yaw_vel;
     imu.angular_velocity.y = f.pitch_vel;
-    imu.angular_velocity.z = static_cast<double>(f.mode);
+    imu.angular_velocity.z = static_cast<double>(f.gimbalMode());
     pub_state_->publish(imu);
 
     std_msgs::msg::Int32MultiArray lift;
     lift.data.resize(4);
-    lift.data[0] = static_cast<int32_t>(f.lifter_current_pos);
+    lift.data[0] = static_cast<int32_t>(f.lifterCurrentPos());
     lift.data[1] = static_cast<int32_t>(filtered_transformable);
-    lift.data[2] = sanitizeTransformStateCenti(f.transform_state);
-    lift.data[3] = static_cast<int32_t>(f.tunnel_yaw_aligned);
+    lift.data[2] = sanitizeTransformStateCenti(transform_pct);
+    lift.data[3] = f.tunnelYawAligned() ? 1 : 0;
     pub_lifter_->publish(lift);
 
     geometry_msgs::msg::TwistStamped tw;
     tw.header.stamp = stamp;
     tw.header.frame_id = "base_footprint";
-    tw.twist.linear.x = f.chassis_vx_mps;
-    tw.twist.linear.y = f.chassis_vy_mps;
-    tw.twist.angular.z = f.chassis_wz_radps;
+    tw.twist.linear.x = f.chassisVxMps();
+    tw.twist.linear.y = f.chassisVyMps();
+    tw.twist.angular.z = 0.0;
     pub_chassis_twist_->publish(tw);
 
     std_msgs::msg::Float32 rel_yaw;
     rel_yaw.data = f.gimbal_rel_yaw_rad;
     pub_gimbal_rel_yaw_->publish(rel_yaw);
 
-    std_msgs::msg::Float32 hip_rad;
-    hip_rad.data = f.lifter_joint_rad;
-    pub_lifter_joint_rad_->publish(hip_rad);
+    std_msgs::msg::Float32 height_msg;
+    height_msg.data = f.lifterHeightMeters();
+    pub_lifter_height_m_->publish(height_msg);
+
+    if (publish_compat_lifter_joint_rad_ && pub_lifter_joint_rad_) {
+      std_msgs::msg::Float32 hip_rad;
+      hip_rad.data = (transform_pct * 0.01F) * lifter_hip_q_min_rad_;
+      pub_lifter_joint_rad_->publish(hip_rad);
+    }
 
     std_msgs::msg::UInt8 mcu_flags;
-    mcu_flags.data = f.flags;
+    mcu_flags.data = f.lowFlags();
     pub_mcu_flags_->publish(mcu_flags);
   }
 
@@ -547,6 +569,10 @@ private:
   TxSafetyConfig safety_cfg_{};
   LifterTransformableFilter lifter_filter_{};
   uint8_t default_mode_ = 0U;
+  float lifter_h_min_m_ = 0.0619F;
+  float lifter_h_max_m_ = 0.1597F;
+  bool publish_compat_lifter_joint_rad_ = false;
+  float lifter_hip_q_min_rad_ = -1.260266F;
   bool print_tx_ = false;
   int fd_ = -1;
   uint8_t tx_seq_ = 0U;
@@ -569,6 +595,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr pub_lifter_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr pub_chassis_twist_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_gimbal_rel_yaw_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_lifter_height_m_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_lifter_joint_rad_;
   rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr pub_mcu_flags_;
 };

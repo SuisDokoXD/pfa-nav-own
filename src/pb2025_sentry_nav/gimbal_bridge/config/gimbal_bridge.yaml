@@ -4,10 +4,16 @@ gimbal_bridge:
     port: "/dev/gimbal"
     # virtual baud for USB CDC; only matters for a real UART adapter.
     baud: 115200
-    # frame rate for VisionToGimbal (C board sends ~1000 Hz back)
+    # V2 frame rate for VisionToGimbal (C board sends ~500 Hz fresh DM-IMU frames back)
     tx_rate_hz: 100.0
-    # ROS 2 DDS publish rate cap (Hz); state changes (lifter/align/mode/flags) publish immediately
+    # ROS 2 DDS publish rate cap (Hz); state changes (lifter/align/mode/status_flags) publish immediately
     ros_pub_rate_hz: 100.0
+    # Physical chassis height endpoints (m) matching Jellyfish robot_param.h (sentry short wheels)
+    lifter_h_min_m: 0.0619
+    lifter_h_max_m: 0.1597
+    # Optional legacy /lifter_joint_rad compat topic (false: let lifter_pose_tf_node use exact height from /lifter_state[2])
+    publish_compat_lifter_joint_rad: false
+    lifter_hip_q_min_rad: -1.260266
     # zero vx/vy/vw if /cmd_vel stops arriving for longer than this (<=0 disables for manual --once tests)
     cmd_vel_timeout_sec: 0.5
     # clear tunnel_align_active if /tunnel_align stops arriving (<=0 disables for manual --once tests)

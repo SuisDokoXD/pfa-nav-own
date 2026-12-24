@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,25 +24,95 @@ inline uint16_t crc16(const uint8_t * data, std::size_t len)
   return crc;
 }
 
-/// Sentinel meaning "leave the lifter where it is".
+/// ROS-level sentinel meaning "leave the lifter where it is" (unchanged for downstream nodes).
 constexpr uint8_t LIFTER_NO_CHANGE = 0xFFU;
 /// Lifter positions, matching the C board enum.
 constexpr uint8_t LIFTER_TOP = 0U;
 constexpr uint8_t LIFTER_BOTTOM = 1U;
 constexpr uint8_t LIFTER_MIDDLE = 2U;
+/// Wire-level 2-bit encoding for "no change / unknown" in V2 cmd_flags / status_flags.
+constexpr uint8_t LIFTER_WIRE_NO_CHANGE = 3U;
+
+/// V2 status_flags bit definitions (matches Jellyfish master_process.h).
+constexpr uint16_t STATUS_LINK_OK_BIT = (1U << 0);
+constexpr uint16_t STATUS_YAW_SAT_BIT = (1U << 1);
+constexpr uint16_t STATUS_PITCH_SAT_BIT = (1U << 2);
+constexpr uint16_t STATUS_LOADER_ACTIVE_BIT = (1U << 3);
+constexpr uint16_t STATUS_JAMMED_BIT = (1U << 4);
+constexpr uint16_t STATUS_VISION_FOLLOW_BIT = (1U << 5);
+constexpr uint16_t STATUS_COMM_TEST_REQ_BIT = (1U << 6);
+constexpr uint16_t STATUS_MODE_SHIFT = 8U;
+constexpr uint16_t STATUS_LIFTER_POS_SHIFT = 10U;
+constexpr uint16_t STATUS_TRANSFORMABLE_BIT = (1U << 12);
+constexpr uint16_t STATUS_TUNNEL_ALIGNED_BIT = (1U << 13);
+
+inline uint8_t encodeLifterWireBits(uint8_t ros_pos)
+{
+  return (ros_pos <= LIFTER_MIDDLE) ? ros_pos : LIFTER_WIRE_NO_CHANGE;
+}
+
+inline uint8_t packCmdFlags(uint8_t mode, uint8_t ros_lifter_pos, bool tunnel_align_active)
+{
+  const uint8_t mode_bits = static_cast<uint8_t>(mode & 0x03U);
+  const uint8_t lifter_bits = static_cast<uint8_t>((encodeLifterWireBits(ros_lifter_pos) & 0x03U) << 2);
+  const uint8_t align_bit = tunnel_align_active ? 0x10U : 0x00U;
+  return static_cast<uint8_t>(mode_bits | lifter_bits | align_bit);
+}
+
+inline uint16_t packStatusFlags(
+  uint8_t low_flags, uint8_t gimbal_mode, uint8_t lifter_pos, bool transformable,
+  bool tunnel_yaw_aligned)
+{
+  return static_cast<uint16_t>(
+    (static_cast<uint16_t>(low_flags) & 0x00FFU) |
+    ((static_cast<uint16_t>(gimbal_mode) & 0x03U) << STATUS_MODE_SHIFT) |
+    ((static_cast<uint16_t>(lifter_pos) & 0x03U) << STATUS_LIFTER_POS_SHIFT) |
+    (transformable ? STATUS_TRANSFORMABLE_BIT : 0U) |
+    (tunnel_yaw_aligned ? STATUS_TUNNEL_ALIGNED_BIT : 0U));
+}
+
+/// Wrap angle (deg) to [-180, 180] and encode as signed 0.01 deg (int16_t).
+inline int16_t encodeAngleCdeg(float deg)
+{
+  if (!std::isfinite(deg)) {
+    return 0;
+  }
+  const float wrapped = std::remainder(deg, 360.0F);
+  const float scaled = std::clamp(wrapped * 100.0F, -18000.0F, 18000.0F);
+  return static_cast<int16_t>(std::lround(scaled));
+}
+
+struct QuatWXYZ
+{
+  float w = 1.0F;
+  float x = 0.0F;
+  float y = 0.0F;
+  float z = 0.0F;
+};
+
+/// Reconstruct gimbal->world quaternion (no roll) from (yaw_rad, pitch_rad),
+/// matching the V1 MCU formula bit-for-bit: first pitch about +y (down+), then yaw about +z (CCW+).
+inline QuatWXYZ reconstructGimbalQuat(float yaw_rad, float pitch_rad)
+{
+  if (!std::isfinite(yaw_rad) || !std::isfinite(pitch_rad)) {
+    return {};
+  }
+  const float half_yaw = 0.5F * yaw_rad;
+  const float half_pitch = 0.5F * pitch_rad;
+  const float cy = std::cos(half_yaw);
+  const float sy = std::sin(half_yaw);
+  const float cp = std::cos(half_pitch);
+  const float sp = std::sin(half_pitch);
+  return {cy * cp, -sy * sp, cy * sp, sy * cp};
+}
 
 #pragma pack(push, 1)
 
-/// Host -> C board. 52 bytes (matches Jellyfish master_process.h).
-///
-/// Layout note:
-/// - Offsets 0..48 match the tunnel/lifter protocol;
-/// - Offset 49 adds `cmd_seq` (uint8, wraps 0..255, incremented every TX frame);
-/// - Offset 50..51 is CRC16 over the first 50 bytes.
+/// Host -> C board (V2). 44 bytes (matches Jellyfish master_process.h).
 struct VisionToGimbal
 {
   uint8_t head[2] = {'S', 'P'};
-  uint8_t mode = 0;  // 0 = no control (nav-only allowed), 1 = control gimbal, 2 = control + fire
+  uint8_t cmd_flags = packCmdFlags(0U, LIFTER_NO_CHANGE, false);  // b0..1 mode, b2..3 lifter, b4 align
   float yaw = 0.0F;
   float yaw_vel = 0.0F;
   float yaw_acc = 0.0F;
@@ -49,38 +121,29 @@ struct VisionToGimbal
   float pitch_acc = 0.0F;
   float vx = 0.0F;
   float vy = 0.0F;
-  float angle_diff = 0.0F;
-
-  // ---- tunnel / lifter extension ----
-  float vw = 0.0F;                               // chassis yaw rate, rad/s (CCW+)
-  uint8_t desire_lifter_pos = LIFTER_NO_CHANGE;  // 0 top, 1 bottom, 2 middle, 0xFF no change
-  uint8_t tunnel_align_active = 0;               // 1 = request chassis heading alignment
-  float tunnel_align_angle_deg = 0.0F;           // target chassis yaw relative to gimbal, deg (CCW+)
-
-  // ---- sequence / CRC ----
-  uint8_t cmd_seq = 0;                           // incremented +1 every transmitted packet
+  float vw = 0.0F;                     // chassis yaw rate, rad/s (CCW+)
+  int16_t tunnel_align_angle_cdeg = 0; // target chassis yaw rel gimbal, 0.01 deg ([-18000..+18000], CCW+)
+  uint8_t cmd_seq = 0;                 // incremented +1 every transmitted packet
   uint16_t crc16 = 0;
-};
-static_assert(sizeof(VisionToGimbal) == 52, "VisionToGimbal must be 52 bytes");
-static_assert(offsetof(VisionToGimbal, vw) == 39, "vw offset must be 39");
-static_assert(offsetof(VisionToGimbal, desire_lifter_pos) == 43, "desire_lifter_pos offset must be 43");
-static_assert(offsetof(VisionToGimbal, tunnel_align_active) == 44, "tunnel_align_active offset must be 44");
-static_assert(offsetof(VisionToGimbal, tunnel_align_angle_deg) == 45, "tunnel_align_angle_deg offset must be 45");
-static_assert(offsetof(VisionToGimbal, cmd_seq) == 49, "cmd_seq offset must be 49");
-static_assert(offsetof(VisionToGimbal, crc16) == 50, "VisionToGimbal crc16 offset must be 50");
 
-/// C board -> host. 91 bytes (matches Jellyfish master_process.h).
-///
-/// Layout note:
-/// - Offsets 0..58: original vision + tunnel/lifter state;
-/// - Offsets 59..82: 24 B iSAM2 / real-robot kinematics feedback;
-/// - Offsets 83..88: 6 B auto-aim torque/flags/ack feedback;
-/// - Offsets 89..90: CRC16 over the first 89 bytes.
+  uint8_t mode() const { return static_cast<uint8_t>(cmd_flags & 0x03U); }
+  uint8_t lifterWirePos() const { return static_cast<uint8_t>((cmd_flags >> 2) & 0x03U); }
+  bool tunnelAlignActive() const { return (cmd_flags & 0x10U) != 0U; }
+  float tunnelAlignAngleDeg() const { return static_cast<float>(tunnel_align_angle_cdeg) * 0.01F; }
+};
+static_assert(sizeof(VisionToGimbal) == 44, "VisionToGimbal must be 44 bytes (V2)");
+static_assert(offsetof(VisionToGimbal, cmd_flags) == 2, "cmd_flags offset must be 2");
+static_assert(offsetof(VisionToGimbal, yaw) == 3, "yaw offset must be 3");
+static_assert(offsetof(VisionToGimbal, vx) == 27, "vx offset must be 27");
+static_assert(offsetof(VisionToGimbal, vw) == 35, "vw offset must be 35");
+static_assert(offsetof(VisionToGimbal, tunnel_align_angle_cdeg) == 39, "tunnel_align_angle_cdeg offset must be 39");
+static_assert(offsetof(VisionToGimbal, cmd_seq) == 41, "cmd_seq offset must be 41");
+static_assert(offsetof(VisionToGimbal, crc16) == 42, "VisionToGimbal crc16 offset must be 42");
+
+/// C board -> host (V2). 58 bytes (< 64 B USB FS single packet, zero ZLP).
 struct GimbalToVision
 {
   uint8_t head[2] = {'S', 'P'};
-  uint8_t mode = 0;
-  float q[4] = {1.0F, 0.0F, 0.0F, 0.0F};  // w x y z (gimbal -> world, x fwd / y left / z up)
   float yaw = 0.0F;
   float yaw_vel = 0.0F;
   float pitch = 0.0F;
@@ -93,43 +156,42 @@ struct GimbalToVision
   uint16_t current_base_hp = 0;
   uint8_t game_state = 0;
   uint16_t stage_remain_time = 0;
-
-  // ---- tunnel / lifter feedback ----
-  uint8_t lifter_current_pos = LIFTER_NO_CHANGE;  // 0 top, 1 bottom, 2 middle
-  uint8_t is_transformable = 1;                   // 1 settled, 0 moving / stowed / jammed
-  uint8_t tunnel_yaw_aligned = 0;                 // 1 chassis heading aligned
-  float transform_state = 0.0F;                   // 0..100 % (0 = lowest, 100 = highest)
-
-  // ---- iSAM2 / real-robot kinematics feedback (24 B) ----
-  float lifter_joint_rad = 0.0F;    // 4-leg mean measured hip angle (rad), 0 = lowest, negative = higher
-  float gimbal_rel_yaw_rad = 0.0F;  // gimbal yaw relative to chassis (rad, [-pi, pi], CCW+)
-  float chassis_vx_mps = 0.0F;      // chassis-frame forward velocity (m/s, +X)
-  float chassis_vy_mps = 0.0F;      // chassis-frame left velocity (m/s, +Y)
-  float chassis_wz_radps = 0.0F;    // chassis angular rate (rad/s, CCW+)
-  uint32_t mcu_time_us = 0;         // attitude sample timestamp (us, DWT 32-bit wrap)
-
-  // ---- auto-aim feedback (6 B) ----
-  int16_t yaw_torque_mNm = 0;       // yaw motor feedback torque (mN·m)
-  int16_t pitch_torque_mNm = 0;     // pitch motor feedback torque (mN·m)
-  uint8_t flags = 0;                // bit0 link_ok / bit1 yaw_sat / bit2 pitch_sat / bit3 load / bit4 jam / bit5 vision_follow
-  uint8_t ack_cmd_seq = 0;          // echo of last valid VisionToGimbal.cmd_seq
-
+  uint16_t lifter_height_01mm = 0;    // 4-leg mean measured height, 0.1 mm (0..6553.5 mm)
+  float gimbal_rel_yaw_rad = 0.0F;    // gimbal yaw relative to chassis (rad, [-pi, pi], CCW+)
+  int16_t chassis_vx_mms = 0;         // chassis-frame forward velocity (mm/s, +X)
+  int16_t chassis_vy_mms = 0;         // chassis-frame left velocity (mm/s, +Y)
+  uint32_t mcu_time_us = 0;           // DM-IMU euler arrival timestamp (us, DWT 32-bit wrap)
+  int16_t yaw_torque_mNm = 0;         // yaw motor feedback torque (mN·m)
+  int16_t pitch_torque_mNm = 0;       // pitch motor feedback torque (mN·m)
+  uint16_t status_flags = 0;          // b0..6 low flags, b8..9 mode, b10..11 lifter_pos, b12 xfm, b13 aligned
+  uint8_t ack_cmd_seq = 0;            // echo of last valid VisionToGimbal.cmd_seq
   uint16_t crc16 = 0;
+
+  uint8_t lowFlags() const { return static_cast<uint8_t>(status_flags & 0x00FFU); }
+  uint8_t gimbalMode() const { return static_cast<uint8_t>((status_flags >> STATUS_MODE_SHIFT) & 0x03U); }
+  uint8_t lifterCurrentPos() const
+  {
+    return static_cast<uint8_t>((status_flags >> STATUS_LIFTER_POS_SHIFT) & 0x03U);
+  }
+  bool isTransformable() const { return (status_flags & STATUS_TRANSFORMABLE_BIT) != 0U; }
+  bool tunnelYawAligned() const { return (status_flags & STATUS_TUNNEL_ALIGNED_BIT) != 0U; }
+  float lifterHeightMeters() const { return static_cast<float>(lifter_height_01mm) * 1.0e-4F; }
+  float chassisVxMps() const { return static_cast<float>(chassis_vx_mms) * 1.0e-3F; }
+  float chassisVyMps() const { return static_cast<float>(chassis_vy_mms) * 1.0e-3F; }
 };
-static_assert(sizeof(GimbalToVision) == 91, "GimbalToVision must be 91 bytes");
-static_assert(offsetof(GimbalToVision, lifter_current_pos) == 52, "lifter_current_pos offset must be 52");
-static_assert(offsetof(GimbalToVision, transform_state) == 55, "transform_state offset must be 55");
-static_assert(offsetof(GimbalToVision, lifter_joint_rad) == 59, "lifter_joint_rad offset must be 59");
-static_assert(offsetof(GimbalToVision, gimbal_rel_yaw_rad) == 63, "gimbal_rel_yaw_rad offset must be 63");
-static_assert(offsetof(GimbalToVision, chassis_vx_mps) == 67, "chassis_vx_mps offset must be 67");
-static_assert(offsetof(GimbalToVision, chassis_vy_mps) == 71, "chassis_vy_mps offset must be 71");
-static_assert(offsetof(GimbalToVision, chassis_wz_radps) == 75, "chassis_wz_radps offset must be 75");
-static_assert(offsetof(GimbalToVision, mcu_time_us) == 79, "mcu_time_us offset must be 79");
-static_assert(offsetof(GimbalToVision, yaw_torque_mNm) == 83, "yaw_torque_mNm offset must be 83");
-static_assert(offsetof(GimbalToVision, pitch_torque_mNm) == 85, "pitch_torque_mNm offset must be 85");
-static_assert(offsetof(GimbalToVision, flags) == 87, "flags offset must be 87");
-static_assert(offsetof(GimbalToVision, ack_cmd_seq) == 88, "ack_cmd_seq offset must be 88");
-static_assert(offsetof(GimbalToVision, crc16) == 89, "GimbalToVision crc16 offset must be 89");
+static_assert(sizeof(GimbalToVision) == 58, "GimbalToVision must be 58 bytes (V2, single USB FS packet)");
+static_assert(offsetof(GimbalToVision, yaw) == 2, "yaw offset must be 2");
+static_assert(offsetof(GimbalToVision, game_state) == 32, "game_state offset must be 32");
+static_assert(offsetof(GimbalToVision, lifter_height_01mm) == 35, "lifter_height_01mm offset must be 35");
+static_assert(offsetof(GimbalToVision, gimbal_rel_yaw_rad) == 37, "gimbal_rel_yaw_rad offset must be 37");
+static_assert(offsetof(GimbalToVision, chassis_vx_mms) == 41, "chassis_vx_mms offset must be 41");
+static_assert(offsetof(GimbalToVision, chassis_vy_mms) == 43, "chassis_vy_mms offset must be 43");
+static_assert(offsetof(GimbalToVision, mcu_time_us) == 45, "mcu_time_us offset must be 45");
+static_assert(offsetof(GimbalToVision, yaw_torque_mNm) == 49, "yaw_torque_mNm offset must be 49");
+static_assert(offsetof(GimbalToVision, pitch_torque_mNm) == 51, "pitch_torque_mNm offset must be 51");
+static_assert(offsetof(GimbalToVision, status_flags) == 53, "status_flags offset must be 53");
+static_assert(offsetof(GimbalToVision, ack_cmd_seq) == 55, "ack_cmd_seq offset must be 55");
+static_assert(offsetof(GimbalToVision, crc16) == 56, "GimbalToVision crc16 offset must be 56");
 
 #pragma pack(pop)
 

@@ -28,7 +28,7 @@ inline uint8_t sanitizeModeByte(double value, uint8_t fallback = 0U)
   return static_cast<uint8_t>(clamped);
 }
 
-/// Converts transform_state (0..100 %) to centi-units safely without float->int UB.
+/// Converts normalized lifter height (%) to centi-units safely without float->int UB.
 inline int32_t sanitizeTransformStateCenti(float transform_state)
 {
   if (!std::isfinite(transform_state)) {
@@ -36,6 +36,19 @@ inline int32_t sanitizeTransformStateCenti(float transform_state)
   }
   const float scaled = std::clamp(transform_state * 100.0F, -1000000.0F, 1000000.0F);
   return static_cast<int32_t>(scaled);
+}
+
+/// Converts measured chassis height (m) into normalized 0..100 % over [h_min_m, h_max_m].
+inline float computeLifterPercent(float height_m, float h_min_m, float h_max_m)
+{
+  if (!std::isfinite(height_m) || !std::isfinite(h_min_m) || !std::isfinite(h_max_m)) {
+    return 0.0F;
+  }
+  const float span = h_max_m - h_min_m;
+  if (span <= 1.0e-6F) {
+    return 0.0F;
+  }
+  return std::clamp((height_m - h_min_m) / span, 0.0F, 1.0F) * 100.0F;
 }
 
 /// Snapshot of latest ROS command inputs held by GimbalBridge.
@@ -85,7 +98,7 @@ struct TxSafetyConfig
   double tunnel_align_timeout_sec = 1.0;
 };
 
-/// Build a CRC-finalized 52-byte VisionToGimbal frame with timeout & finiteness guards.
+/// Build a CRC-finalized 44-byte V2 VisionToGimbal frame with timeout & finiteness guards.
 inline VisionToGimbal buildSafeTxFrame(
   const BridgeCommandState & state, const TxSafetyConfig & cfg, uint8_t cmd_seq)
 {
@@ -97,7 +110,7 @@ inline VisionToGimbal buildSafeTxFrame(
     state.has_align && cfg.tunnel_align_timeout_sec > 0.0 &&
     state.align_age_sec > cfg.tunnel_align_timeout_sec;
 
-  tx.mode = state.enable ? state.mode : 0U;
+  const uint8_t mode = state.enable ? state.mode : 0U;
   tx.yaw = sanitizeFiniteFloat(state.yaw);
   tx.pitch = sanitizeFiniteFloat(state.pitch);
 
@@ -113,16 +126,15 @@ inline VisionToGimbal buildSafeTxFrame(
     tx.vw = state.vw;
   }
 
-  tx.desire_lifter_pos = state.lifter_cmd;
-
+  bool align_active = false;
   if (align_stale || state.align_active == 0U || !std::isfinite(state.align_angle_deg)) {
-    tx.tunnel_align_active = 0U;
-    tx.tunnel_align_angle_deg = 0.0F;
+    tx.tunnel_align_angle_cdeg = 0;
   } else {
-    tx.tunnel_align_active = 1U;
-    tx.tunnel_align_angle_deg = state.align_angle_deg;
+    align_active = true;
+    tx.tunnel_align_angle_cdeg = encodeAngleCdeg(state.align_angle_deg);
   }
 
+  tx.cmd_flags = packCmdFlags(mode, state.lifter_cmd, align_active);
   tx.cmd_seq = cmd_seq;
   finalizeTx(tx);
   return tx;
@@ -132,19 +144,17 @@ inline VisionToGimbal buildSafeTxFrame(
 inline VisionToGimbal buildSafeStopFrame(uint8_t cmd_seq)
 {
   VisionToGimbal tx;
-  tx.mode = 0U;
+  tx.cmd_flags = packCmdFlags(0U, LIFTER_NO_CHANGE, false);
   tx.vx = 0.0F;
   tx.vy = 0.0F;
   tx.vw = 0.0F;
-  tx.desire_lifter_pos = LIFTER_NO_CHANGE;
-  tx.tunnel_align_active = 0U;
-  tx.tunnel_align_angle_deg = 0.0F;
+  tx.tunnel_align_angle_cdeg = 0;
   tx.cmd_seq = cmd_seq;
   finalizeTx(tx);
   return tx;
 }
 
-/// Extract all valid 91-byte GimbalToVision frames from an accumulating byte buffer.
+/// Extract all valid 58-byte V2 GimbalToVision frames from an accumulating byte buffer.
 /// Handles leading noise, false 'S','P' headers inside payloads, sticky back-to-back
 /// frames, and split trailing frames cleanly without dropping partial tail bytes.
 inline std::size_t extractValidRxFrames(
