@@ -28,6 +28,8 @@ namespace
 
 constexpr uint8_t kInscribedCost = 253;
 constexpr uint8_t kLethalCost = 254;
+constexpr uint8_t kNoInfoCost = 255;
+constexpr float kUnknownPenaltyCost = 120.0f;
 
 float normalizeAngle(float a)
 {
@@ -286,38 +288,43 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
     const float ca = std::cos(ray.angle);
     const float sa = std::sin(ray.angle);
 
-    bool escaped = (start_cost < kInscribedCost);
+    const bool start_blocked = (start_cost >= kInscribedCost && start_cost != kNoInfoCost);
+    bool escaped = !start_blocked;
     float escape_dist = 0.0f;
     float clear_dist = 0.0f;
     float cost_sum = 0.0f;
     int clear_steps = 0;
 
     for (float r = resolution; r <= radius + 1e-4f; r += resolution) {
-      uint8_t c = 255;
+      uint8_t c = kNoInfoCost;
       if (!queryCost(pose.x + r * ca, pose.y + r * sa, c)) {
         break;
       }
 
+      const bool is_unknown = (c == kNoInfoCost);
+      const bool is_blocked = (c >= kInscribedCost && !is_unknown);
+      const float sample_cost = is_unknown ? kUnknownPenaltyCost : static_cast<float>(c);
+
       if (!escaped) {
         // Never tunnel through a real lethal wall to reach free space on the other side.
-        if (c == kLethalCost && (start_cost < kLethalCost || r > resolution * 1.5f)) {
+        if (c == kLethalCost && (start_cost != kLethalCost || r > resolution * 1.5f)) {
           break;
         }
-        if (c < kInscribedCost) {
+        if (!is_blocked) {
           escaped = true;
           escape_dist = r;
           clear_dist = resolution;
-          cost_sum += static_cast<float>(c);
+          cost_sum += sample_cost;
           clear_steps += 1;
         } else if (r > escape_limit) {
           break;
         }
       } else {
-        if (c >= kInscribedCost) {
+        if (is_blocked) {
           break;
         }
         clear_dist = r - escape_dist;
-        cost_sum += static_cast<float>(c);
+        cost_sum += sample_cost;
         clear_steps += 1;
       }
     }

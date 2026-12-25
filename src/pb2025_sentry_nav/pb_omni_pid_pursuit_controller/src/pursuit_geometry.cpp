@@ -143,14 +143,15 @@ bool isSegmentSafeForLookahead(
   }
 
   const auto origin_cost_opt = cost_query(Point2D{0.0, 0.0});
-  const uint8_t origin_cost = origin_cost_opt.value_or(0);
+  const uint8_t raw_origin_cost = origin_cost_opt.value_or(0);
+  const uint8_t origin_cost = (raw_origin_cost == 255U) ? uint8_t{0} : raw_origin_cost;
 
   const int steps = std::max(1, static_cast<int>(std::ceil(length / step)));
   for (int i = 1; i <= steps; ++i) {
     const double t = static_cast<double>(i) / static_cast<double>(steps);
     const Point2D sample{target.x * t, target.y * t};
     const auto cost_opt = cost_query(sample);
-    if (!cost_opt.has_value()) {
+    if (!cost_opt.has_value() || *cost_opt == 255U) {
       continue;
     }
     const uint8_t c = *cost_opt;
@@ -181,11 +182,12 @@ bool isSegmentInCollision(
   }
   const double length = dist2D(a, b);
   const double step = std::max(step_size, 0.01);
-  const uint8_t start_cost = robot_is_at_a ? cost_query(a).value_or(0) : 0;
+  const uint8_t raw_start_cost = robot_is_at_a ? cost_query(a).value_or(0) : 0;
+  const uint8_t start_cost = (raw_start_cost == 255U) ? uint8_t{0} : raw_start_cost;
 
   if (length < kEps) {
     const auto c = cost_query(b);
-    return c.has_value() && *c >= inscribed_cost && !robot_is_at_a;
+    return c.has_value() && *c != 255U && *c >= inscribed_cost && !robot_is_at_a;
   }
 
   const int steps = std::max(1, static_cast<int>(std::ceil(length / step)));
@@ -194,7 +196,7 @@ bool isSegmentInCollision(
     const double t = static_cast<double>(i) / static_cast<double>(steps);
     const Point2D sample = lerp2D(a, b, t);
     const auto cost_opt = cost_query(sample);
-    if (!cost_opt.has_value()) {
+    if (!cost_opt.has_value() || *cost_opt == 255U) {
       continue;
     }
     const uint8_t c = *cost_opt;

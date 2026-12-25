@@ -84,7 +84,8 @@ voxel_clearance:
     min_tall_obstacle_confirm_frames: 2
     open_sky_clear_frames: 5
     prior_open_floor_fast_dynamic: true
-    prior_open_floor_margin_m: 0.25
+    prior_open_floor_fast_confirm_frames: 2
+    prior_open_floor_margin_m: 0.40
     enable_dynamic_prediction: true
     log_dynamic_tracker_stats: true
     require_distinct_scan_confirm: true

@@ -111,6 +111,37 @@ WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in)
   return act;
 }
 
+bool evaluateOverheadBlockedForRaise(
+  const RaiseOverheadInputs & in, RaiseOverheadState & state)
+{
+  const bool live_override_eligible =
+    in.use_live_3d_raise_clearance &&
+    in.using_static_mask &&
+    in.has_fresh_live_3d &&
+    in.lifter_valid && (in.lifter_pos != 0) &&
+    in.saw_live_3d_beam;
+  if (!live_override_eligible) {
+    state.live_clear_timer_active = false;
+    return in.mask_overhead;
+  }
+
+  if (in.live_3d_overhead) {
+    state.live_clear_timer_active = false;
+    return true;
+  }
+
+  if (!in.mask_overhead) {
+    state.live_clear_timer_active = false;
+    return false;
+  }
+
+  if (!state.live_clear_timer_active) {
+    state.live_clear_timer_active = true;
+    state.live_clear_start_sec = in.now_sec;
+  }
+  return (in.now_sec - state.live_clear_start_sec) < std::max(0.0, in.clear_confirm_sec);
+}
+
 bool shouldAcceptMidTunnelPlanReversal(bool goal_changed, bool front_blocked_active)
 {
   return goal_changed || front_blocked_active;
@@ -661,6 +692,10 @@ void TunnelAssistController::loadParameters(
     declareAndGetParam(node, p("trigger_only_on_tunnel_mask"), true);
   cfg_.lifter_timeout_sec = declareAndGetParam(node, p("lifter_timeout_sec"), 4.5);
   cfg_.raise_clearance_radius_m = declareAndGetParam(node, p("raise_clearance_radius_m"), 0.32);
+  cfg_.use_live_3d_raise_clearance =
+    declareAndGetParam(node, p("use_live_3d_raise_clearance"), true);
+  cfg_.live_3d_raise_clear_confirm_sec = std::max(
+    0.0, declareAndGetParam(node, p("live_3d_raise_clear_confirm_sec"), 0.25));
   cfg_.mid_traverse_raise_lookahead_m = std::max(
     0.45, declareAndGetParam(node, p("mid_traverse_raise_lookahead_m"), 0.95));
 
@@ -1246,6 +1281,8 @@ void TunnelAssistController::setStateLocked(
     lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
     entry_saw_beam_ = false;
+    saw_live_3d_beam_this_crossing_ = false;
+    raise_overhead_state_ = RaiseOverheadState{};
     tried_middle_this_traverse_ = false;
     middle_stalled_this_traverse_ = false;
     stall_unstick_count_ = 0;
@@ -1260,6 +1297,8 @@ void TunnelAssistController::setStateLocked(
     lifter_commanded_lower_ = false;
     lifter_commanded_top_ = false;
     entry_saw_beam_ = false;
+    saw_live_3d_beam_this_crossing_ = false;
+    raise_overhead_state_ = RaiseOverheadState{};
     front_blocked_active_ = false;
     open_field_spin_paused_ = false;
   } else if (next == TunnelState::ENTRY_GATE) {
@@ -1696,6 +1735,57 @@ void TunnelAssistController::stepOpenFieldLocked(
   stepPreAlignApproachLocked(pose, path_odom, eff_wall_pts, eff_live_pts, now_t, out);
 }
 
+void TunnelAssistController::updateLive3DBeamSeenLocked(
+  const tunnel_align::Point2D & robot_odom)
+{
+  if (saw_live_3d_beam_this_crossing_ || !perception_.hasFreshLiveLowClearance(3.0)) {
+    return;
+  }
+  if (perception_.hasLiveLowClearanceAroundRobot(robot_odom, cfg_.raise_clearance_radius_m) ||
+      perception_.hasLiveLowClearanceAlongAxis(robot_odom, locked_axis_rad_, -0.25, 0.95, 0.24, 1))
+  {
+    saw_live_3d_beam_this_crossing_ = true;
+    RCLCPP_INFO(
+      logger_, "TunnelAssistController: live 3D low_clearance beam observed during crossing");
+  }
+}
+
+bool TunnelAssistController::isOverheadBlockedForRaiseLocked(
+  const tunnel_align::Point2D & robot_odom,
+  const LifterSnapshot & lifter,
+  const rclcpp::Time & now_t)
+{
+  const bool mask_overhead =
+    perception_.hasLowClearanceAroundRobot(robot_odom, cfg_.raise_clearance_radius_m);
+  const bool using_static_mask = perception_.usingStaticTunnelMask();
+  const bool has_fresh_live_3d = perception_.hasFreshLiveLowClearance(3.0);
+  const bool live_3d_overhead =
+    (cfg_.use_live_3d_raise_clearance && using_static_mask && has_fresh_live_3d)
+    ? perception_.hasLiveLowClearanceAroundRobot(robot_odom, cfg_.raise_clearance_radius_m)
+    : mask_overhead;
+
+  RaiseOverheadInputs in;
+  in.use_live_3d_raise_clearance = cfg_.use_live_3d_raise_clearance;
+  in.using_static_mask = using_static_mask;
+  in.has_fresh_live_3d = has_fresh_live_3d;
+  in.lifter_valid = lifter.valid;
+  in.lifter_pos = lifter.pos;
+  in.saw_live_3d_beam = saw_live_3d_beam_this_crossing_;
+  in.mask_overhead = mask_overhead;
+  in.live_3d_overhead = live_3d_overhead;
+  in.now_sec = now_t.seconds();
+  in.clear_confirm_sec = cfg_.live_3d_raise_clear_confirm_sec;
+
+  const bool blocked = evaluateOverheadBlockedForRaise(in, raise_overhead_state_);
+  if (mask_overhead && !blocked && using_static_mask) {
+    RCLCPP_INFO_THROTTLE(
+      logger_, *clock_, 1000,
+      "TunnelAssistController: live 3D overhead clear for >= %.2fs -> overriding over-painted static mask rim for safe raise",
+      cfg_.live_3d_raise_clear_confirm_sec);
+  }
+  return blocked;
+}
+
 void TunnelAssistController::stepPreAlignApproachLocked(
   const RobotPoseOdom & pose,
   const std::vector<tunnel_align::Point2D> & path_odom,
@@ -1706,6 +1796,7 @@ void TunnelAssistController::stepPreAlignApproachLocked(
 {
   const double elapsed = (now_t - state_enter_time_).seconds();
   const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  updateLive3DBeamSeenLocked(pose.pos);
   const bool overhead_at_robot =
     perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
 
@@ -1877,6 +1968,7 @@ void TunnelAssistController::stepEntryGateLocked(
 {
   const double elapsed = (now_t - state_enter_time_).seconds();
   const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  updateLive3DBeamSeenLocked(pose.pos);
   const bool overhead_at_robot =
     perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
 
@@ -2098,15 +2190,27 @@ void TunnelAssistController::stepCorridorTraverseLocked(
     (pose.pos.y - doorway_center_odom_.y) * s_ax;
 
   // Beam phase tracking: BEFORE_BEAM -> UNDER_BEAM -> PAST_BEAM
-  const bool overhead_now =
-    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
-  const bool beam_under_or_near =
-    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1);
-  const bool beam_immediately_ahead =
-    perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.45, 0.24, 1);
-  const bool beam_ahead_for_raise =
-    perception_.hasLowClearanceAlongAxis(
-      pose.pos, locked_axis_rad_, -0.20, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1);
+  updateLive3DBeamSeenLocked(pose.pos);
+  const bool live_3d_rear_mode =
+    cfg_.use_live_3d_raise_clearance &&
+    perception_.usingStaticTunnelMask() &&
+    perception_.hasFreshLiveLowClearance(3.0) &&
+    lifter.valid && (lifter.pos != 0) &&
+    saw_live_3d_beam_this_crossing_;
+  const bool overhead_now = isOverheadBlockedForRaiseLocked(pose.pos, lifter, now_t);
+  const bool beam_under_or_near = live_3d_rear_mode
+    ? perception_.hasLiveLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1)
+    : perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.25, 0.24, 1);
+  const bool beam_immediately_ahead = live_3d_rear_mode
+    ? perception_.hasLiveLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.45, 0.24, 1)
+    : perception_.hasLowClearanceAlongAxis(pose.pos, locked_axis_rad_, -0.20, 0.45, 0.24, 1);
+  const bool beam_ahead_for_raise = live_3d_rear_mode
+    ? (perception_.hasLiveLowClearanceAlongAxis(
+         pose.pos, locked_axis_rad_, -0.20, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1) ||
+       perception_.hasLowClearanceAlongAxis(
+         pose.pos, locked_axis_rad_, 0.45, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1))
+    : perception_.hasLowClearanceAlongAxis(
+        pose.pos, locked_axis_rad_, -0.20, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1);
 
   const double past_beam_hyst_m =
     (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 0.05 : 0.20;
@@ -2674,8 +2778,8 @@ void TunnelAssistController::stepCorridorBackOutLocked(
   publishTunnelAlign(true, computeAlignAngleDegLocked(pose));
   publishAheadHint(true, locked_axis_rad_, 0.2);
 
-  const bool overhead_now =
-    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const LifterSnapshot lifter = perception_.getLifterSnapshot();
+  const bool overhead_now = isOverheadBlockedForRaiseLocked(pose.pos, lifter, now_t);
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
   const bool clear_for_restore = !overhead_now && !est.spin_zone_blocked;
@@ -2683,7 +2787,6 @@ void TunnelAssistController::stepCorridorBackOutLocked(
   // Safety guard: if a dynamic replan reversal happened right after mid-traverse raise to TOP,
   // NEVER reverse a raised turret back under the low overhead beam behind us — re-lower to
   // BOTTOM first before backing out!
-  const LifterSnapshot lifter = perception_.getLifterSnapshot();
   const bool beam_behind =
     cfg_.enable_lifter_control &&
     perception_.hasLowClearanceAlongAxis(pose.pos, back_heading, -0.25, 0.95, 0.24, 1);
@@ -2857,8 +2960,7 @@ void TunnelAssistController::stepExitRestoreLocked(
   TunnelStepOutput & out)
 {
   const LifterSnapshot lifter = perception_.getLifterSnapshot();
-  const bool overhead_now =
-    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
+  const bool overhead_now = isOverheadBlockedForRaiseLocked(pose.pos, lifter, now_t);
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, cfg_.estimator);
 
@@ -2962,10 +3064,9 @@ void TunnelAssistController::watchdogCallback()
   std::vector<tunnel_align::Point2D> live_pts;
   perception_.getWallPoints(wall_pts, live_pts);
   const LifterSnapshot lifter = perception_.getLifterSnapshot();
-  const bool overhead_low =
-    perception_.hasLowClearanceAroundRobot(pose.pos, cfg_.raise_clearance_radius_m);
 
   std::lock_guard<std::mutex> lk(state_mtx_);
+  const bool overhead_low = isOverheadBlockedForRaiseLocked(pose.pos, lifter, now_t);
   last_robot_odom_ = pose.pos;
   has_last_robot_odom_ = true;
   tickBlockedTunnelPublisherLocked(now_t, false);

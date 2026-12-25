@@ -195,6 +195,43 @@ TEST(PursuitGeometryTest, RobotOn253BorderCanEscapeTowardLowerCost)
   EXPECT_FALSE(isSegmentInCollision({0.0, 0.0}, {0.3, 0.0}, cost_query, 253, 0.05, true));
 }
 
+TEST(PursuitGeometryTest, UnknownCost255IsNotTreatedAsCollisionOrLosBlock)
+{
+  auto unknown_strip = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 0.20 && p.x <= 0.50) {
+      return uint8_t{255};
+    }
+    return uint8_t{0};
+  };
+  auto all_unknown = [](const Point2D &) -> std::optional<uint8_t> { return uint8_t{255}; };
+  auto inscribed_hit = [](const Point2D & p) -> std::optional<uint8_t> {
+    return (p.x >= 0.30) ? uint8_t{253} : uint8_t{255};
+  };
+  auto lethal_hit = [](const Point2D & p) -> std::optional<uint8_t> {
+    return (p.x >= 0.30) ? uint8_t{254} : uint8_t{255};
+  };
+
+  EXPECT_TRUE(isSegmentSafeForLookahead({0.8, 0.0}, unknown_strip, 253, 253, 0.02));
+  EXPECT_TRUE(isSegmentSafeForLookahead({0.8, 0.0}, all_unknown, 253, 253, 0.02));
+  EXPECT_FALSE(isSegmentSafeForLookahead({0.8, 0.0}, inscribed_hit, 253, 253, 0.02));
+  EXPECT_FALSE(isSegmentSafeForLookahead({0.8, 0.0}, lethal_hit, 253, 253, 0.02));
+
+  EXPECT_FALSE(isSegmentInCollision({0.0, 0.0}, {0.8, 0.0}, unknown_strip, 253, 0.02, true));
+  EXPECT_FALSE(isSegmentInCollision({0.0, 0.0}, {0.8, 0.0}, all_unknown, 253, 0.02, true));
+  EXPECT_FALSE(isSegmentInCollision({0.3, 0.0}, {0.3, 0.0}, all_unknown, 253, 0.02, false));
+  EXPECT_TRUE(isSegmentInCollision({0.0, 0.0}, {0.8, 0.0}, inscribed_hit, 253, 0.02, true));
+  EXPECT_TRUE(isSegmentInCollision({0.0, 0.0}, {0.8, 0.0}, lethal_hit, 253, 0.02, true));
+
+  const auto path = makeStraightPath(0.0, 0.0, 1.5, 0.0, 0.05);
+  LookaheadParams params;
+  params.lookahead_dist = 0.8;
+  params.use_interpolation = true;
+  params.use_costmap_los_clamp = true;
+  const auto res = selectClampedLookaheadPoint(path, params, unknown_strip);
+  EXPECT_FALSE(res.clamped_by_los);
+  EXPECT_NEAR(res.point.x, 0.8, 1e-3);
+}
+
 TEST(PursuitGeometryTest, CrossTrackErrorPullsPerpendicularToPath)
 {
   // Robot at (0,0), straight path at y = +0.15 m going along +x.

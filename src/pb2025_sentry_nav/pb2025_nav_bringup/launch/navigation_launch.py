@@ -440,7 +440,9 @@ def generate_launch_description():
                         respawn_delay=2.0,
                         parameters=[configured_params],
                         arguments=["--ros-args", "--log-level", log_level],
-                        remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                        # Route recovery behaviors through velocity_smoother so velocity_smoother's 30 Hz
+                        # post-stop zero tail (velocity_timeout=1.0s) never fights behavior_server on cmd_vel_nav2_result.
+                        remappings=[("cmd_vel", "cmd_vel_controller")],
                     ),
                     Node(
                         package="nav2_bt_navigator",
@@ -537,7 +539,9 @@ def generate_launch_description():
                     plugin="behavior_server::BehaviorServer",
                     name="behavior_server",
                     parameters=[configured_params],
-                    remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                    # Route recovery behaviors through velocity_smoother so velocity_smoother's 30 Hz
+                    # post-stop zero tail (velocity_timeout=1.0s) never fights behavior_server on cmd_vel_nav2_result.
+                    remappings=[("cmd_vel", "cmd_vel_controller")],
                 ),
                 ComposableNode(
                     package="nav2_bt_navigator",

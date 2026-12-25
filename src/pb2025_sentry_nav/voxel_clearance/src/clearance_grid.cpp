@@ -747,6 +747,23 @@ void ClearanceGrid::classify(
       }
     }
 
+    // Drop sparse sub-floor specular mirror reflections beneath a real standing-height floor
+    // (preserving genuine sunken tunnels viewed from a highland where gap >= h_req_low_gap).
+    while (pose_initialized_ && clusters_buf_.size() >= 2) {
+      const auto & c0 = clusters_buf_[0];
+      const auto & c1 = clusters_buf_[1];
+      const bool sub_floor_ghost =
+        (c0.max_z < base_z_ - 0.06) &&
+        (c0.total_points <= 3U || c0.total_points < c1.total_points) &&
+        (c1.min_z >= base_z_ - 0.05 && c1.max_z <= base_z_ + 0.06) &&
+        ((c1.max_z - c1.min_z) <= 0.08) &&
+        ((c1.min_z - c0.max_z) < h_req_low_gap);
+      if (!sub_floor_ghost) {
+        break;
+      }
+      clusters_buf_.erase(clusters_buf_.begin());
+    }
+
     const auto & ground_cluster = clusters_buf_.front();
     if (static_cast<int>(ground_cluster.total_points) < params_.min_ground_points) {
       return;
@@ -985,7 +1002,11 @@ void ClearanceGrid::classify(
       if (signed_dz > allowed_step) {
         if (nb_is_live) {
           live_sharp_step_neighbors++;
-          if (signed_dz > 1.5 * allowed_step) {
+          const bool sparse_sub_floor_ghost =
+            pose_initialized_ &&
+            (nb_z < base_z_ - params_.max_step_height) &&
+            (nb->cluster0_points <= 2U);
+          if (signed_dz > 1.5 * allowed_step && !sparse_sub_floor_ghost) {
             live_extreme_step_detected = true;
           }
         } else {
@@ -2462,7 +2483,7 @@ void ClearanceGrid::classify(
       }
       int eff_min_confirm = min_confirm;
       if (col->fast_prior_dynamic) {
-        eff_min_confirm = 1;
+        eff_min_confirm = std::min(min_confirm, std::max(1, params_.prior_open_floor_fast_confirm_frames));
       } else if (
         params_.min_tall_obstacle_confirm_frames > 0 &&
         col->cluster0_thick && col->cluster0_height_span >= 0.22 &&

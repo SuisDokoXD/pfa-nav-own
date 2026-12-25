@@ -21,6 +21,7 @@ import os
 import shutil
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -196,10 +197,46 @@ def load_pcd_xyz(pcd_path: Path, pose6=None) -> np.ndarray:
     return xyz
 
 
-def estimate_pcd_floor_z(xyz: np.ndarray) -> float:
-    """Estimate ground plane Z from lower points using a 2 cm histogram peak."""
+def estimate_pcd_floor_z(
+    xyz: np.ndarray,
+    base_arr=None,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+    res: float = 0.05,
+) -> float:
+    """Estimate ground plane Z from a 2 cm histogram lowest prominent peak.
+
+    When ``base_arr`` is provided, computes per-cell minimum Z over 2D-free cells
+    (``base_arr >= 230``) so walls, ceilings, and clutter do not bias the peak.
+    """
     if xyz.size == 0:
         return 0.0
+    if base_arr is not None and res > 1e-9 and base_arr.ndim == 2:
+        h, w = base_arr.shape
+        ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
+        gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
+        iy = (h - 1) - gy
+        in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+        if np.any(in_bounds):
+            ix_b = ix[in_bounds]
+            iy_b = iy[in_bounds]
+            zs_b = xyz[in_bounds, 2]
+            free_hit = base_arr[iy_b, ix_b] >= 230
+            if int(np.count_nonzero(free_hit)) >= 50:
+                cell_min = np.full((h, w), np.inf, dtype=np.float32)
+                np.minimum.at(cell_min, (iy_b[free_hit], ix_b[free_hit]), zs_b[free_hit])
+                cvals = cell_min[np.isfinite(cell_min)]
+                band = cvals[(cvals >= -0.55) & (cvals <= 0.55)]
+                if band.size >= 50:
+                    bins = np.arange(-0.55, 0.57, 0.02, dtype=np.float32)
+                    hist, edges = np.histogram(band, bins=bins)
+                    max_h = int(hist.max())
+                    if max_h >= 10:
+                        prom_thresh = max(10, int(0.55 * max_h))
+                        peak_indices = np.where(hist >= prom_thresh)[0]
+                        peak_idx = int(peak_indices[0])
+                        return float(0.5 * (edges[peak_idx] + edges[peak_idx + 1]))
+
     zs = xyz[:, 2]
     band = zs[(zs >= -0.6) & (zs <= 0.4)]
     if band.size >= 200:
@@ -211,6 +248,277 @@ def estimate_pcd_floor_z(xyz: np.ndarray) -> float:
     return float(np.percentile(zs, 5))
 
 
+def _binary_dilate(mask: np.ndarray, iters: int = 1) -> np.ndarray:
+    """8-connected binary dilation using pure numpy."""
+    out = np.asarray(mask, dtype=bool).copy()
+    for _ in range(max(0, int(iters))):
+        p = np.pad(out, 1, mode="constant", constant_values=False)
+        out = (
+            p[:-2, :-2] | p[:-2, 1:-1] | p[:-2, 2:]
+            | p[1:-1, :-2] | p[1:-1, 1:-1] | p[1:-1, 2:]
+            | p[2:, :-2] | p[2:, 1:-1] | p[2:, 2:]
+        )
+    return out
+
+
+def _binary_erode(mask: np.ndarray, iters: int = 1) -> np.ndarray:
+    """8-connected binary erosion using pure numpy."""
+    out = np.asarray(mask, dtype=bool).copy()
+    for _ in range(max(0, int(iters))):
+        p = np.pad(out, 1, mode="constant", constant_values=True)
+        out = (
+            p[:-2, :-2] & p[:-2, 1:-1] & p[:-2, 2:]
+            & p[1:-1, :-2] & p[1:-1, 1:-1] & p[1:-1, 2:]
+            & p[2:, :-2] & p[2:, 1:-1] & p[2:, 2:]
+        )
+    return out
+
+
+def _connected_components_8(mask: np.ndarray):
+    """Return list of (ys, xs) numpy index arrays for 8-connected True components."""
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=bool)
+    comps = []
+    for sy, sx in zip(*np.where(mask)):
+        sy_i, sx_i = int(sy), int(sx)
+        if visited[sy_i, sx_i]:
+            continue
+        q = deque([(sy_i, sx_i)])
+        visited[sy_i, sx_i] = True
+        ys, xs = [], []
+        while q:
+            cy, cx = q.popleft()
+            ys.append(cy)
+            xs.append(cx)
+            y0, y1 = max(0, cy - 1), min(h, cy + 2)
+            x0, x1 = max(0, cx - 1), min(w, cx + 2)
+            for ny in range(y0, y1):
+                for nx in range(x0, x1):
+                    if mask[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        q.append((ny, nx))
+        comps.append((np.asarray(ys, dtype=np.int32), np.asarray(xs, dtype=np.int32)))
+    return comps
+
+
+def auto_generate_tunnel_mask(
+    xyz: np.ndarray,
+    base_arr: np.ndarray,
+    origin_x: float,
+    origin_y: float,
+    res: float,
+    floor_z=None,
+    z_wall_min: float = 0.08,
+    z_wall_max: float = 0.19,
+    z_beam_max: float = 0.44,
+    min_area_m2: float = 0.08,
+    max_area_m2: float = 3.50,
+    min_bilateral_ratio: float = 0.68,
+    min_beam_dense_ratio: float = 0.42,
+    min_mean_beam_pts: float = 1.45,
+    min_minor_span_m: float = 0.25,
+    min_portal_free_ratio: float = 0.65,
+    min_interior_free_ratio: float = 0.70,
+    dilate_cells: int = 0,
+):
+    """Automatically detect hollow low-beam tunnels from 3D PCD + 2D occupancy map.
+
+    Returns ``(mask_bool, stats_dict)`` where ``mask_bool`` is (H, W) bool aligned with
+    ``base_arr``. Only keeps 2D-free hollow passages with dense overhead low-beam points,
+    bilateral flanking walls, and open 2D-free portals on both ends.
+    """
+    h, w = base_arr.shape
+    out_mask = np.zeros((h, w), dtype=bool)
+    if xyz.size == 0 or res <= 1e-9 or h == 0 or w == 0:
+        return out_mask, {
+            "floor_z": 0.0 if floor_z is None else float(floor_z),
+            "num_tunnels": 0,
+            "num_cells": 0,
+            "candidates_checked": 0,
+            "tunnels": [],
+        }
+
+    if floor_z is None:
+        floor_z = estimate_pcd_floor_z(
+            xyz, base_arr=base_arr, origin_x=origin_x, origin_y=origin_y, res=res
+        )
+    else:
+        floor_z = float(floor_z)
+
+    ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
+    gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
+    iy = (h - 1) - gy
+    in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    if not np.any(in_bounds):
+        return out_mask, {
+            "floor_z": floor_z,
+            "num_tunnels": 0,
+            "num_cells": 0,
+            "candidates_checked": 0,
+            "tunnels": [],
+        }
+
+    ix = ix[in_bounds]
+    iy = iy[in_bounds]
+    z_rel = xyz[in_bounds, 2] - np.float32(floor_z)
+
+    wall_counts = np.zeros((h, w), dtype=np.int32)
+    beam_counts = np.zeros((h, w), dtype=np.int32)
+    is_wall = (z_rel >= np.float32(z_wall_min)) & (z_rel <= np.float32(z_wall_max))
+    is_beam = (z_rel > np.float32(z_wall_max)) & (z_rel <= np.float32(z_beam_max))
+    if np.any(is_wall):
+        np.add.at(wall_counts, (iy[is_wall], ix[is_wall]), 1)
+    if np.any(is_beam):
+        np.add.at(beam_counts, (iy[is_beam], ix[is_beam]), 1)
+
+    free_mask = base_arr >= 230
+    non_wall_free = free_mask & (wall_counts < 2)
+    wall_mask = (wall_counts >= 2) | (base_arr < 100)
+
+    # Close 1-cell beam dropout gaps strictly within 2D-free non-wall cells.
+    beam_free = non_wall_free & (beam_counts >= 1)
+    cand = _binary_erode(_binary_dilate(beam_free, 1), 1) & non_wall_free
+
+    comps = _connected_components_8(cand)
+    wy_all, wx_all = np.where(wall_mask)
+    wall_pts = (
+        np.column_stack([wx_all * res, (h - 1 - wy_all) * res])
+        if wy_all.size > 0
+        else np.empty((0, 2), dtype=np.float64)
+    )
+
+    kept_tunnels = []
+    candidates_checked = 0
+    for ys, xs in sorted(comps, key=lambda c: -int(c[0].size)):
+        n = int(ys.size)
+        area_m2 = float(n * res * res)
+        if area_m2 < min_area_m2 or area_m2 > max_area_m2:
+            continue
+        candidates_checked += 1
+
+        bs2 = float(np.mean(beam_counts[ys, xs] >= 2))
+        mb = float(np.mean(beam_counts[ys, xs]))
+        if bs2 < min_beam_dense_ratio or mb < min_mean_beam_pts:
+            continue
+
+        pts = np.column_stack([xs * res, (h - 1 - ys) * res]).astype(np.float64)
+        ctr = pts.mean(axis=0)
+        d = pts - ctr
+        cov = (d.T @ d) / max(1, n)
+        _, evecs = np.linalg.eigh(cov)
+        u_vec = evecs[:, 1]
+        v_vec = evecs[:, 0]
+        pu = d @ u_vec
+        pv = d @ v_vec
+        maj_span = float(pu.max() - pu.min() + res)
+        min_span = float(pv.max() - pv.min() + res)
+        if min_span < min_minor_span_m:
+            continue
+
+        best_score = -1.0
+        best_bilat = 0.0
+        best_portal = 0.0
+        best_int_free = 0.0
+        if wall_pts.shape[0] > 0:
+            wd = wall_pts - ctr
+            for axis_vec, perp_vec, p_ax, p_perp in (
+                (u_vec, v_vec, pu, pv),
+                (v_vec, u_vec, pv, pu),
+            ):
+                w_ax = wd @ axis_vec
+                w_perp = wd @ perp_vec
+                ax_lo, ax_hi = float(p_ax.min()), float(p_ax.max())
+                perp_lo, perp_hi = float(p_perp.min()), float(p_perp.max())
+
+                n_s = max(3, int(np.ceil((perp_hi - perp_lo + res) / 0.10)))
+                edges_p = np.linspace(perp_lo - 0.5 * res, perp_hi + 0.5 * res, n_s + 1)
+                both = 0
+                for si in range(n_s):
+                    in_s = (w_perp >= edges_p[si]) & (w_perp <= edges_p[si + 1])
+                    if not np.any(in_s):
+                        continue
+                    wa = w_ax[in_s]
+                    if (
+                        np.any((wa >= ax_hi - 0.05) & (wa <= ax_hi + 0.35))
+                        and np.any((wa <= ax_lo + 0.05) & (wa >= ax_lo - 0.35))
+                    ):
+                        both += 1
+                bilat = both / float(n_s)
+
+                s_ax = np.linspace(
+                    ax_lo + 0.05, ax_hi - 0.05, max(3, int(round((ax_hi - ax_lo) / res)))
+                )
+                s_d = np.arange(0.12, 0.52, res)
+                side_fracs = []
+                for sign in (-1.0, 1.0):
+                    p_base = perp_hi if sign > 0 else perp_lo
+                    sf = 0
+                    st = 0
+                    for da in s_ax:
+                        for dd in s_d:
+                            pt = ctr + da * axis_vec + (p_base + sign * dd) * perp_vec
+                            cx_i = int(round(pt[0] / res))
+                            cy_i = (h - 1) - int(round(pt[1] / res))
+                            st += 1
+                            if 0 <= cy_i < h and 0 <= cx_i < w and non_wall_free[cy_i, cx_i]:
+                                sf += 1
+                    side_fracs.append(sf / float(max(1, st)))
+                portal = min(side_fracs)
+
+                s_perp = np.linspace(perp_lo, perp_hi, max(3, int(round((perp_hi - perp_lo) / res))))
+                ifil = 0
+                itot = 0
+                for da in s_ax:
+                    for dp in s_perp:
+                        pt = ctr + da * axis_vec + dp * perp_vec
+                        cx_i = int(round(pt[0] / res))
+                        cy_i = (h - 1) - int(round(pt[1] / res))
+                        itot += 1
+                        if 0 <= cy_i < h and 0 <= cx_i < w and non_wall_free[cy_i, cx_i]:
+                            ifil += 1
+                int_free = ifil / float(max(1, itot))
+
+                score = bilat * portal * int_free
+                if score > best_score:
+                    best_score = score
+                    best_bilat = bilat
+                    best_portal = portal
+                    best_int_free = int_free
+
+        if (
+            best_bilat >= min_bilateral_ratio
+            and best_portal >= min_portal_free_ratio
+            and best_int_free >= min_interior_free_ratio
+        ):
+            comp_mask = np.zeros((h, w), dtype=bool)
+            comp_mask[ys, xs] = True
+            if dilate_cells > 0:
+                comp_mask = _binary_dilate(comp_mask, dilate_cells) & non_wall_free
+            out_mask |= comp_mask
+            kept_tunnels.append({
+                "cells": int(np.count_nonzero(comp_mask)),
+                "raw_cells": n,
+                "area_m2": round(area_m2, 3),
+                "bilateral_ratio": round(best_bilat, 3),
+                "portal_free_ratio": round(best_portal, 3),
+                "interior_free_ratio": round(best_int_free, 3),
+                "beam_dense_ratio": round(bs2, 3),
+                "mean_beam_pts": round(mb, 3),
+                "minor_span_m": round(min_span, 3),
+                "major_span_m": round(maj_span, 3),
+                "bbox_yx": [int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())],
+            })
+
+    stats = {
+        "floor_z": floor_z,
+        "num_tunnels": len(kept_tunnels),
+        "num_cells": int(np.count_nonzero(out_mask)),
+        "candidates_checked": candidates_checked,
+        "tunnels": kept_tunnels,
+    }
+    return out_mask, stats
+
+
 def build_pcd_projection_layers(
     xyz: np.ndarray,
     h: int,
@@ -220,8 +528,8 @@ def build_pcd_projection_layers(
     res: float,
     z_floor: float,
     z_wall_min: float = 0.08,
-    z_wall_max: float = 0.24,
-    z_beam_max: float = 0.48,
+    z_wall_max: float = 0.19,
+    z_beam_max: float = 0.44,
     min_pts: int = 2,
 ):
     """Project 3D XYZ points into (wall_mask, beam_mask) boolean (H, W) overlays."""
@@ -318,7 +626,7 @@ def save_tunnel_mask(
         f.write(f"origin: [{orig[0]}, {orig[1]}, {orig[2]}]\n")
         f.write("negate: 0\n")
         f.write("occupied_thresh: 0.65\n")
-        f.write("free_thresh: 0.25\n")
+        f.write("free_thresh: 0.196\n")
 
     backup_path = None
     changed_pixels = 0
@@ -396,8 +704,8 @@ class TunnelMaskPainterApp:
         self.pcd_load_msg = "未加载PCD"
         self.show_pcd = tk.BooleanVar(value=False)
         self.z_wall_min = tk.DoubleVar(value=0.08)
-        self.z_wall_max = tk.DoubleVar(value=0.24)
-        self.z_beam_max = tk.DoubleVar(value=0.48)
+        self.z_wall_max = tk.DoubleVar(value=0.19)
+        self.z_beam_max = tk.DoubleVar(value=0.44)
 
         self._pan_start = None
         self._rect_start = None
@@ -419,7 +727,9 @@ class TunnelMaskPainterApp:
             xyz = load_pcd_xyz(pcd_path, pose6=self.pcd_pose)
             self.pcd_path = Path(pcd_path).resolve()
             self.pcd_xyz = xyz
-            self.pcd_floor_z = estimate_pcd_floor_z(xyz)
+            self.pcd_floor_z = estimate_pcd_floor_z(
+                xyz, base_arr=self.base_arr, origin_x=self.origin_x, origin_y=self.origin_y, res=self.res
+            )
             self._recompute_pcd_layers(render=False)
             self.show_pcd.set(True)
             self.pcd_load_msg = f"PCD: {self.pcd_path.name} ({xyz.shape[0]}点, 地面z={self.pcd_floor_z:+.2f}m)"
@@ -558,6 +868,7 @@ class TunnelMaskPainterApp:
         ttk.Label(
             pcd_bar, text="蓝=侧墙/柱  青=悬空矮梁(洞口顶)  橙=已涂隧道", foreground="#1b5e7a"
         ).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(pcd_bar, text="自动预生成掩码 [A]", command=self.auto_generate_mask).pack(side=tk.RIGHT, padx=3)
         ttk.Button(pcd_bar, text="加载PCD...", command=self._choose_pcd).pack(side=tk.RIGHT, padx=3)
         self.pcd_info_var = tk.StringVar(value=self.pcd_load_msg)
         ttk.Label(pcd_bar, textvariable=self.pcd_info_var, foreground="#555555").pack(side=tk.RIGHT, padx=6)
@@ -618,6 +929,8 @@ class TunnelMaskPainterApp:
         self.root.bind("g", lambda _e: (self.show_grid.set(not self.show_grid.get()), self._render()))
         self.root.bind("p", lambda _e: self._toggle_pcd())
         self.root.bind("P", lambda _e: self._toggle_pcd())
+        self.root.bind("a", lambda _e: self.auto_generate_mask())
+        self.root.bind("A", lambda _e: self.auto_generate_mask())
         self.root.bind("0", lambda _e: self.reset_view())
         self.root.bind("+", lambda _e: self._zoom_center(1.25))
         self.root.bind("=", lambda _e: self._zoom_center(1.25))
@@ -791,6 +1104,61 @@ class TunnelMaskPainterApp:
             self.mask, self.base_arr = self.undo_stack.pop()
             self._render()
 
+    def auto_generate_mask(self):
+        if self.pcd_xyz.size == 0:
+            self.messagebox.showwarning("未加载PCD", "请先加载参考 3D PCD 点云后再自动预生成隧道掩码。", parent=self.root)
+            return
+        try:
+            z_wmin = float(self.z_wall_min.get())
+            z_wmax = float(self.z_wall_max.get())
+            z_bmax = float(self.z_beam_max.get())
+        except Exception as exc:
+            self.messagebox.showerror("参数错误", f"高度参数无效: {exc}", parent=self.root)
+            return
+        if z_wmax < z_wmin:
+            z_wmax = z_wmin
+        if z_bmax < z_wmax:
+            z_bmax = z_wmax
+
+        mode = "replace"
+        if np.any(self.mask):
+            choice = self.messagebox.askyesnocancel(
+                "已有隧道掩码",
+                "当前已有已涂隧道格：\n"
+                "• 是(Yes)：覆盖替换现有掩码\n"
+                "• 否(No)：与现有掩码合并（保留手涂）\n"
+                "• 取消(Cancel)：放弃本次生成",
+                parent=self.root,
+            )
+            if choice is None:
+                return
+            mode = "replace" if choice else "merge"
+
+        auto_mask, stats = auto_generate_tunnel_mask(
+            self.pcd_xyz,
+            self.base_arr,
+            self.origin_x,
+            self.origin_y,
+            self.res,
+            floor_z=self.pcd_floor_z,
+            z_wall_min=z_wmin,
+            z_wall_max=z_wmax,
+            z_beam_max=z_bmax,
+        )
+        self._push_undo()
+        if mode == "merge":
+            self.mask = self.mask | auto_mask
+        else:
+            self.mask = auto_mask
+        self._render()
+        self.messagebox.showinfo(
+            "自动预生成完成",
+            f"检测到 {stats['num_tunnels']} 个隧道候选区域，新增/生成 {stats['num_cells']} 个格子\n"
+            f"（地面 z={stats['floor_z']:+.2f}m，共检查 {stats['candidates_checked']} 个候选）。\n\n"
+            "请检查橙色区域是否正确，可用画笔微调后按 Ctrl+S 保存。",
+            parent=self.root,
+        )
+
     def clear_all(self):
         if np.any(self.mask):
             self._push_undo()
@@ -957,7 +1325,82 @@ def main():
         default="",
         help="Optional rigid transform 'x,y,z,roll,pitch,yaw' applied to --pcd (auto-read from nav2_params if omitted)",
     )
+    parser.add_argument(
+        "--auto-mask",
+        action="store_true",
+        help="Headless mode: auto-generate tunnel mask from 2D map + 3D PCD and exit without GUI",
+    )
+    parser.add_argument(
+        "--auto-dilate",
+        type=int,
+        default=0,
+        help="Optional wall-safe dilation iterations (in cells) for --auto-mask (default: 0)",
+    )
+    parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="With --auto-mask: merge with existing tunnel mask instead of replacing it",
+    )
+    parser.add_argument(
+        "--clear-base-obstacles",
+        action="store_true",
+        help="With --auto-mask: clear occupied pixels inside generated tunnel mask (changes map_id; default: False)",
+    )
     args = parser.parse_args()
+
+    if args.auto_mask:
+        map_yaml = args.map or args.map_positional
+        if not map_yaml:
+            print("错误: --auto-mask 需要通过 --map 或位置参数指定地图 .yaml", file=sys.stderr)
+            sys.exit(2)
+        map_path = Path(map_yaml).resolve()
+        if not map_path.is_file():
+            print(f"错误: 找不到地图文件: {map_path}", file=sys.stderr)
+            sys.exit(2)
+        mask_path = Path(args.out).resolve() if args.out else default_mask_yaml_path(map_path)
+        pcd_path = Path(args.pcd).resolve() if args.pcd else default_pcd_path(map_path)
+        if pcd_path is None or not pcd_path.is_file():
+            print(f"错误: 找不到对应的 3D PCD 点云文件 (可通过 --pcd 指定): {map_path}", file=sys.stderr)
+            sys.exit(2)
+        pcd_pose = parse_pose6_str(args.pcd_pose) if args.pcd_pose else default_pcd_pose(map_path)
+        base_meta, base_img_path, base_arr = load_map_yaml(map_path)
+        orig = base_meta.get("origin", [0.0, 0.0, 0.0])
+        res = float(base_meta["resolution"])
+        xyz = load_pcd_xyz(pcd_path, pose6=pcd_pose)
+        auto_mask, stats = auto_generate_tunnel_mask(
+            xyz,
+            base_arr,
+            float(orig[0]),
+            float(orig[1]),
+            res,
+            dilate_cells=max(0, int(args.auto_dilate)),
+        )
+        final_mask = auto_mask
+        if args.merge and mask_path.exists():
+            existing = load_existing_mask(mask_path, base_arr.shape)
+            final_mask = existing | auto_mask
+        yaml_out, pgm_out, bak_path, changed = save_tunnel_mask(
+            map_path,
+            base_meta,
+            base_img_path,
+            base_arr,
+            final_mask,
+            mask_path,
+            clear_base_map_obstacles=bool(args.clear_base_obstacles),
+            write_base_map=False,
+        )
+        print(
+            f"[auto-mask] map={map_path.name} pcd={pcd_path.name} floor_z={stats['floor_z']:+.3f}m "
+            f"tunnels={stats['num_tunnels']} cells={stats['num_cells']} "
+            f"final_cells={int(np.count_nonzero(final_mask))} "
+            f"checked={stats['candidates_checked']}"
+        )
+        for idx, t in enumerate(stats["tunnels"], 1):
+            print(f"  tunnel#{idx}: {t}")
+        print(f"[auto-mask] saved: {yaml_out} | {pgm_out}")
+        if bak_path is not None:
+            print(f"[auto-mask] base map cleared {changed} px (backup: {bak_path})")
+        sys.exit(0)
 
     import tkinter as tk
     from tkinter import filedialog

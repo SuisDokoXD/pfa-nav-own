@@ -89,6 +89,8 @@ struct TunnelAssistConfig
   bool trigger_only_on_tunnel_mask = true;
   double lifter_timeout_sec = 4.5;
   double raise_clearance_radius_m = 0.32;
+  bool use_live_3d_raise_clearance = true;
+  double live_3d_raise_clear_confirm_sec = 0.25;
   double mid_traverse_raise_lookahead_m = 0.95;
 
   // Rolling pre-align & approach
@@ -171,6 +173,35 @@ struct WatchdogSafetyAction
 /// Guarantees the robot NEVER raises into a low overhead beam and NEVER resumes chassis spin
 /// inside a tight gap, while safely finishing TOP-raise + spin-restore once clear.
 WatchdogSafetyAction evaluateIdleWatchdogSafety(const WatchdogSafetyInputs & in);
+
+/// Inputs for hybrid mask-vs-live-3D overhead arbitration when deciding whether it is safe to
+/// raise the lifter back to TOP.
+struct RaiseOverheadInputs
+{
+  bool use_live_3d_raise_clearance = true;
+  bool using_static_mask = false;
+  bool has_fresh_live_3d = false;
+  bool lifter_valid = false;
+  int lifter_pos = 0;  // 0=TOP, 1=BOTTOM, 2=MIDDLE
+  bool saw_live_3d_beam = false;
+  bool mask_overhead = false;
+  bool live_3d_overhead = false;
+  double now_sec = 0.0;
+  double clear_confirm_sec = 0.25;
+};
+
+struct RaiseOverheadState
+{
+  bool live_clear_timer_active = false;
+  double live_clear_start_sec = 0.0;
+};
+
+/// Decide whether overhead clearance is still blocked for raising back to TOP.
+/// Overrides an over-painted static mask rim ONLY when live 3D `/low_clearance_map` is fresh,
+/// the chassis is currently lowered, live 3D actually saw a low beam during this crossing, and
+/// live 3D reports overhead clear continuously for `>= clear_confirm_sec`.
+bool evaluateOverheadBlockedForRaise(
+  const RaiseOverheadInputs & in, RaiseOverheadState & state);
 
 /// Mutable lifter-command handshake flags tracked during CORRIDOR_TRAVERSE.
 struct MidTraverseLiftFlags
@@ -459,6 +490,11 @@ private:
     const tunnel_align::Point2D & robot_odom, double cmd_vx_odom, double cmd_vy_odom);
 
   double computeAlignAngleDegLocked(const RobotPoseOdom & pose) const;
+  void updateLive3DBeamSeenLocked(const tunnel_align::Point2D & robot_odom);
+  bool isOverheadBlockedForRaiseLocked(
+    const tunnel_align::Point2D & robot_odom,
+    const LifterSnapshot & lifter,
+    const rclcpp::Time & now_t);
   uint8_t chooseLowerPostureLocked(
     const tunnel_align::Point2D & robot_odom, double heading_rad,
     int * out_medium_low = nullptr, int * out_ultra_low = nullptr) const;
@@ -574,6 +610,8 @@ private:
   bool lifter_commanded_lower_ = false;
   bool lifter_commanded_top_ = false;
   bool entry_saw_beam_ = false;
+  bool saw_live_3d_beam_this_crossing_ = false;
+  RaiseOverheadState raise_overhead_state_;
   rclcpp::Time lifter_cmd_time_{0, 0, RCL_ROS_TIME};
   bool tried_middle_this_traverse_ = false;
   bool middle_stalled_this_traverse_ = false;

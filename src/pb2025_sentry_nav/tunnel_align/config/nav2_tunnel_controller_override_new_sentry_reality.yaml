@@ -84,6 +84,8 @@ controller_server:
         trigger_only_on_tunnel_mask: true
         lifter_timeout_sec: 4.5
         raise_clearance_radius_m: 0.26
+        use_live_3d_raise_clearance: true
+        live_3d_raise_clear_confirm_sec: 0.25
         mid_traverse_raise_lookahead_m: 0.95
         # Rolling pre-align & doorway approach (conservative real-robot tuning until worn wheels replaced)
         rolling_pre_align: false

@@ -141,6 +141,16 @@ public:
   bool hasLowClearanceAroundRobot(
     const tunnel_align::Point2D & robot_odom, double radius_m) const;
 
+  /// Live 3D `/low_clearance_map`-only queries (bypass static tunnel mask even when loaded).
+  bool hasLiveLowClearanceAlongAxis(
+    const tunnel_align::Point2D & origin_odom, double heading_rad,
+    double min_dist_m, double max_dist_m, double half_width_m,
+    int min_unique_cells = 1, double max_age_sec = 3.0) const;
+
+  bool hasLiveLowClearanceAroundRobot(
+    const tunnel_align::Point2D & robot_odom, double radius_m,
+    double max_age_sec = 3.0) const;
+
   /// Inspect live 3D voxel_clearance low_clearance_map tiers even when static mask is loaded:
   /// 50..79 = medium-low (>= 0.275 m), >= 80 = ultra-low (< 0.275 m).
   void inspectLiveClearanceTier(
@@ -178,6 +188,8 @@ private:
 
   bool usingStaticTunnelMaskLocked() const;
   bool hasFreshLiveLowClearanceLocked(double max_age_sec) const;
+  bool queryLiveLowClearanceOdomLocked(
+    const tunnel_align::Point2D & pt_odom, int * out_cell_idx = nullptr) const;
   bool queryLowClearanceOdomLocked(
     const tunnel_align::Point2D & pt_odom, int * out_cell_idx = nullptr) const;
 

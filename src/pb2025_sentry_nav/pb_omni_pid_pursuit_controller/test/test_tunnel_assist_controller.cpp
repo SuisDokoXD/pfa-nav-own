@@ -717,4 +717,82 @@ TEST(PostBeamGoalReleaseTest, ReleasesImmediatelyWhenNearOrPastLockedGoalWithout
     true, robot, bag_goal, axis, true, BeamPhase::UNDER_BEAM, false, 0.50));
 }
 
+TEST(Live3DRaiseArbitrationTest, OverridesOverPaintedMaskOnlyWhenLoweredSeenAndDebounced)
+{
+  RaiseOverheadInputs in;
+  in.use_live_3d_raise_clearance = true;
+  in.using_static_mask = true;
+  in.has_fresh_live_3d = true;
+  in.lifter_valid = true;
+  in.lifter_pos = 1;  // BOTTOM
+  in.saw_live_3d_beam = true;
+  in.mask_overhead = true;   // over-painted mask rim (Crossing #11: edge_d=0.22 m < 0.26 m)
+  in.live_3d_overhead = false;  // live 3D sees clear overhead (lc_d=0.34 m > 0.26 m)
+  in.clear_confirm_sec = 0.25;
+
+  RaiseOverheadState st;
+
+  // Crossing #11 reproduction: must wait full 0.25 s continuous live-3D clear before overriding.
+  in.now_sec = 10.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_TRUE(st.live_clear_timer_active);
+  in.now_sec = 10.20;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 10.25;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+
+  // Transient live-3D beam hit resets debounce timer immediately and blocks raise.
+  in.now_sec = 10.30;
+  in.live_3d_overhead = true;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_FALSE(st.live_clear_timer_active);
+  in.live_3d_overhead = false;
+  in.now_sec = 10.35;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 10.55;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 10.60;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+
+  // Safety gate: under-painted static mask (mask=false) MUST stay blocked if live 3D sees beam.
+  in.mask_overhead = false;
+  in.live_3d_overhead = true;
+  in.now_sec = 11.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+
+  // Safety gate: never seen live 3D beam this crossing -> stay conservative on static mask.
+  in.mask_overhead = true;
+  in.live_3d_overhead = false;
+  in.saw_live_3d_beam = false;
+  in.now_sec = 12.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 13.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.saw_live_3d_beam = true;
+
+  // Safety gate: stale live 3D -> fall back to static mask.
+  in.has_fresh_live_3d = false;
+  in.now_sec = 14.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.has_fresh_live_3d = true;
+
+  // Safety gate: at TOP (pos == 0) or invalid lifter -> fall back to static mask.
+  in.lifter_pos = 0;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.lifter_pos = 1;
+  in.lifter_valid = false;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.lifter_valid = true;
+
+  // Feature disabled or unmasked passthrough -> returns mask_overhead unchanged.
+  in.use_live_3d_raise_clearance = false;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.use_live_3d_raise_clearance = true;
+  in.using_static_mask = false;
+  in.mask_overhead = false;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+  in.mask_overhead = true;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

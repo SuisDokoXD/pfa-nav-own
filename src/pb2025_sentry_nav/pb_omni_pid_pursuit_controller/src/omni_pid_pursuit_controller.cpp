@@ -794,7 +794,8 @@ bool OmniPidPursuitController::isCollisionDetected(const nav_msgs::msg::Path & p
     const auto & pose = pose_stamped.pose;
     unsigned int mx, my;
     if (costmap->worldToMap(pose.position.x, pose.position.y, mx, my)) {
-      if (costmap->getCost(mx, my) >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+      const unsigned char c = costmap->getCost(mx, my);
+      if (c != nav2_costmap_2d::NO_INFORMATION && c >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
         return true;
       }
     } else {

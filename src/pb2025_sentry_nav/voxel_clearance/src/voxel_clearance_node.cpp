@@ -351,6 +351,9 @@ private:
       "allow_floorless_header_guess", params_.allow_floorless_header_guess);
     params_.prior_open_floor_fast_dynamic = declare_parameter<bool>(
       "prior_open_floor_fast_dynamic", params_.prior_open_floor_fast_dynamic);
+    params_.prior_open_floor_fast_confirm_frames = std::max(
+      1, static_cast<int>(declare_parameter<int>(
+        "prior_open_floor_fast_confirm_frames", params_.prior_open_floor_fast_confirm_frames)));
 
     prior_map_topic_ = declare_parameter<std::string>("prior_map_topic", "");
     prior_open_floor_margin_m_ =
@@ -518,6 +521,8 @@ private:
         log_classify_stats_ = p.as_bool();
       } else if (name == "prior_open_floor_fast_dynamic") {
         params_.prior_open_floor_fast_dynamic = p.as_bool();
+      } else if (name == "prior_open_floor_fast_confirm_frames") {
+        params_.prior_open_floor_fast_confirm_frames = std::max(1, static_cast<int>(p.as_int()));
       } else if (name == "enable_dynamic_prediction") {
         enable_dynamic_prediction_ = p.as_bool();
         if (!enable_dynamic_prediction_) {

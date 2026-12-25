@@ -466,5 +466,47 @@ TEST(LocalizationSmootherTest, HuberWheelFactorResistsWheelSpinoutAgainstWall)
   EXPECT_NEAR(r.T_map_body_opt.translation().x(), 0.82, 0.03);
 }
 
+TEST(LocalizationSmootherTest, FloorCeilingDominatedLambdaMaxDoesNotFalselyFlagStrongXYWallAsDegenerate)
+{
+  SmootherParams params;
+  params.degenerate_trans_eig_ratio = 0.04;
+
+  // Real-log Hessians from 2026-12-25 runs where dense floor+ceiling inflate Z eigenvalue.
+  {
+    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+    H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+    H.bottomRightCorner<3, 3>() = Eigen::Vector3d(3214.0, 15000.0, 224290.0).asDiagonal();
+
+    int degen_cnt = -1;
+    const auto H_spd =
+      LocalizationSmoother::shapeInformationMatrix(H, params, nullptr, nullptr, &degen_cnt);
+    EXPECT_EQ(degen_cnt, 0);
+    EXPECT_NEAR(H_spd(3, 3), params.info_scale * 3214.0, 1e-3);
+  }
+  {
+    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+    H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+    H.bottomRightCorner<3, 3>() = Eigen::Vector3d(7735.0, 30000.0, 482159.0).asDiagonal();
+
+    int degen_cnt = -1;
+    const auto H_spd =
+      LocalizationSmoother::shapeInformationMatrix(H, params, nullptr, nullptr, &degen_cnt);
+    EXPECT_EQ(degen_cnt, 0);
+    EXPECT_NEAR(H_spd(3, 3), params.info_scale * 7735.0, 1e-3);
+  }
+  // Genuinely weak tunnel axis must still be flagged as degenerate.
+  {
+    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+    H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+    H.bottomRightCorner<3, 3>() = Eigen::Vector3d(500.0, 30000.0, 482159.0).asDiagonal();
+
+    int degen_cnt = -1;
+    const auto H_spd =
+      LocalizationSmoother::shapeInformationMatrix(H, params, nullptr, nullptr, &degen_cnt);
+    EXPECT_EQ(degen_cnt, 1);
+    EXPECT_NEAR(H_spd(3, 3), params.degenerate_trans_info, 1e-4);
+  }
+}
+
 }  // namespace
 }  // namespace small_gicp_relocalization

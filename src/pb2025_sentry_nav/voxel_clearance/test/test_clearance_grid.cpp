@@ -2932,3 +2932,118 @@ TEST(ClearanceGridTest, PriorOpenFloorUnmappedStaticTunnelWithLiveWallConfirmsWh
     EXPECT_EQ(grid.queryCell(3.75, y), CellClass::HARD_OBSTACLE);
   }
 }
+
+TEST(ClearanceGridTest, SubFloorMirrorReflectionDoesNotCorruptFlatFloorOrNeighbors)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.max_step_height = 0.10;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 1;
+  p.min_low_clearance_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  // (a) Same-column sub-floor mirror ghost at -0.14 m under flat floor 0.0 m stays FREE.
+  // (b) Isolated 1-point sub-floor ghost at -0.18 m does NOT turn 8 surrounding floor cells red.
+  {
+    ClearanceGrid grid(p);
+    grid.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.0, 2.5, -1.0, 1.0, 0.0, 0.05);
+    // (a) Sub-floor ghost under valid floor cell (1.55, 0.05) (2 pts < floor pts in same cell)
+    pts.push_back({1.55, 0.05, -0.14});
+    pts.push_back({1.55, 0.05, -0.14});
+    // (b) Isolated 1-point sub-floor ghost cell at (2.05, 0.05) (no floor point in that cell)
+    std::vector<Point3D> filtered;
+    for (const auto & pt : pts) {
+      if (std::abs(pt.x - 2.05) < 0.05 && std::abs(pt.y - 0.05) < 0.05) {
+        continue;
+      }
+      filtered.push_back(pt);
+    }
+    filtered.push_back({2.05, 0.05, -0.18});
+
+    grid.insertPoints(filtered, 1.0);
+    grid.classify(1.0);
+
+    EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::FREE);
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        EXPECT_EQ(grid.queryCell(2.05 + 0.10 * dx, 0.05 + 0.10 * dy), CellClass::FREE);
+      }
+    }
+  }
+
+  // (c) Genuine sunken tunnel (floor = 0.0, beam = +0.24, robot on +0.22 m highland -> gap = 0.24 >= h_req_low)
+  //     MUST NOT be pruned and still classifies as LOW_CLEARANCE (not FREE).
+  {
+    ClearanceGrid grid(p);
+    grid.updateRobotPose(0.0, 0.0, 0.22, 0.2434);
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.2, 2.4, -0.6, 0.6, 0.0, 0.05);
+    for (double x = 1.65; x <= 1.96; x += 0.10) {
+      for (double y = -0.25; y <= 0.26; y += 0.10) {
+        for (int k = 0; k < 4; ++k) {
+          pts.push_back({x, y, 0.24 + 0.01 * k});
+        }
+      }
+    }
+    grid.insertPoints(pts, 1.0);
+    grid.classify(1.0);
+    EXPECT_EQ(grid.queryCell(1.75, 0.05), CellClass::LOW_CLEARANCE);
+  }
+}
+
+TEST(ClearanceGridTest, PriorOpenFloorFastConfirmFramesConfigurable)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.min_obstacle_confirm_frames = 5;
+  p.min_tall_obstacle_confirm_frames = 3;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.04;
+  p.despeckle_isolated_obstacles = false;
+  p.prior_open_floor_fast_dynamic = true;
+  p.prior_open_floor_fast_confirm_frames = 2;
+
+  auto is_open_floor = [](double x, double y) {
+    return x >= 1.5 && x <= 2.6 && y >= -0.6 && y <= 0.6;
+  };
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+
+  auto pushFrame = [&](double t) {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 1.2, 3.0, -1.5, 1.5, 0.0, 0.05);
+    for (int yi = -1; yi <= 1; ++yi) {
+      for (int j = 0; j < 5; ++j) {
+        pts.push_back({2.05, 0.05 + 0.10 * yi, 0.05 + 0.07 * j});
+      }
+    }
+    grid.insertPoints(pts, t);
+    grid.classify(t, nullptr, false, is_open_floor);
+  };
+
+  // Frame 1: held back by prior_open_floor_fast_confirm_frames = 2
+  pushFrame(1.0);
+  EXPECT_NE(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+
+  // Frame 2: confirmed cleanly (earlier than min_tall_obstacle_confirm_frames = 3)
+  pushFrame(1.1);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+}

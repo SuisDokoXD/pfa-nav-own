@@ -9,6 +9,7 @@ set -Eeuo pipefail
 # 用法：
 #   ./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh
 #   WORLD=game ./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh
+#   ./match_ops/02_between_match_edit_map/2_paint_map_and_tunnels.sh --auto-mask [--auto-dilate 1] [--merge]
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PAINTER="$REPO_ROOT/tools/map/paint_tunnel_mask.py"

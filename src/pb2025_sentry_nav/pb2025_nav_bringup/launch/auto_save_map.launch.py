@@ -141,7 +141,7 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "free_thresh",
-                default_value="0.25",
+                default_value="0.196",
                 description="Free threshold passed to nav2 map_saver.",
             ),
             DeclareLaunchArgument(

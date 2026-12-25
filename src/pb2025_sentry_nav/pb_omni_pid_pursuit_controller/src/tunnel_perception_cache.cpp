@@ -552,6 +552,31 @@ bool TunnelPerceptionCache::hasActiveLowClearanceSource(double max_age_sec) cons
   return usingStaticTunnelMaskLocked() || hasFreshLiveLowClearanceLocked(max_age_sec);
 }
 
+bool TunnelPerceptionCache::queryLiveLowClearanceOdomLocked(
+  const Point2D & pt_odom, int * out_cell_idx) const
+{
+  if (!has_low_clearance_map_ || latest_low_clearance_map_.info.resolution <= 0.0f) {
+    return false;
+  }
+  const auto & info = latest_low_clearance_map_.info;
+  const int gx = static_cast<int>(std::floor(
+    (pt_odom.x - info.origin.position.x) / static_cast<double>(info.resolution)));
+  const int gy = static_cast<int>(std::floor(
+    (pt_odom.y - info.origin.position.y) / static_cast<double>(info.resolution)));
+  if (gx < 0 || gy < 0 ||
+      gx >= static_cast<int>(info.width) || gy >= static_cast<int>(info.height))
+  {
+    return false;
+  }
+  const size_t idx =
+    static_cast<size_t>(gy) * static_cast<size_t>(info.width) + static_cast<size_t>(gx);
+  if (out_cell_idx) {
+    *out_cell_idx = static_cast<int>(idx);
+  }
+  return idx < latest_low_clearance_map_.data.size() &&
+         latest_low_clearance_map_.data[idx] >= 50;
+}
+
 bool TunnelPerceptionCache::queryLowClearanceOdomLocked(
   const Point2D & pt_odom, int * out_cell_idx) const
 {
@@ -578,26 +603,7 @@ bool TunnelPerceptionCache::queryLowClearanceOdomLocked(
     return idx < latest_tunnel_mask_.data.size() && latest_tunnel_mask_.data[idx] >= 50;
   }
 
-  if (!has_low_clearance_map_ || latest_low_clearance_map_.info.resolution <= 0.0f) {
-    return false;
-  }
-  const auto & info = latest_low_clearance_map_.info;
-  const int gx = static_cast<int>(std::floor(
-    (pt_odom.x - info.origin.position.x) / static_cast<double>(info.resolution)));
-  const int gy = static_cast<int>(std::floor(
-    (pt_odom.y - info.origin.position.y) / static_cast<double>(info.resolution)));
-  if (gx < 0 || gy < 0 ||
-      gx >= static_cast<int>(info.width) || gy >= static_cast<int>(info.height))
-  {
-    return false;
-  }
-  const size_t idx =
-    static_cast<size_t>(gy) * static_cast<size_t>(info.width) + static_cast<size_t>(gx);
-  if (out_cell_idx) {
-    *out_cell_idx = static_cast<int>(idx);
-  }
-  return idx < latest_low_clearance_map_.data.size() &&
-         latest_low_clearance_map_.data[idx] >= 50;
+  return queryLiveLowClearanceOdomLocked(pt_odom, out_cell_idx);
 }
 
 bool TunnelPerceptionCache::queryLowClearanceOdom(
@@ -665,6 +671,65 @@ bool TunnelPerceptionCache::hasLowClearanceAroundRobot(
         continue;
       }
       if (queryLowClearanceOdomLocked({robot_odom.x + dx, robot_odom.y + dy})) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool TunnelPerceptionCache::hasLiveLowClearanceAlongAxis(
+  const Point2D & origin_odom, double heading_rad,
+  double min_dist_m, double max_dist_m, double half_width_m,
+  int min_unique_cells, double max_age_sec) const
+{
+  std::lock_guard<std::mutex> lk(data_mtx_);
+  if (!hasFreshLiveLowClearanceLocked(max_age_sec)) {
+    return false;
+  }
+  const double res = static_cast<double>(latest_low_clearance_map_.info.resolution);
+  if (res <= 1e-6) {
+    return false;
+  }
+  const double c = std::cos(heading_rad);
+  const double s = std::sin(heading_rad);
+  const double nx = -s;
+  const double ny = c;
+  const double step = std::max(0.04, std::min(0.08, res));
+  std::vector<int> hit_cells;
+  for (double d = min_dist_m; d <= max_dist_m + 1e-6; d += step) {
+    for (double l = -half_width_m; l <= half_width_m + 1e-6; l += step) {
+      const Point2D p{origin_odom.x + d * c + l * nx, origin_odom.y + d * s + l * ny};
+      int idx = -1;
+      if (queryLiveLowClearanceOdomLocked(p, &idx) && idx >= 0) {
+        if (std::find(hit_cells.begin(), hit_cells.end(), idx) == hit_cells.end()) {
+          hit_cells.push_back(idx);
+          if (static_cast<int>(hit_cells.size()) >= std::max(1, min_unique_cells)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool TunnelPerceptionCache::hasLiveLowClearanceAroundRobot(
+  const Point2D & robot_odom, double radius_m, double max_age_sec) const
+{
+  std::lock_guard<std::mutex> lk(data_mtx_);
+  if (!hasFreshLiveLowClearanceLocked(max_age_sec)) {
+    return false;
+  }
+  const double res = static_cast<double>(latest_low_clearance_map_.info.resolution);
+  const double step = std::max(0.04, (res > 1e-6) ? std::min(0.08, res) : 0.08);
+  const double r2 = radius_m * radius_m;
+  for (double dy = -radius_m; dy <= radius_m + 1e-6; dy += step) {
+    for (double dx = -radius_m; dx <= radius_m + 1e-6; dx += step) {
+      if (dx * dx + dy * dy > r2) {
+        continue;
+      }
+      if (queryLiveLowClearanceOdomLocked({robot_odom.x + dx, robot_odom.y + dy})) {
         return true;
       }
     }

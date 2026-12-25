@@ -178,7 +178,7 @@ call_save_map() {
   mkdir -p "$WORK_DIR"
   log "Saving grid map via $service -> ${MAP_BASE}.pgm/.yaml"
   timeout "$SAVE_TIMEOUT" ros2 service call "$service" nav2_msgs/srv/SaveMap \
-    "{map_topic: '$map_topic', map_url: '$MAP_BASE', image_format: 'pgm', map_mode: 'trinary', free_thresh: 0.25, occupied_thresh: 0.65}"
+    "{map_topic: '$map_topic', map_url: '$MAP_BASE', image_format: 'pgm', map_mode: 'trinary', free_thresh: 0.196, occupied_thresh: 0.65}"
 }
 
 call_save_isam2_pcd() {

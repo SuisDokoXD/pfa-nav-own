@@ -146,7 +146,9 @@ image_name = sys.argv[2]
 
 lines = yaml_path.read_text(encoding="utf-8").splitlines(keepends=True)
 pattern = re.compile(r"^(\s*)image\s*:")
+free_thresh_pattern = re.compile(r"^(\s*)free_thresh\s*:\s*([0-9.eE+-]+)")
 updated = False
+clamped_free_thresh = None
 
 for i, line in enumerate(lines):
     match = pattern.match(line)
@@ -154,7 +156,17 @@ for i, line in enumerate(lines):
         newline = "\n" if line.endswith("\n") else ""
         lines[i] = f"{match.group(1)}image: {image_name}{newline}"
         updated = True
-        break
+        continue
+    ft_match = free_thresh_pattern.match(line)
+    if ft_match:
+        try:
+            old_ft = float(ft_match.group(2))
+        except ValueError:
+            old_ft = None
+        if old_ft is not None and old_ft > 0.196:
+            newline = "\n" if line.endswith("\n") else ""
+            lines[i] = f"{ft_match.group(1)}free_thresh: 0.196{newline}"
+            clamped_free_thresh = old_ft
 
 if not updated:
     if lines and not lines[-1].endswith("\n"):
@@ -162,6 +174,8 @@ if not updated:
     lines.append(f"image: {image_name}\n")
 
 yaml_path.write_text("".join(lines), encoding="utf-8")
+if clamped_free_thresh is not None:
+    print(f"[prepare_reality_map] Normalized free_thresh: {clamped_free_thresh:g} -> 0.196 in {yaml_path}")
 PY
 
     log "Updated YAML image field: $yaml_file -> $image_file"

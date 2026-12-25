@@ -137,6 +137,10 @@ struct ClearanceParams
   // confirm >= 3-cell thick tall vehicle bodies in 1 frame and prune elevated residuals on the first
   // clean-floor scan after departure. Disabled unless callback is supplied.
   bool prior_open_floor_fast_dynamic = false;
+  // Minimum distinct scans required to confirm `fast_prior_dynamic` multi-cell bodies inside
+  // eroded prior open floor (default 1 preserves sim/legacy tests; set 2 on real robot to stop
+  // 1-frame glass multipath bursts from bypassing temporal confirmation).
+  int prior_open_floor_fast_confirm_frames = 1;
 };
 
 struct ClassifyStats

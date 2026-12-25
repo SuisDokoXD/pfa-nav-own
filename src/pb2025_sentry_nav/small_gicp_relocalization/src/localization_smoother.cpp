@@ -480,7 +480,13 @@ Eigen::Matrix<double, 6, 6> LocalizationSmoother::shapeInformationMatrix(
 
     if (w_trans >= 0.5) {
       const bool abs_degen = raw < params.degenerate_trans_eig_thresh;
+      // Only allow ratio-based degeneracy when the axis's scaled information falls below the
+      // well-constrained floor (`min_trans_info`), so dense indoor floor+ceiling Z eigenvalues
+      // (lambda_max_t ~ 2e5..5e5) never falsely crush healthy XY wall constraints (raw >= 2000).
+      const bool well_constrained_abs =
+        (params.info_scale > 0.0) && (params.info_scale * raw >= params.min_trans_info);
       const bool rel_degen =
+        !well_constrained_abs &&
         (lambda_max_t > 1e-9) && (raw < params.degenerate_trans_eig_ratio * lambda_max_t);
       if (abs_degen || rel_degen) {
         evals(i) = params.degenerate_trans_info;
