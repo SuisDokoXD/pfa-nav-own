@@ -12,6 +12,7 @@ extern double time_lag_IMU_wtr_lidar, move_start_time,
 
 extern double timediff_imu_wrt_lidar;
 extern bool timediff_set_flg;
+extern bool flg_reset;
 extern V3D gravity_lio;
 extern mutex mtx_buffer;
 extern condition_variable sig_buffer;

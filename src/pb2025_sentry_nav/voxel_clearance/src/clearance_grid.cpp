@@ -678,7 +678,7 @@ void ClearanceGrid::classify(
           const double age = now_sec - cur.last_stamp;
           const bool single_scan_hit =
             (cur.count == 1U) ||
-            (cur.count == 2U && (cur.last_stamp - cur.first_stamp) < 0.05);
+            (cur.count == 2U && (cur.last_stamp - cur.first_stamp) < 0.075);
           if (single_scan_hit && !has_prev && !has_next && age > params_.single_hit_decay_time) {
             continue;
           }
@@ -1079,7 +1079,7 @@ void ClearanceGrid::classify(
     // sitting >= 0.18 m above base_z_, while NEVER turning wide flat highland/midfield terraces
     // behind tunnel walls or continuous uphill ramps into false step obstacles!
     const bool above_lowered_lidar =
-      lidar_z_offset_ > 0.0 && lidar_z_offset_ < 0.26 &&
+      lidar_z_offset_ > 0.0 && lidar_z_offset_ < (params_.lidar_z_offset_high - 0.03) &&
       col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.005;
     const bool same_elev_ground_mem =
       col->has_ground_memory &&
@@ -1391,8 +1391,8 @@ void ClearanceGrid::classify(
         (dis_robot >= 0.40 &&
          col->cluster0_min_z >= base_z_ + lidar_z_offset_ - 0.025 &&
          col->cluster0_min_z >= lowered_z_ray_min + 0.030);
-      if (lidar_z_offset_ > 0.0 && lidar_z_offset_ < 0.26 && dis_robot <= 2.5 &&
-          clear_of_lower_fov && !hasOccludingWallAlongRay() &&
+      if (lidar_z_offset_ > 0.0 && lidar_z_offset_ < (params_.lidar_z_offset_high - 0.03) &&
+          dis_robot <= 2.5 && clear_of_lower_fov && !hasOccludingWallAlongRay() &&
           (col->cluster0_min_z - base_z_) >= h_req_low_eff)
       {
         bool connected_to_ramp_ground = false;
@@ -2429,7 +2429,8 @@ void ClearanceGrid::classify(
         col->last_confirm_obs_stamp = -1e9;
       }
       double latest_obs_stamp = -std::numeric_limits<double>::infinity();
-      const bool has_same_col_floor_p5 = col->has_ground && !col->is_step_obstacle;
+      const bool has_same_col_floor_p5 =
+        col->has_ground && !col->is_step_obstacle && (col->hard_reason != 5);
       for (const auto & bin : col->bins) {
         if (has_same_col_floor_p5) {
           if (bin.max_z <= col->surface_z + 0.06) {

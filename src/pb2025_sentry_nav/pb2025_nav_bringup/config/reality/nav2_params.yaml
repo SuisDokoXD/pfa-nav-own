@@ -65,9 +65,9 @@ point_lio:
       plane_thr: 0.1                                    # 0.05, the threshold for plane criteria, the smaller, the flatter a plane
       match_s: 81.0
       ivox_grid_resolution: 0.5
-      # 倒置
-      gravity: [  -0.012988494709134102, -0.4942797124385834, -0.8609830737113953]            # gravity to be aligned
-      gravity_init: [   -0.012988494709134102, -0.4942797124385834, -0.8609830737113953 ]       # preknown gravity in the first IMU body frame
+      # 倒置 (scaled to m/s^2, norm ~= 9.81)
+      gravity: [ -0.128331, -4.883749, -8.506974 ]            # gravity to be aligned
+      gravity_init: [ -0.128331, -4.883749, -8.506974 ]       # preknown gravity in the first IMU body frame
       extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
       extrinsic_R: [ 1.0, 0.0, 0.0,
                      0.0, 1.0, 0.0,
@@ -343,7 +343,7 @@ controller_server:
     odom_topic: odometry
     controller_frequency: 20.0
     min_x_velocity_threshold: 0.001
-    min_y_velocity_threshold: 0.5
+    min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
     failure_tolerance: 0.3
     progress_checker_plugins: ["progress_checker"]
@@ -420,6 +420,7 @@ local_costmap:
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
+        clear_negative_intensity: true
         observation_sources: terrain_map
         terrain_map:
           data_type: PointCloud2
@@ -468,6 +469,7 @@ global_costmap:
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1
         max_obstacle_intensity: 2.0
+        clear_negative_intensity: true
         observation_sources: terrain_map_ext
         terrain_map_ext:
           data_type: PointCloud2
@@ -553,6 +555,8 @@ smoother_server:
 behavior_server:
   ros__parameters:
     use_sim_time: false
+    costmap_topic: global_costmap/costmap_raw
+    footprint_topic: global_costmap/published_footprint
     local_costmap_topic: local_costmap/costmap_raw
     global_costmap_topic: global_costmap/costmap_raw
     local_footprint_topic: local_costmap/published_footprint

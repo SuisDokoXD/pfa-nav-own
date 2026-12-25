@@ -29,7 +29,6 @@ namespace
 constexpr uint8_t kInscribedCost = 253;
 constexpr uint8_t kLethalCost = 254;
 constexpr uint8_t kNoInfoCost = 255;
-constexpr float kUnknownPenaltyCost = 120.0f;
 
 float normalizeAngle(float a)
 {
@@ -133,8 +132,13 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   // Clamp travel distance so narrow-corridor escapes stop inside free space instead of hitting
   // the opposite wall.
   const double requested_dist = std::fabs(command->target.x);
-  const double safe_dist = std::max(0.20, static_cast<double>(dir.safe_distance) - 0.15);
+  const double safe_dist = std::max(0.0, static_cast<double>(dir.safe_distance) - 0.10);
   command_x_ = std::min(requested_dist, safe_dist);
+  if (command_x_ < 0.05) {
+    RCLCPP_WARN(
+      logger_, "Safe backup distance %.2f m too short (< 0.05 m); aborting backup.", command_x_);
+    return nav2_behaviors::Status::FAILED;
+  }
   command_time_allowance_ = command->time_allowance;
 
   end_time_ = clock_->now() + command_time_allowance_;
@@ -218,6 +222,7 @@ bool BackUpFreeSpace::isOmniPathCollisionFree(
   const double dir_y = std::sin(best_world_angle_);
 
   bool fetch_data = true;
+  double last_checked_dist = 0.0;
   for (int step = 1; step <= max_steps; ++step) {
     const double sim_dist = backup_speed_ * static_cast<double>(step) * dt;
     if (sim_dist > remaining_dist) {
@@ -232,7 +237,16 @@ bool BackUpFreeSpace::isOmniPathCollisionFree(
     if (!this->collision_checker_->isCollisionFree(sim_pose, fetch_data)) {
       return false;
     }
+    last_checked_dist = sim_dist;
     fetch_data = false;
+  }
+  if (remaining_dist > remaining_escape && remaining_dist > last_checked_dist + 1e-4) {
+    geometry_msgs::msg::Pose2D end_pose = pose;
+    end_pose.x = pose.x + remaining_dist * dir_x;
+    end_pose.y = pose.y + remaining_dist * dir_y;
+    if (!this->collision_checker_->isCollisionFree(end_pose, fetch_data)) {
+      return false;
+    }
   }
   return true;
 }
@@ -288,8 +302,9 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
     const float ca = std::cos(ray.angle);
     const float sa = std::sin(ray.angle);
 
-    const bool start_blocked = (start_cost >= kInscribedCost && start_cost != kNoInfoCost);
-    bool escaped = !start_blocked;
+    // Match Nav2 Humble CostmapTopicCollisionChecker (which treats NO_INFORMATION 255 as blocked):
+    // allow escaping OUT of 255/253/254 into known free space, but never aim into unknown cells.
+    bool escaped = (start_cost < kInscribedCost);
     float escape_dist = 0.0f;
     float clear_dist = 0.0f;
     float cost_sum = 0.0f;
@@ -301,30 +316,26 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
         break;
       }
 
-      const bool is_unknown = (c == kNoInfoCost);
-      const bool is_blocked = (c >= kInscribedCost && !is_unknown);
-      const float sample_cost = is_unknown ? kUnknownPenaltyCost : static_cast<float>(c);
-
       if (!escaped) {
         // Never tunnel through a real lethal wall to reach free space on the other side.
         if (c == kLethalCost && (start_cost != kLethalCost || r > resolution * 1.5f)) {
           break;
         }
-        if (!is_blocked) {
+        if (c < kInscribedCost) {
           escaped = true;
           escape_dist = r;
           clear_dist = resolution;
-          cost_sum += sample_cost;
+          cost_sum += static_cast<float>(c);
           clear_steps += 1;
         } else if (r > escape_limit) {
           break;
         }
       } else {
-        if (is_blocked) {
+        if (c >= kInscribedCost) {
           break;
         }
         clear_dist = r - escape_dist;
-        cost_sum += sample_cost;
+        cost_sum += static_cast<float>(c);
         clear_steps += 1;
       }
     }

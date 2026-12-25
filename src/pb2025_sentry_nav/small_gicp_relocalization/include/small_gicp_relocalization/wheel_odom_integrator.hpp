@@ -141,6 +141,16 @@ public:
       return out;
     }
 
+    // Reject windows whose front/back samples were evicted or never received so a ring-buffer
+    // wrap never returns a truncated partial integral that still clears min_coverage_ratio.
+    if (
+      samples_.front().stamp_sec > t_start + params_.max_sample_dt_sec ||
+      samples_.back().stamp_sec < t_end - params_.max_sample_dt_sec)
+    {
+      pruneBefore(t_end - 0.1);
+      return out;
+    }
+
     double dx = 0.0;
     double dy = 0.0;
     double dist = 0.0;

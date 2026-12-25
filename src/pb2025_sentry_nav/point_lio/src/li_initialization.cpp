@@ -61,12 +61,30 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg)
   // mtx_buffer.lock();
   scan_count++;
   double preprocess_start_time = omp_get_wtime();
-  if (rclcpp::Time(msg->header.stamp).seconds() < last_timestamp_lidar) {
-    RCLCPP_ERROR(rclcpp::get_logger("li_initialization"), "lidar loop back, clear buffer");
-    return;
+  const double msg_stamp = rclcpp::Time(msg->header.stamp).seconds();
+  if (msg_stamp < last_timestamp_lidar) {
+    if (last_timestamp_lidar - msg_stamp > 0.5) {
+      RCLCPP_WARN(
+        rclcpp::get_logger("li_initialization"),
+        "lidar clock loopback (%.3f < %.3f); clearing buffers and resetting LIO",
+        msg_stamp, last_timestamp_lidar);
+      lidar_buffer.clear();
+      time_buffer.clear();
+      imu_deque.clear();
+      last_timestamp_lidar = -1.0;
+      last_timestamp_imu = -1.0;
+      lidar_pushed = false;
+      flg_reset = true;
+    } else {
+      static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+      RCLCPP_WARN_THROTTLE(
+        rclcpp::get_logger("li_initialization"), steady_clock, 2000,
+        "Dropping out-of-order lidar scan (%.3f < %.3f)", msg_stamp, last_timestamp_lidar);
+      return;
+    }
   }
 
-  last_timestamp_lidar = rclcpp::Time(msg->header.stamp).seconds();
+  last_timestamp_lidar = msg_stamp;
   // printf("check lidar time %f\n", last_timestamp_lidar);
   // if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_deque.empty()) {
   //     timediff_set_flg = true;
@@ -125,12 +143,30 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::SharedPtr & msg)
   // mtx_buffer.lock();
   double preprocess_start_time = omp_get_wtime();
   scan_count++;
-  if (rclcpp::Time(msg->header.stamp).seconds() < last_timestamp_lidar) {
-    RCLCPP_ERROR(rclcpp::get_logger("li_initialization"), "lidar loop back, clear buffer");
-    return;
+  const double msg_stamp = rclcpp::Time(msg->header.stamp).seconds();
+  if (msg_stamp < last_timestamp_lidar) {
+    if (last_timestamp_lidar - msg_stamp > 0.5) {
+      RCLCPP_WARN(
+        rclcpp::get_logger("li_initialization"),
+        "lidar clock loopback (%.3f < %.3f); clearing buffers and resetting LIO",
+        msg_stamp, last_timestamp_lidar);
+      lidar_buffer.clear();
+      time_buffer.clear();
+      imu_deque.clear();
+      last_timestamp_lidar = -1.0;
+      last_timestamp_imu = -1.0;
+      lidar_pushed = false;
+      flg_reset = true;
+    } else {
+      static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+      RCLCPP_WARN_THROTTLE(
+        rclcpp::get_logger("li_initialization"), steady_clock, 2000,
+        "Dropping out-of-order lidar scan (%.3f < %.3f)", msg_stamp, last_timestamp_lidar);
+      return;
+    }
   }
 
-  last_timestamp_lidar = rclcpp::Time(msg->header.stamp).seconds();
+  last_timestamp_lidar = msg_stamp;
   // if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_deque.empty()) {
   //     timediff_set_flg = true;
   //     timediff_imu_wrt_lidar = last_timestamp_imu - last_timestamp_lidar;
@@ -194,20 +230,30 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in)
   msg->header.stamp = get_ros_time(
     get_time_sec(msg_in->header.stamp) - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar);
 
-  double timestamp = get_time_sec(msg->header.stamp);
+  const double timestamp = get_time_sec(msg->header.stamp);
   // printf("time_diff%f, %f, %f\n", last_timestamp_imu - timestamp, last_timestamp_imu, timestamp);
 
   if (timestamp < last_timestamp_imu) {
-    RCLCPP_ERROR(rclcpp::get_logger("li_initialization"), "imu loop back, clear deque");
-    // imu_deque.shrink_to_fit();
-    // std::cout << "check time:" << timestamp << ";" << last_timestamp_imu << '\n';
-    // printf("time_diff%f, %f, %f\n", last_timestamp_imu - timestamp, last_timestamp_imu, timestamp);
-
-    // mtx_buffer.unlock();
-    // sig_buffer.notify_all();
-    return;
+    if (last_timestamp_imu - timestamp > 0.5) {
+      RCLCPP_WARN(
+        rclcpp::get_logger("li_initialization"),
+        "imu clock loopback (%.3f < %.3f); clearing deque and resetting LIO",
+        timestamp, last_timestamp_imu);
+      imu_deque.clear();
+      last_timestamp_imu = timestamp;
+      flg_reset = true;
+    } else {
+      static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+      RCLCPP_WARN_THROTTLE(
+        rclcpp::get_logger("li_initialization"), steady_clock, 2000,
+        "Dropping out-of-order imu message (%.3f < %.3f)", timestamp, last_timestamp_imu);
+      return;
+    }
   }
   imu_deque.emplace_back(msg);
+  while (imu_deque.size() > 2000U) {
+    imu_deque.pop_front();
+  }
   last_timestamp_imu = timestamp;
   // mtx_buffer.unlock();
   // sig_buffer.notify_all();

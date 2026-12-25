@@ -466,7 +466,7 @@ TEST(LocalizationSmootherTest, HuberWheelFactorResistsWheelSpinoutAgainstWall)
   EXPECT_NEAR(r.T_map_body_opt.translation().x(), 0.82, 0.03);
 }
 
-TEST(LocalizationSmootherTest, FloorCeilingDominatedLambdaMaxDoesNotFalselyFlagStrongXYWallAsDegenerate)
+TEST(LocalizationSmootherTest, FloorCeilingZDoesNotFlagStrongXYAsDegenerate)
 {
   SmootherParams params;
   params.degenerate_trans_eig_ratio = 0.04;
@@ -494,6 +494,18 @@ TEST(LocalizationSmootherTest, FloorCeilingDominatedLambdaMaxDoesNotFalselyFlagS
     EXPECT_EQ(degen_cnt, 0);
     EXPECT_NEAR(H_spd(3, 3), params.info_scale * 7735.0, 1e-3);
   }
+  // Dense long featureless tunnel (2000/200000 = 0.01 < 0.04) must still be flagged degenerate!
+  {
+    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+    H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * 2e5;
+    H.bottomRightCorner<3, 3>() = Eigen::Vector3d(2000.0, 200000.0, 300000.0).asDiagonal();
+
+    int degen_cnt = -1;
+    const auto H_spd =
+      LocalizationSmoother::shapeInformationMatrix(H, params, nullptr, nullptr, &degen_cnt);
+    EXPECT_EQ(degen_cnt, 1);
+    EXPECT_NEAR(H_spd(3, 3), params.degenerate_trans_info, 1e-4);
+  }
   // Genuinely weak tunnel axis must still be flagged as degenerate.
   {
     Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
@@ -505,6 +517,37 @@ TEST(LocalizationSmootherTest, FloorCeilingDominatedLambdaMaxDoesNotFalselyFlagS
       LocalizationSmoother::shapeInformationMatrix(H, params, nullptr, nullptr, &degen_cnt);
     EXPECT_EQ(degen_cnt, 1);
     EXPECT_NEAR(H_spd(3, 3), params.degenerate_trans_info, 1e-4);
+  }
+}
+
+TEST(LocalizationSmootherTest, FarFromOriginRelockIgnoresLeverArmAmplification)
+{
+  SmootherParams params;
+  params.warmup_frames = 2;
+  params.max_trans_innovation_m = 0.80;
+  LocalizationSmoother smoother(params);
+  smoother.reset(Eigen::Isometry3d::Identity(), makePose(20.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+
+  for (int k = 1; k <= 3; ++k) {
+    const auto p = makePose(20.0 + 0.1 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    GicpMeasurement m{true, true, p, makeIsoHessian(), 0.95, 0.04};
+    ASSERT_TRUE(smoother.update(0.5 * k, p, m).priorAccepted());
+  }
+
+  // Simulate 1.2 m relock at 20 m from odom origin with +/-0.8 deg yaw jitter between frames:
+  // at origin ||M2.t - M1.t|| ~= 20 * 0.028 = 0.56 m > 0.25 m, but at robot pose diff is ~1 cm!
+  const double yaws[3] = {0.0, 1.0 * kDeg, 0.2 * kDeg};
+  for (int k = 0; k < 3; ++k) {
+    const auto odom = makePose(20.3 + 0.05 * k, 0.0, 0.0, 0.0, 0.0, 0.0);
+    const auto gicp = makePose(21.5 + 0.05 * k, 0.0, 0.0, 0.0, 0.0, yaws[k]);
+    GicpMeasurement m{true, true, gicp, makeIsoHessian(), 0.95, 0.04};
+    const auto res = smoother.update(2.0 + 0.5 * k, odom, m);
+    if (k < 2) {
+      EXPECT_EQ(res.prior_status, PriorStatus::REJECTED_INNOVATION_TRANS);
+    } else {
+      EXPECT_EQ(res.prior_status, PriorStatus::ACCEPTED_WARMUP_SNAP);
+      EXPECT_NEAR(res.T_map_body_opt.translation().x(), 21.60, 1e-4);
+    }
   }
 }
 

@@ -300,6 +300,72 @@ class RouteExecutionTest(unittest.TestCase):
         self.assertFalse(node.auto_aim_allowed)
         self.assertTrue(any("不会跳过失败点" in line for line in node.logs))
 
+    def test_slam_goal_outside_current_map_still_sends_to_nav2(self):
+        node = make_node([dict(self.STEP_A4)])
+        node.route_index = 0
+        node.goal_frame = "map"
+        node.map_frame = "map"
+        node.base_frame = "gimbal_yaw"
+        node.goal_x = 10.0
+        node.goal_y = 10.0
+        node.goal_yaw = 0.0
+        node.start_allowed = True
+        node.start_time = FakeTime(95.0)
+        node.latest_map = SimpleNamespace(
+            info=SimpleNamespace(
+                width=20,
+                height=20,
+                resolution=0.05,
+                origin=SimpleNamespace(position=SimpleNamespace(x=0.0, y=0.0)),
+            )
+        )
+        node.tf_ready = lambda: True
+        node.nav_client = Mock()
+        node.nav_client.server_is_ready.return_value = True
+        fake_future = Mock()
+        node.nav_client.send_goal_async.return_value = fake_future
+
+        node.try_send_goal()
+
+        self.assertTrue(node.goal_sent)
+        node.nav_client.send_goal_async.assert_called_once()
+
+    def test_referee_mode_does_not_open_auto_aim_wait_before_running(self):
+        node = make_node(
+            [
+                {
+                    "type": STEP_WAIT,
+                    "name": "等待 5 秒",
+                    "seconds": 5.0,
+                    "auto_aim": True,
+                },
+                dict(self.STEP_A1),
+            ]
+        )
+        node.start_allowed = False
+        node.game_status_type = SimpleNamespace(RUNNING=4)
+
+        # Simulate __init__ behavior when start_allowed is False
+        if node.start_allowed:
+            node.advance_route()
+
+        self.assertEqual(node.route_index, -1)
+        self.assertFalse(node.in_dwell)
+        self.assertFalse(node.auto_aim_allowed)
+
+        # Non-RUNNING state must keep gate closed
+        node.game_status_callback(SimpleNamespace(game_progress=3))
+        self.assertFalse(node.start_allowed)
+        self.assertFalse(node.in_dwell)
+        self.assertFalse(node.auto_aim_allowed)
+
+        # RUNNING(4) releases the gate and starts the leading wait step
+        node.game_status_callback(SimpleNamespace(game_progress=4))
+        self.assertTrue(node.start_allowed)
+        self.assertEqual(node.route_index, 0)
+        self.assertTrue(node.in_dwell)
+        self.assertTrue(node.auto_aim_allowed)
+
 
 class GateWarningTest(unittest.TestCase):
     def test_warns_when_gate_has_no_subscriber(self):

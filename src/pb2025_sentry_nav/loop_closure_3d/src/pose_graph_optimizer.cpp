@@ -316,9 +316,10 @@ LoopDecision PoseGraphOptimizer::tryAddLoopFactor(
       const std::uint64_t kf_gap =
         (to_id >= pending_large_loop_.to_id) ? (to_id - pending_large_loop_.to_id) : 999999;
       if (kf_gap > 0 && kf_gap <= static_cast<std::uint64_t>(params_.consecutive_kf_window)) {
-        const Eigen::Isometry3d delta =
-          pending_large_loop_.map_to_odom_implied.inverse() * implied_m2o;
-        const double dt = delta.translation().norm();
+        const Eigen::Vector3d p_odom_to = odom_poses_.at(to_id).translation();
+        const double dt =
+          ((implied_m2o * p_odom_to) - (pending_large_loop_.map_to_odom_implied * p_odom_to))
+            .norm();
         const double dyaw =
           std::abs(yawDifferenceRad(
             pending_large_loop_.map_to_odom_implied.rotation(), implied_m2o.rotation())) *

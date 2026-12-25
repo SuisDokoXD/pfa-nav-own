@@ -249,8 +249,9 @@ SmootherStepResult LocalizationSmoother::update(
             relock_ref_map_to_odom_ = cand_m2o;
             relock_confirm_count_ = 1;
           } else {
-            const double diff_t =
-              (cand_m2o.translation() - relock_ref_map_to_odom_.translation()).norm();
+            const Eigen::Vector3d p_cand = cand_m2o * T_odom_body.translation();
+            const Eigen::Vector3d p_ref = relock_ref_map_to_odom_ * T_odom_body.translation();
+            const double diff_t = (p_cand - p_ref).norm();
             const double diff_yaw =
               std::abs(yawDifferenceRad(cand_m2o.rotation(), relock_ref_map_to_odom_.rotation())) *
               kRadToDeg;
@@ -451,6 +452,11 @@ Eigen::Matrix<double, 6, 6> LocalizationSmoother::shapeInformationMatrix(
     lambda_min_t = eig_t.eigenvalues().minCoeff();
     lambda_max_t = eig_t.eigenvalues().maxCoeff();
   }
+  double lambda_max_xy = 0.0;
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_tt.topLeftCorner<2, 2>());
+  if (eig_xy.info() == Eigen::Success) {
+    lambda_max_xy = eig_xy.eigenvalues().maxCoeff();
+  }
   if (out_lambda_min_t != nullptr) {
     *out_lambda_min_t = lambda_min_t;
   }
@@ -480,14 +486,14 @@ Eigen::Matrix<double, 6, 6> LocalizationSmoother::shapeInformationMatrix(
 
     if (w_trans >= 0.5) {
       const bool abs_degen = raw < params.degenerate_trans_eig_thresh;
-      // Only allow ratio-based degeneracy when the axis's scaled information falls below the
-      // well-constrained floor (`min_trans_info`), so dense indoor floor+ceiling Z eigenvalues
-      // (lambda_max_t ~ 2e5..5e5) never falsely crush healthy XY wall constraints (raw >= 2000).
-      const bool well_constrained_abs =
-        (params.info_scale > 0.0) && (params.info_scale * raw >= params.min_trans_info);
+      // Compare predominantly horizontal eigenvectors against the 2D XY max eigenvalue (not the
+      // 3D Z-dominated floor+ceiling eigenvalue), so strong indoor XY walls stay well-weighted
+      // while dense featureless tunnels still trigger degeneracy.
+      const Eigen::Vector3d vt = V.col(i).tail<3>();
+      const double w_xy = vt.head<2>().squaredNorm() / std::max(1e-12, w_trans);
       const bool rel_degen =
-        !well_constrained_abs &&
-        (lambda_max_t > 1e-9) && (raw < params.degenerate_trans_eig_ratio * lambda_max_t);
+        (w_xy >= 0.5) && (lambda_max_xy > 1e-9) &&
+        (raw < params.degenerate_trans_eig_ratio * lambda_max_xy);
       if (abs_degen || rel_degen) {
         evals(i) = params.degenerate_trans_info;
         ++degen_t;

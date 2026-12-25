@@ -57,4 +57,10 @@ double PID::calculate(double set_point, double pv)
 
 void PID::setSumError(double sum_error) { integral_ = sum_error; }
 
+void PID::reset()
+{
+  pre_error_ = 0.0;
+  integral_ = 0.0;
+}
+
 PID::~PID() {}

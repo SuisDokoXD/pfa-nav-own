@@ -299,7 +299,12 @@ class OnlineSlamGoal(Node):
             self.get_logger().info(
                 f"已加载顺序路线，共 {len(self.route_steps)} 个步骤"
             )
-            self.advance_route()
+            if self.start_allowed:
+                self.advance_route()
+            else:
+                self.get_logger().info(
+                    "比赛启动门控未放行，路线首步将在收到 RUNNING(4) 后开始"
+                )
         elif self.goal_x is None or self.goal_y is None:
             self.get_logger().info(
                 f"等待 RViz 点击目标 ({click_topic})，点击点坐标将按 {self.goal_frame} 解释"
@@ -327,6 +332,8 @@ class OnlineSlamGoal(Node):
         if msg.game_progress == self.game_status_type.RUNNING:
             self.start_allowed = True
             self.get_logger().warn("已收到比赛 RUNNING 状态，导航目标允许发送")
+            if self.route_steps and self.route_index < 0 and not self.finished:
+                self.advance_route()
 
     def click_callback(self, msg):
         if self.goal_x is not None and self.goal_y is not None:
@@ -614,9 +621,14 @@ class OnlineSlamGoal(Node):
             return
         goal_x, goal_y, goal_yaw = goal
         if not self.map_contains_goal(goal_x, goal_y):
+            if self.route_map_id is not None:
+                if int(elapsed) % 5 == 0:
+                    self.get_logger().info("目标点尚未落入当前地图范围，继续等待地图扩展...")
+                return
             if int(elapsed) % 5 == 0:
-                self.get_logger().info("目标点尚未落入当前地图范围，继续等待地图扩展...")
-            return
+                self.get_logger().warn(
+                    "目标点暂时超出当前 SLAM 地图范围，继续发送给 Nav2 边走边扩图..."
+                )
         if not self.tf_ready():
             if int(elapsed) % 5 == 0:
                 self.get_logger().info(

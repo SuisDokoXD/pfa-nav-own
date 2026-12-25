@@ -25,6 +25,7 @@ void ImuProcess::Reset()
   mean_acc = V3D(0, 0, 0.0);
   mean_gyr = V3D(0, 0, 0);
   imu_need_init_ = true;
+  b_first_frame_ = true;
   init_iter_num = 1;
   after_imu_init_ = false;
 

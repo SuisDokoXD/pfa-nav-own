@@ -365,7 +365,7 @@ def generate_launch_description():
 
     # Add loam_interface and sensor_scan_generation (composed with zero-copy when use_composition:=True)
     start_loam_interface_node = Node(
-        condition=IfCondition(PythonExpression(["not ", use_composition])),
+        condition=IfCondition(PythonExpression(["'", use_composition, "'.lower() != 'true'"])),
         package="loam_interface",
         executable="loam_interface_node",
         name="loam_interface",
@@ -377,7 +377,7 @@ def generate_launch_description():
     )
 
     start_sensor_scan_generation_node = Node(
-        condition=IfCondition(PythonExpression(["not ", use_composition])),
+        condition=IfCondition(PythonExpression(["'", use_composition, "'.lower() != 'true'"])),
         package="sensor_scan_generation",
         executable="sensor_scan_generation_node",
         name="sensor_scan_generation",

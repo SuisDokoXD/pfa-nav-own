@@ -201,17 +201,12 @@ call_save_isam2_pcd() {
 
 find_latest_pcd() {
   local isam2_pcd="$POINT_LIO_PCD_DIR/scans_isam2.pcd"
-  if [[ -f "$isam2_pcd" ]] && { [[ "$ISAM2_PCD_SAVED" -eq 1 ]] || { [[ -f "$SESSION_MARKER" ]] && [[ "$isam2_pcd" -nt "$SESSION_MARKER" ]]; }; }; then
+  if [[ -f "$isam2_pcd" && -s "$isam2_pcd" ]] && { [[ "$ISAM2_PCD_SAVED" -eq 1 ]] || { [[ -f "$SESSION_MARKER" ]] && [[ "$isam2_pcd" -nt "$SESSION_MARKER" ]]; }; }; then
     printf '%s\n' "$isam2_pcd"
     return
   fi
 
-  if [[ -f "$POINT_LIO_PCD_DIR/scans.pcd" ]]; then
-    printf '%s\n' "$POINT_LIO_PCD_DIR/scans.pcd"
-    return
-  fi
-
-  find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name '*.pcd' -printf '%T@ %p\n' \
+  find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name '*.pcd' -size +0c -printf '%T@ %p\n' \
     | sort -nr \
     | head -n 1 \
     | cut -d' ' -f2-

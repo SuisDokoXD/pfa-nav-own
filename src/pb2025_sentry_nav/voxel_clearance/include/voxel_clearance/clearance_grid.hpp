@@ -118,6 +118,7 @@ struct ClearanceParams
   // Vertical angular spacing (deg) between adjacent primary LiDAR rings + floor-cut height (m)
   // used to verify at least one ray aimed beneath cluster0_min_z without hitting a solid wall.
   double lidar_beam_pitch_step_deg = 2.0;
+  double lidar_z_offset_high = 0.29;
   double extra_cloud_floor_cut_m = 0.08;
   // Consecutive frames required before confirming & latching a LOW_CLEARANCE cell.
   int min_low_clearance_confirm_frames = 1;

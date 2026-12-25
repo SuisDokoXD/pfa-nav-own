@@ -89,7 +89,7 @@ voxel_clearance:
     enable_dynamic_prediction: true
     log_dynamic_tracker_stats: true
     require_distinct_scan_confirm: true
-    confirm_min_scan_dt: 0.04
+    confirm_min_scan_dt: 0.065
     min_low_clearance_confirm_frames: 3
     max_suspended_overhead_range: 3.8
     # Strict hollow-only mode (no floor-less one-sided wall/slope guessing): only true same-column

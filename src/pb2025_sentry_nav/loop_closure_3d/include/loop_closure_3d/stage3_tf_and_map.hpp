@@ -145,6 +145,8 @@ struct Map2DRasterParams
   int carve_weight = 6;
   int min_occ_weight = 2;
   double robot_clear_radius_m = 0.25;
+  double robot_clear_offset_x_m = 0.0;
+  double robot_clear_offset_y_m = 0.0;
   bool despeckle_isolated_1px = true;
   double reproject_trans_thresh_m = 0.05;
   double reproject_yaw_thresh_deg = 1.0;

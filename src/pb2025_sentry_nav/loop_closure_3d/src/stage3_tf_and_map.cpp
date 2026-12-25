@@ -467,22 +467,26 @@ OccupancyGrid2D Map2DRasterizer::rasterize(
     const int rad_cells = static_cast<int>(std::ceil(params.robot_clear_radius_m * inv_res));
     const double rad_sq = params.robot_clear_radius_m * params.robot_clear_radius_m;
     for (const Frame2D * f : active_frames) {
-      const int cx = static_cast<int>(std::floor((f->map_pose.x - origin_x) * inv_res));
-      const int cy = static_cast<int>(std::floor((f->map_pose.y - origin_y) * inv_res));
+      double clear_x = f->map_pose.x;
+      double clear_y = f->map_pose.y;
+      f->map_pose.transformPoint(
+        params.robot_clear_offset_x_m, params.robot_clear_offset_y_m, clear_x, clear_y);
+      const int cx = static_cast<int>(std::floor((clear_x - origin_x) * inv_res));
+      const int cy = static_cast<int>(std::floor((clear_y - origin_y) * inv_res));
       for (int dy = -rad_cells; dy <= rad_cells; ++dy) {
         const int gy = cy + dy;
         if (gy < 0 || gy >= static_cast<int>(height)) {
           continue;
         }
         const double wy = origin_y + (static_cast<double>(gy) + 0.5) * res;
-        const double dwy = wy - f->map_pose.y;
+        const double dwy = wy - clear_y;
         for (int dx = -rad_cells; dx <= rad_cells; ++dx) {
           const int gx = cx + dx;
           if (gx < 0 || gx >= static_cast<int>(width)) {
             continue;
           }
           const double wx = origin_x + (static_cast<double>(gx) + 0.5) * res;
-          const double dwx = wx - f->map_pose.x;
+          const double dwx = wx - clear_x;
           if (dwx * dwx + dwy * dwy <= rad_sq) {
             const std::size_t idx =
               static_cast<std::size_t>(gy) * width + static_cast<std::size_t>(gx);

@@ -263,6 +263,7 @@ private:
     lidar_z_offset_low_ = declare_parameter<double>("lidar_z_offset_low", 0.2181);
     lidar_z_offset_middle_ = declare_parameter<double>("lidar_z_offset_middle", 0.2422);
     current_lidar_z_offset_ = lidar_z_offset_high_;
+    params_.lidar_z_offset_high = lidar_z_offset_high_;
     publish_markers_ = declare_parameter<bool>("publish_markers", true);
     log_classify_stats_ = declare_parameter<bool>("log_classify_stats", false);
 
@@ -701,8 +702,14 @@ private:
       return;
     }
     std::lock_guard<std::mutex> lock(mtx_);
-    const bool was_transformable = lifter_transformable_;
     const int pos = msg->data[0];           // 0=TOP, 1=BOTTOM, 2=MIDDLE
+    if (pos < 0 || pos > 2) {
+      return;
+    }
+    const bool was_transformable = lifter_transformable_;
+    const double prev_offset = current_lidar_z_offset_;
+    const bool first_msg = !has_received_lifter_state_;
+    has_received_lifter_state_ = true;
     const bool transformable = (msg->data[1] != 0);
     lifter_transformable_ = transformable;
     lifter_pos_ = pos;
@@ -721,6 +728,15 @@ private:
     if (freeze_during_lift_) {
       grid_.setFrozen(!transformable);
       if (!transformable) {
+        if (first_msg) {
+          if (pos == 1) {
+            current_lidar_z_offset_ = lidar_z_offset_low_;
+          } else if (pos == 2) {
+            current_lidar_z_offset_ = lidar_z_offset_middle_;
+          } else {
+            current_lidar_z_offset_ = lidar_z_offset_high_;
+          }
+        }
         if (was_transformable && has_odom_) {
           pre_lift_base_z_ = latest_base_z_;
           has_pre_lift_base_z_ = true;
@@ -741,15 +757,20 @@ private:
     } else if (pos == 0) {
       current_lidar_z_offset_ = lidar_z_offset_high_;
     }
+    const bool offset_changed = std::abs(current_lidar_z_offset_ - prev_offset) > 0.01;
     if (has_odom_) {
       latest_base_z_ = computeGroundBaseZ(
         latest_lidar_odom_tf_, latest_t_l2b_, has_latest_t_l2b_, current_lidar_z_offset_);
       grid_.updateRobotPose(robot_x_, robot_y_, latest_base_z_, current_lidar_z_offset_);
     }
-    if (freeze_during_lift_ && !was_transformable && transformable) {
+    if ((freeze_during_lift_ && !was_transformable && transformable) ||
+        (has_odom_ && offset_changed))
+    {
       pending_extra_clouds_.clear();
       const bool big_lift_z_shift =
-        has_pre_lift_base_z_ && has_odom_ && (std::abs(latest_base_z_ - pre_lift_base_z_) >= 0.06);
+        offset_changed ||
+        (has_pre_lift_base_z_ && has_odom_ &&
+         (std::abs(latest_base_z_ - pre_lift_base_z_) >= 0.06));
       const double epoch_sec =
         (last_scan_stamp_sec_ > 0.0) ? (last_scan_stamp_sec_ + 0.005) : now_sec;
       grid_.markZShiftEpoch(epoch_sec, big_lift_z_shift);
@@ -1786,6 +1807,7 @@ private:
   double current_lidar_z_offset_ = 0.3003;
   int lifter_pos_ = 0;
   bool lifter_transformable_ = true;
+  bool has_received_lifter_state_ = false;
   bool has_pre_lift_base_z_ = false;
   double pre_lift_base_z_ = 0.0;
   bool has_flat_z_ref_ = false;

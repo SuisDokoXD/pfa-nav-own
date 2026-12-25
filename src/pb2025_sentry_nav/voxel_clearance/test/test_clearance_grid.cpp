@@ -3047,3 +3047,108 @@ TEST(ClearanceGridTest, PriorOpenFloorFastConfirmFramesConfigurable)
   pushFrame(1.1);
   EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
 }
+
+TEST(ClearanceGridTest, RealRobotTopOffsetDoesNotTriggerLoweredOpticalProof)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+  p.min_obstacle_confirm_frames = 1;
+  p.min_low_clearance_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+  p.allow_floorless_header_guess = false;
+  p.lidar_z_offset_high = 0.2434;
+
+  auto buildWall = []() {
+    std::vector<Point3D> pts;
+    appendFlatSurface(pts, 0.35, 0.95, -0.45, 0.45, 0.0, 0.05);
+    // Floor-less close wall starting at +0.26 m (above both 0.2434 and 0.1540)
+    for (double y = -0.15; y <= 0.16; y += 0.10) {
+      for (int k = 0; k < 4; ++k) {
+        pts.push_back({1.25, y, 0.26 + 0.04 * k});
+      }
+    }
+    return pts;
+  };
+
+  // At real-robot TOP (0.2434 == lidar_z_offset_high) -> MUST stay HARD_OBSTACLE
+  {
+    ClearanceGrid grid_top(p);
+    grid_top.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+    grid_top.insertPoints(buildWall(), 1.0);
+    grid_top.classify(1.0);
+    EXPECT_EQ(grid_top.queryCell(1.25, 0.05), CellClass::HARD_OBSTACLE);
+  }
+  // At real-robot BOTTOM (0.1540 < 0.2434 - 0.03) -> upward optical proof marks LOW_CLEARANCE
+  {
+    ClearanceGrid grid_bot(p);
+    grid_bot.updateRobotPose(0.0, 0.0, 0.0, 0.1540);
+    grid_bot.insertPoints(buildWall(), 1.0);
+    grid_bot.classify(1.0);
+    EXPECT_EQ(grid_bot.queryCell(1.25, 0.05), CellClass::LOW_CLEARANCE);
+  }
+}
+
+TEST(ClearanceGridTest, SteepSlopeHardObstacleConfirmsWithDistinctScanConfirm)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.max_ground_thickness = 0.135;
+  p.max_traversable_slope_deg = 30.0;
+  p.max_step_height = 0.10;
+  p.min_obstacle_confirm_frames = 2;
+  p.require_distinct_scan_confirm = true;
+  p.confirm_min_scan_dt = 0.065;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+
+  auto pushSteepRamp = [&](double t) {
+    std::vector<Point3D> pts;
+    // Uniform 40 deg ramp over x in [1.0, 2.2], y in [-0.6, 0.6]
+    const double tan40 = std::tan(40.0 * M_PI / 180.0);
+    for (double x = 1.0; x <= 2.2; x += 0.05) {
+      for (double y = -0.6; y <= 0.6; y += 0.05) {
+        pts.push_back({x, y, (x - 1.0) * tan40});
+      }
+    }
+    grid.insertPoints(pts, t);
+    grid.classify(t);
+  };
+
+  pushSteepRamp(1.0);
+  pushSteepRamp(1.1);
+  EXPECT_EQ(grid.queryCell(1.55, 0.05), CellClass::HARD_OBSTACLE);
+}
+
+TEST(ClearanceGridTest, SameScanExtraCloudOffsetExpiresUnderSingleHitDecay)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 6.0;
+  p.decay_time = 1.5;
+  p.single_hit_decay_time = 0.22;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+
+  // Same physical scan inserted at t0+0.05 (extra_cloud) and t0+0.10 (registered_scan)
+  grid.insertPoints({{2.05, 0.05, 0.30}}, 1.05);
+  grid.insertPoints({{2.05, 0.05, 0.30}}, 1.10);
+  grid.classify(1.40);
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::UNKNOWN);
+}

@@ -744,6 +744,7 @@ int main(int argc, char ** argv)
     if (sync_packages(Measures)) {
       if (flg_reset) {
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
+        Measures.imu.clear();
         p_imu->Reset();
         {
           std::lock_guard<std::mutex> lk(fast_odom_mtx);

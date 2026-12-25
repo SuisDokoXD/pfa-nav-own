@@ -329,6 +329,35 @@ TEST(PoseGraphOptimizerTest, ConsecutiveConfirmationGatesLargeLoopShifts)
   EXPECT_EQ(opt.numLoopFactors(), 1u);
 }
 
+TEST(PoseGraphOptimizerTest, ConsecutiveLargeLoopIgnoresOriginYawLeverArm)
+{
+  OptimizerParams params;
+  params.large_loop_shift_threshold_m = 0.35;
+  params.required_consecutive_large_loops = 2;
+  params.consecutive_kf_window = 3;
+  params.consecutive_consistency_trans_m = 0.30;
+  params.consecutive_consistency_yaw_deg = 8.0;
+  PoseGraphOptimizer opt(params);
+
+  // Far-from-origin loop closure: at x = 15 m, a 1.5 deg yaw difference induces a
+  // ~0.39 m lever-arm translation at the map origin (> 0.30 m), even though the robot-pose
+  // shift in map frame is identical.
+  ASSERT_TRUE(opt.addOdometryKeyFrame(0, makePose(15.0, 0.0, 0.0, 0.0, 0.0, 0.0)));
+  ASSERT_TRUE(opt.addOdometryKeyFrame(1, makePose(15.8, 0.0, 0.0, 0.0, 0.0, 0.0)));
+  ASSERT_TRUE(opt.addOdometryKeyFrame(2, makePose(15.5, 0.0, 0.0, 0.0, 0.0, 0.0)));
+  ASSERT_TRUE(opt.addOdometryKeyFrame(3, makePose(16.3, 0.0, 0.0, 0.0, 0.0, 0.0)));
+
+  auto d1 = opt.tryAddLoopFactor(
+    0, 2, makePose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), makeWellConstrainedHessian(), 0.85, 0.05, true);
+  EXPECT_EQ(d1.reason, LoopRejectReason::PENDING_CONFIRMATION);
+
+  auto d2 = opt.tryAddLoopFactor(
+    1, 3, makePose(0.0, 0.0, 0.0, 0.0, 0.0, 1.5 * kDeg),
+    makeWellConstrainedHessian(), 0.85, 0.05, true);
+  EXPECT_EQ(d2.reason, LoopRejectReason::ACCEPTED);
+  EXPECT_EQ(opt.numLoopFactors(), 1u);
+}
+
 TEST(PoseGraphOptimizerTest, ClampedInformationIsAlwaysStrictlySpdAndReprojectsCleanly)
 {
   Eigen::Matrix<double, 6, 6> H_bad = Eigen::Matrix<double, 6, 6>::Zero();

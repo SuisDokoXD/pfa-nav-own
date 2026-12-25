@@ -194,6 +194,7 @@ struct RaiseOverheadState
 {
   bool live_clear_timer_active = false;
   double live_clear_start_sec = 0.0;
+  bool live_3d_cleared_mask_rim = false;
 };
 
 /// Decide whether overhead clearance is still blocked for raising back to TOP.
@@ -542,6 +543,7 @@ private:
   void stepExitRestoreLocked(
     const RobotPoseOdom & pose,
     const std::vector<tunnel_align::Point2D> & wall_pts,
+    const std::vector<tunnel_align::Point2D> & live_pts,
     const rclcpp::Time & now_t,
     TunnelStepOutput & out);
 

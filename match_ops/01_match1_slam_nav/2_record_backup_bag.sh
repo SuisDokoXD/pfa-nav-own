@@ -50,8 +50,8 @@ if [[ -n "$NAMESPACE" ]]; then
 fi
 
 topics=(
-  "/tf"
-  "/tf_static"
+  "${ns_prefix}/tf"
+  "${ns_prefix}/tf_static"
   "${ns_prefix}/livox/lidar"
   "${ns_prefix}/livox/lidar/pointcloud"
   "${ns_prefix}/livox_tilted/lidar"

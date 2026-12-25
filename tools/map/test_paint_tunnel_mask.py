@@ -102,6 +102,57 @@ class TestPaintTunnelMaskAuto(unittest.TestCase):
         self.assertFalse(np.any(mask_d & (base < 230)))
         self.assertTrue(np.all(mask <= mask_d))
 
+    def test_auto_mask_detects_occupied_match1_tunnel_and_clears_base_map(self):
+        import tempfile
+        from PIL import Image
+
+        h, w, res = 80, 80, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 3.9, 0.10), np.arange(0.1, 3.9, 0.10), 0.0)]
+
+        # Real hollow tunnel x in [1.0, 1.55], y in [1.0, 1.80]
+        for wy in (0.90, 0.94, 1.86, 1.90):
+            pts.append(self._make_grid_points(np.arange(0.95, 1.60, 0.03), [wy], 0.14))
+            pts.append(self._make_grid_points(np.arange(0.95, 1.60, 0.03), [wy], 0.15))
+        gy_lo, gy_hi = int(np.floor(0.90 / res)), int(np.floor(1.90 / res))
+        gx_lo, gx_hi = int(np.floor(0.95 / res)), int(np.floor(1.58 / res))
+        base[(h - 1) - gy_lo, gx_lo:gx_hi + 1] = 0
+        base[(h - 1) - gy_hi, gx_lo:gx_hi + 1] = 0
+
+        # Simulate Match 1 (USE_TUNNEL_ALIGN=False): interior under beam marked occupied (0) / unknown (205)
+        tx0, tx1 = int(np.floor(1.00 / res)), int(np.floor(1.55 / res))
+        ty0, ty1 = (h - 1) - int(np.floor(1.80 / res)), (h - 1) - int(np.floor(1.00 / res))
+        base[ty0:ty1 + 1, tx0:tx1 + 1] = 0
+        base[ty0:ty0 + 3, tx0:tx1 + 1] = 205
+
+        pts.append(self._make_grid_points(np.arange(1.02, 1.54, 0.035), np.arange(1.02, 1.78, 0.035), 0.28))
+        pts.append(self._make_grid_points(np.arange(1.02, 1.54, 0.035), np.arange(1.02, 1.78, 0.035), 0.30))
+        xyz = np.vstack(pts)
+
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 1, f"unexpected tunnels: {stats}")
+        self.assertGreater(stats["num_cells"], 80)
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "game.pgm"
+            yaml_path = Path(td) / "game.yaml"
+            Image.fromarray(base, mode="L").save(img_path)
+            yaml_path.write_text("image: game.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\n", encoding="utf-8")
+            mask_yaml_path = Path(td) / "game_tunnel_mask.yaml"
+            _, _, backup_path, changed = ptm.save_tunnel_mask(
+                yaml_path,
+                {"resolution": res, "origin": [0.0, 0.0, 0.0]},
+                img_path,
+                base,
+                mask,
+                mask_yaml_path,
+                clear_base_map_obstacles=True,
+            )
+            self.assertGreater(changed, 80)
+            self.assertIsNotNone(backup_path)
+            updated = np.array(Image.open(img_path).convert("L"), dtype=np.uint8)
+            self.assertTrue(np.all(updated[mask] == 254))
+
 
 if __name__ == "__main__":
     unittest.main()

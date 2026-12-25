@@ -138,7 +138,13 @@ void TunnelPerceptionCache::lifterStateCallback(const std_msgs::msg::Int32MultiA
 {
   std::lock_guard<std::mutex> lk(data_mtx_);
   if (msg->data.size() >= 4) {
-    lifter_.pos = msg->data[0];
+    const int pos = msg->data[0];
+    // Wire protocol encodes pos == 3 as unknown (LIFTER_WIRE_NO_CHANGE); never treat it as lowered.
+    if (pos < 0 || pos > 2) {
+      lifter_.valid = false;
+      return;
+    }
+    lifter_.pos = pos;
     lifter_.stationary = (msg->data[1] != 0);
     lifter_.state_centi = msg->data[2];
     lifter_.yaw_aligned = (msg->data[3] != 0);

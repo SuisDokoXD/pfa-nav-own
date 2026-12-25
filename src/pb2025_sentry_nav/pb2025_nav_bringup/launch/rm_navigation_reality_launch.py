@@ -329,7 +329,17 @@ def generate_launch_description():
     )
     declare_isam2_params_file_cmd = DeclareLaunchArgument(
         "isam2_params_file",
-        default_value=os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
+        default_value=PythonExpression(
+            [
+                "'",
+                os.path.join(loop_closure_dir, "config", "loop_closure_params_new_sentry_reality.yaml"),
+                "' if '",
+                robot_model,
+                "' == 'new_sentry_robot' else '",
+                os.path.join(loop_closure_dir, "config", "loop_closure_params.yaml"),
+                "'",
+            ]
+        ),
         description="Full path to loop_closure_3d YAML parameter file.",
     )
     declare_isam2_output_pcd_cmd = DeclareLaunchArgument(
@@ -551,7 +561,15 @@ def generate_launch_description():
             "use_lifter_pose_tf": use_lifter_pose_tf,
             "lifter_joint_states_topic": lifter_joint_states_topic,
             "use_tunnel_align": use_tunnel_align,
-            "tunnel_mode": tunnel_mode,
+            "tunnel_mode": PythonExpression(
+                [
+                    "'controller' if ('",
+                    robot_model,
+                    "' == 'new_sentry_robot' and '",
+                    tunnel_mode,
+                    "'.lower() == 'controller') else 'supervisor'",
+                ]
+            ),
             "use_sim_cboard_emulator": "False",
             "tunnel_align_params_file": tunnel_align_params_file,
             "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,
@@ -583,6 +601,7 @@ def generate_launch_description():
         ),
         condition=IfCondition(use_gimbal_bridge),
         launch_arguments={
+            "namespace": namespace,
             "port": gimbal_port,
         }.items(),
     )

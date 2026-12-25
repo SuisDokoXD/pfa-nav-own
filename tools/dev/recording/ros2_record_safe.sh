@@ -27,26 +27,33 @@ REINDEX_ON_START="${REINDEX_ON_START:-1}"
 RECORD_ALL="${RECORD_ALL:-0}"
 
 source_ros() {
-  if command -v ros2 >/dev/null 2>&1; then
-    return
+  if ! command -v ros2 >/dev/null 2>&1; then
+    set +u
+    if [[ -n "${ROS_SETUP:-}" ]]; then
+      # shellcheck source=/dev/null
+      source "$ROS_SETUP"
+    elif [[ -n "${ROS_DISTRO:-}" && -f "/opt/ros/$ROS_DISTRO/setup.bash" ]]; then
+      # shellcheck source=/dev/null
+      source "/opt/ros/$ROS_DISTRO/setup.bash"
+    else
+      local setups=()
+      shopt -s nullglob
+      setups=(/opt/ros/*/setup.bash)
+      shopt -u nullglob
+
+      if ((${#setups[@]} > 0)); then
+        # shellcheck source=/dev/null
+        source "${setups[0]}"
+      fi
+    fi
+    set -u
   fi
 
-  if [[ -n "${ROS_SETUP:-}" ]]; then
+  if [[ -f "$SCRIPT_DIR/install/setup.bash" ]]; then
+    set +u
     # shellcheck source=/dev/null
-    source "$ROS_SETUP"
-  elif [[ -n "${ROS_DISTRO:-}" && -f "/opt/ros/$ROS_DISTRO/setup.bash" ]]; then
-    # shellcheck source=/dev/null
-    source "/opt/ros/$ROS_DISTRO/setup.bash"
-  else
-    local setups=()
-    shopt -s nullglob
-    setups=(/opt/ros/*/setup.bash)
-    shopt -u nullglob
-
-    if ((${#setups[@]} > 0)); then
-      # shellcheck source=/dev/null
-      source "${setups[0]}"
-    fi
+    source "$SCRIPT_DIR/install/setup.bash"
+    set -u
   fi
 
   if ! command -v ros2 >/dev/null 2>&1; then

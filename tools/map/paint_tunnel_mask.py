@@ -362,22 +362,32 @@ def auto_generate_tunnel_mask(
     iy = iy[in_bounds]
     z_rel = xyz[in_bounds, 2] - np.float32(floor_z)
 
+    floor_counts = np.zeros((h, w), dtype=np.int32)
     wall_counts = np.zeros((h, w), dtype=np.int32)
     beam_counts = np.zeros((h, w), dtype=np.int32)
+    is_floor = (z_rel >= np.float32(-0.08)) & (z_rel < np.float32(z_wall_min))
     is_wall = (z_rel >= np.float32(z_wall_min)) & (z_rel <= np.float32(z_wall_max))
     is_beam = (z_rel > np.float32(z_wall_max)) & (z_rel <= np.float32(z_beam_max))
+    if np.any(is_floor):
+        np.add.at(floor_counts, (iy[is_floor], ix[is_floor]), 1)
     if np.any(is_wall):
         np.add.at(wall_counts, (iy[is_wall], ix[is_wall]), 1)
     if np.any(is_beam):
         np.add.at(beam_counts, (iy[is_beam], ix[is_beam]), 1)
 
-    free_mask = base_arr >= 230
-    non_wall_free = free_mask & (wall_counts < 2)
-    wall_mask = (wall_counts >= 2) | (base_arr < 100)
+    portal_free = (base_arr >= 230) & (wall_counts < 2)
+    # Allow Match-1 maps where treat_low_clearance_as_obstacle=true marked hollow tunnels as
+    # occupied (0) or unknown (205), as long as no 3D lower-band wall exists and either 2D is
+    # free or nearby 3D floor points (<= 1 cell) confirm a passable floor beneath the beam.
+    has_floor = floor_counts >= 1
+    non_wall_hollow = (wall_counts < 2) & (
+        (base_arr >= 230) | has_floor | (_binary_dilate(has_floor, 1) & (beam_counts >= 1))
+    )
+    wall_mask = (wall_counts >= 2) | ((base_arr < 100) & (beam_counts == 0))
 
-    # Close 1-cell beam dropout gaps strictly within 2D-free non-wall cells.
-    beam_free = non_wall_free & (beam_counts >= 1)
-    cand = _binary_erode(_binary_dilate(beam_free, 1), 1) & non_wall_free
+    # Close 1-cell beam dropout gaps strictly within hollow non-wall cells.
+    beam_free = non_wall_hollow & (beam_counts >= 1)
+    cand = _binary_erode(_binary_dilate(beam_free, 1), 1) & non_wall_hollow
 
     comps = _connected_components_8(cand)
     wy_all, wx_all = np.where(wall_mask)
@@ -460,7 +470,7 @@ def auto_generate_tunnel_mask(
                             cx_i = int(round(pt[0] / res))
                             cy_i = (h - 1) - int(round(pt[1] / res))
                             st += 1
-                            if 0 <= cy_i < h and 0 <= cx_i < w and non_wall_free[cy_i, cx_i]:
+                            if 0 <= cy_i < h and 0 <= cx_i < w and portal_free[cy_i, cx_i]:
                                 sf += 1
                     side_fracs.append(sf / float(max(1, st)))
                 portal = min(side_fracs)
@@ -474,7 +484,7 @@ def auto_generate_tunnel_mask(
                         cx_i = int(round(pt[0] / res))
                         cy_i = (h - 1) - int(round(pt[1] / res))
                         itot += 1
-                        if 0 <= cy_i < h and 0 <= cx_i < w and non_wall_free[cy_i, cx_i]:
+                        if 0 <= cy_i < h and 0 <= cx_i < w and non_wall_hollow[cy_i, cx_i]:
                             ifil += 1
                 int_free = ifil / float(max(1, itot))
 
@@ -493,7 +503,7 @@ def auto_generate_tunnel_mask(
             comp_mask = np.zeros((h, w), dtype=bool)
             comp_mask[ys, xs] = True
             if dilate_cells > 0:
-                comp_mask = _binary_dilate(comp_mask, dilate_cells) & non_wall_free
+                comp_mask = _binary_dilate(comp_mask, dilate_cells) & non_wall_hollow
             out_mask |= comp_mask
             kept_tunnels.append({
                 "cells": int(np.count_nonzero(comp_mask)),
@@ -920,23 +930,32 @@ class TunnelMaskPainterApp:
         c.bind("<Button-5>", lambda e: self._zoom_at(e.x, e.y, 0.8))
         c.bind("<MouseWheel>", lambda e: self._zoom_at(e.x, e.y, 1.25 if e.delta > 0 else 0.8))
 
+        def _bind_hotkey(seq, fn):
+            def _handler(_e):
+                focused = self.root.focus_get()
+                if isinstance(focused, (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox)):
+                    return None
+                fn()
+                return "break"
+            self.root.bind(seq, _handler)
+
         self.root.bind("<Control-s>", lambda _e: self.save())
         self.root.bind("<Control-z>", lambda _e: self.undo())
-        self.root.bind("1", lambda _e: (self.edit_mode.set("tunnel"), self._update_mode_hint()))
-        self.root.bind("2", lambda _e: (self.edit_mode.set("base_erase"), self._update_mode_hint()))
-        self.root.bind("3", lambda _e: (self.edit_mode.set("base_wall"), self._update_mode_hint()))
-        self.root.bind("r", lambda _e: self.rect_mode.set(not self.rect_mode.get()))
-        self.root.bind("g", lambda _e: (self.show_grid.set(not self.show_grid.get()), self._render()))
-        self.root.bind("p", lambda _e: self._toggle_pcd())
-        self.root.bind("P", lambda _e: self._toggle_pcd())
-        self.root.bind("a", lambda _e: self.auto_generate_mask())
-        self.root.bind("A", lambda _e: self.auto_generate_mask())
-        self.root.bind("0", lambda _e: self.reset_view())
-        self.root.bind("+", lambda _e: self._zoom_center(1.25))
-        self.root.bind("=", lambda _e: self._zoom_center(1.25))
-        self.root.bind("-", lambda _e: self._zoom_center(0.8))
-        self.root.bind("[", lambda _e: self.brush_radius.set(max(0, self.brush_radius.get() - 1)))
-        self.root.bind("]", lambda _e: self.brush_radius.set(min(12, self.brush_radius.get() + 1)))
+        _bind_hotkey("1", lambda: (self.edit_mode.set("tunnel"), self._update_mode_hint()))
+        _bind_hotkey("2", lambda: (self.edit_mode.set("base_erase"), self._update_mode_hint()))
+        _bind_hotkey("3", lambda: (self.edit_mode.set("base_wall"), self._update_mode_hint()))
+        _bind_hotkey("r", lambda: self.rect_mode.set(not self.rect_mode.get()))
+        _bind_hotkey("g", lambda: (self.show_grid.set(not self.show_grid.get()), self._render()))
+        _bind_hotkey("p", self._toggle_pcd)
+        _bind_hotkey("P", self._toggle_pcd)
+        _bind_hotkey("a", self.auto_generate_mask)
+        _bind_hotkey("A", self.auto_generate_mask)
+        _bind_hotkey("0", self.reset_view)
+        _bind_hotkey("+", lambda: self._zoom_center(1.25))
+        _bind_hotkey("=", lambda: self._zoom_center(1.25))
+        _bind_hotkey("-", lambda: self._zoom_center(0.8))
+        _bind_hotkey("[", lambda: self.brush_radius.set(max(0, self.brush_radius.get() - 1)))
+        _bind_hotkey("]", lambda: self.brush_radius.set(min(12, self.brush_radius.get() + 1)))
 
     def _canvas_to_img(self, cx: float, cy: float):
         ix = int(np.floor((cx - self.offset_x) / self.zoom))

@@ -104,7 +104,7 @@ def generate_launch_description():
                 output="screen",
                 parameters=[configured_params],
                 remappings=[
-                    ("/cmd_vel", joy_vel),
+                    ("cmd_vel", joy_vel),
                     ("/tf", "tf"),
                     ("/tf_static", "tf_static"),
                 ],

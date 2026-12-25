@@ -452,6 +452,7 @@ global_costmap:
       robot_base_frame: gimbal_yaw_fake
       robot_radius: 0.3
       resolution: 0.05
+      track_unknown_space: true
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
@@ -558,6 +559,8 @@ smoother_server:
 behavior_server:
   ros__parameters:
     use_sim_time: true
+    costmap_topic: global_costmap/costmap_raw
+    footprint_topic: global_costmap/published_footprint
     local_costmap_topic: local_costmap/costmap_raw
     global_costmap_topic: global_costmap/costmap_raw
     local_footprint_topic: local_costmap/published_footprint

@@ -295,11 +295,15 @@ void OmniPidPursuitController::activate()
   last_velocity_scaling_factor_ = 1.0;
   filtered_lookahead_dist_ = min_lookahead_dist_;
   lookahead_dist_initialized_ = false;
+  prev_detour_side_sign_ = 0;
+  detour_active_sec_ = 0.0;
+  has_prev_goal_pos_ = false;
+  was_tunnel_override_ = false;
   if (move_pid_) {
-    move_pid_->setSumError(0.0);
+    move_pid_->reset();
   }
   if (heading_pid_) {
-    heading_pid_->setSumError(0.0);
+    heading_pid_->reset();
   }
   // Add callback for dynamic parameters
   auto node = node_.lock();
@@ -355,8 +359,9 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   if (tunnel_assist_ && tunnel_assist_->isEnabled()) {
     const TunnelStepOutput tunnel_out = tunnel_assist_->step(global_plan_, pose, velocity);
     if (tunnel_out.override_velocity) {
+      was_tunnel_override_ = true;
       if (move_pid_) {
-        move_pid_->setSumError(0.0);
+        move_pid_->reset();
       }
       geometry_msgs::msg::TwistStamped cmd_vel;
       cmd_vel.header = pose.header;
@@ -424,7 +429,17 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
     }
   }
 
-  auto lin_vel = move_pid_->calculate(lin_dist, 0);
+  if (was_tunnel_override_) {
+    was_tunnel_override_ = false;
+    if (move_pid_) {
+      move_pid_->reset();
+    }
+    if (heading_pid_) {
+      heading_pid_->reset();
+    }
+  }
+
+  auto lin_vel = std::max(0.0, move_pid_->calculate(lin_dist, 0));
   auto angular_vel = enable_rotation_ ? heading_pid_->calculate(angle_to_goal, 0) : 0.0;
 
   applyCurvatureLimitation(
@@ -553,6 +568,17 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
 void OmniPidPursuitController::setPlan(const nav_msgs::msg::Path & path)
 {
   global_plan_ = path;
+  if (!path.poses.empty()) {
+    const double gx = path.poses.back().pose.position.x;
+    const double gy = path.poses.back().pose.position.y;
+    if (!has_prev_goal_pos_ || std::hypot(gx - prev_goal_x_, gy - prev_goal_y_) > 0.25) {
+      detour_active_sec_ = 0.0;
+      prev_detour_side_sign_ = 0;
+      prev_goal_x_ = gx;
+      prev_goal_y_ = gy;
+      has_prev_goal_pos_ = true;
+    }
+  }
   if (tunnel_assist_ && tunnel_assist_->isEnabled()) {
     tunnel_assist_->onNewGlobalPlan(path);
   }
@@ -1074,6 +1100,8 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
 {
   rcl_interfaces::msg::SetParametersResult result;
   std::lock_guard<std::mutex> lock_reinit(mutex_);
+  bool move_pid_changed = false;
+  bool heading_pid_changed = false;
 
   for (const auto & parameter : parameters) {
     const auto & type = parameter.get_type();
@@ -1082,16 +1110,22 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
     if (type == ParameterType::PARAMETER_DOUBLE) {
       if (name == plugin_name_ + ".translation_kp") {
         translation_kp_ = parameter.as_double();
+        move_pid_changed = true;
       } else if (name == plugin_name_ + ".translation_ki") {
         translation_ki_ = parameter.as_double();
+        move_pid_changed = true;
       } else if (name == plugin_name_ + ".translation_kd") {
         translation_kd_ = parameter.as_double();
+        move_pid_changed = true;
       } else if (name == plugin_name_ + ".rotation_kp") {
         rotation_kp_ = parameter.as_double();
+        heading_pid_changed = true;
       } else if (name == plugin_name_ + ".rotation_ki") {
         rotation_ki_ = parameter.as_double();
+        heading_pid_changed = true;
       } else if (name == plugin_name_ + ".rotation_kd") {
         rotation_kd_ = parameter.as_double();
+        heading_pid_changed = true;
       } else if (name == plugin_name_ + ".transform_tolerance") {
         double transform_tolerance = parameter.as_double();
         transform_tolerance_ = tf2::durationFromSec(transform_tolerance);
@@ -1113,12 +1147,16 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         approach_velocity_scaling_dist_ = parameter.as_double();
       } else if (name == plugin_name_ + ".v_linear_max") {
         v_linear_max_ = parameter.as_double();
+        move_pid_changed = true;
       } else if (name == plugin_name_ + ".v_linear_min") {
         v_linear_min_ = parameter.as_double();
+        move_pid_changed = true;
       } else if (name == plugin_name_ + ".v_angular_max") {
         v_angular_max_ = parameter.as_double();
+        heading_pid_changed = true;
       } else if (name == plugin_name_ + ".v_angular_min") {
         v_angular_min_ = parameter.as_double();
+        heading_pid_changed = true;
       } else if (name == plugin_name_ + ".curvature_min") {
         curvature_min_ = parameter.as_double();
       } else if (name == plugin_name_ + ".curvature_max") {
@@ -1179,6 +1217,15 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         enable_soft_costmap_repulsion_ = parameter.as_bool();
       }
     }
+  }
+  if (move_pid_changed) {
+    move_pid_ = std::make_shared<PID>(
+      control_duration_, v_linear_max_, v_linear_min_, translation_kp_, translation_kd_,
+      translation_ki_);
+  }
+  if (heading_pid_changed) {
+    heading_pid_ = std::make_shared<PID>(
+      control_duration_, v_angular_max_, v_angular_min_, rotation_kp_, rotation_kd_, rotation_ki_);
   }
   result.successful = true;
   return result;

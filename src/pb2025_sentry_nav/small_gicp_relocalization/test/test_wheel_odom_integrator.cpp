@@ -100,3 +100,22 @@ TEST(WheelOdomIntegratorTest, RejectsStaleGimbalYawOrInsufficientCoverage)
   const auto m_short = integ.consumeWindow(2.0, 2.5, 0.0, 0.0);
   EXPECT_FALSE(m_short.valid);
 }
+
+TEST(WheelOdomIntegratorTest, RejectsWindowWhenFrontSamplesWereEvicted)
+{
+  WheelOdomIntegratorParams params;
+  params.min_coverage_ratio = 0.60;
+  params.max_buffer_samples = 500;  // 5.0 s at 100 Hz
+  params.max_sample_dt_sec = 0.25;
+  WheelOdomIntegrator integ(params);
+
+  for (int i = 0; i <= 600; ++i) {
+    const double t = i * 0.01;  // 0.0 .. 6.0 s -> front samples 0.0 .. ~1.0 s evicted
+    integ.pushGimbalRelYaw(t, 0.0);
+    integ.pushChassisTwist(t, 1.0, 0.0, 0.0);
+  }
+
+  // Remaining buffer covers [~1.0, 6.0], which is > 80% of [0.0, 5.8], but start was evicted.
+  const auto meas = integ.consumeWindow(0.0, 5.8, 0.0, 0.0);
+  EXPECT_FALSE(meas.valid);
+}

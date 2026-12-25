@@ -333,6 +333,10 @@ private:
   double detour_max_duration_sec_{3.0};
   int prev_detour_side_sign_{0};
   double detour_active_sec_{0.0};
+  bool has_prev_goal_pos_{false};
+  double prev_goal_x_{0.0};
+  double prev_goal_y_{0.0};
+  bool was_tunnel_override_{false};
   tf2::Duration transform_tolerance_;
 
   nav_msgs::msg::Path global_plan_;

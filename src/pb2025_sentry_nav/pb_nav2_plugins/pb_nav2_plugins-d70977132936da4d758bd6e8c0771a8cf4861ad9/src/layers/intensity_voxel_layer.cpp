@@ -102,6 +102,7 @@ void IntensityVoxelLayer::reset()
 {
   ObstacleLayer::reset();
   resetMaps();
+  has_prev_active_bounds_ = false;
 }
 
 void IntensityVoxelLayer::resetMaps()
@@ -127,21 +128,32 @@ void IntensityVoxelLayer::updateBounds(
   // reset maps each iteration
   resetMaps();
 
+  // Always touch previous active bounds (obstacles, cleared cells, soft costs) even if now
+  // empty or disabled, so non-rolling global_costmap clears expired plugs and ghosts.
+  if (has_prev_active_bounds_) {
+    touch(prev_active_min_x_, prev_active_min_y_, min_x, min_y, max_x, max_y);
+    touch(prev_active_max_x_, prev_active_max_y_, min_x, min_y, max_x, max_y);
+    has_prev_active_bounds_ = false;
+  }
+
   // if not enabled, stop here
   if (!enabled_) {
-    has_prev_soft_bounds_ = false;
     return;
   }
 
-  if (has_prev_soft_bounds_) {
-    touch(prev_soft_min_x_, prev_soft_min_y_, min_x, min_y, max_x, max_y);
-    touch(prev_soft_max_x_, prev_soft_max_y_, min_x, min_y, max_x, max_y);
-  }
-  has_prev_soft_bounds_ = false;
-  double cur_soft_min_x = std::numeric_limits<double>::infinity();
-  double cur_soft_min_y = std::numeric_limits<double>::infinity();
-  double cur_soft_max_x = -std::numeric_limits<double>::infinity();
-  double cur_soft_max_y = -std::numeric_limits<double>::infinity();
+  bool has_cur_active = false;
+  double cur_active_min_x = std::numeric_limits<double>::infinity();
+  double cur_active_min_y = std::numeric_limits<double>::infinity();
+  double cur_active_max_x = -std::numeric_limits<double>::infinity();
+  double cur_active_max_y = -std::numeric_limits<double>::infinity();
+  auto recordActive = [&](double px, double py) {
+    if (px < cur_active_min_x) cur_active_min_x = px;
+    if (py < cur_active_min_y) cur_active_min_y = py;
+    if (px > cur_active_max_x) cur_active_max_x = px;
+    if (py > cur_active_max_y) cur_active_max_y = py;
+    has_cur_active = true;
+    touch(px, py, min_x, min_y, max_x, max_y);
+  };
 
   // get the maximum sized window required to operate
   useExtraBounds(min_x, min_y, max_x, max_y);
@@ -192,11 +204,7 @@ void IntensityVoxelLayer::updateBounds(
           const unsigned char cost =
             static_cast<unsigned char>(std::clamp(std::lround(inten_d), 1L, 220L));
           soft_cost_cells_.push_back(SoftCostCell{smx, smy, cost});
-          if (px < cur_soft_min_x) cur_soft_min_x = px;
-          if (py < cur_soft_min_y) cur_soft_min_y = py;
-          if (px > cur_soft_max_x) cur_soft_max_x = px;
-          if (py > cur_soft_max_y) cur_soft_max_y = py;
-          touch(px, py, min_x, min_y, max_x, max_y);
+          recordActive(px, py);
         }
         return;
       }
@@ -208,7 +216,7 @@ void IntensityVoxelLayer::updateBounds(
         unsigned int cmx, cmy;
         if (worldToMap(px, py, cmx, cmy)) {
           cleared_cells_.emplace_back(cmx, cmy);
-          touch(px, py, min_x, min_y, max_x, max_y);
+          recordActive(px, py);
         }
         return;
       }
@@ -225,7 +233,7 @@ void IntensityVoxelLayer::updateBounds(
       if (voxel_grid_.markVoxelInMap(mx, my, mz, mark_threshold_)) {
         unsigned int index = getIndex(mx, my);
         costmap_[index] = LETHAL_OBSTACLE;
-        touch(px, py, min_x, min_y, max_x, max_y);
+        recordActive(px, py);
       }
     };
 
@@ -309,12 +317,12 @@ void IntensityVoxelLayer::updateBounds(
     voxel_pub_->publish(grid_msg);
   }
 
-  if (!soft_cost_cells_.empty()) {
-    prev_soft_min_x_ = cur_soft_min_x;
-    prev_soft_min_y_ = cur_soft_min_y;
-    prev_soft_max_x_ = cur_soft_max_x;
-    prev_soft_max_y_ = cur_soft_max_y;
-    has_prev_soft_bounds_ = true;
+  if (has_cur_active) {
+    prev_active_min_x_ = cur_active_min_x;
+    prev_active_min_y_ = cur_active_min_y;
+    prev_active_max_x_ = cur_active_max_x;
+    prev_active_max_y_ = cur_active_max_y;
+    has_prev_active_bounds_ = true;
   }
 
   updateFootprint(robot_x, robot_y, robot_yaw, min_x, min_y, max_x, max_y);

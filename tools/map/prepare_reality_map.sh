@@ -66,9 +66,19 @@ resolve_pcd_file() {
         return
     fi
 
+    # Prefer the newest non-empty PCD across POINT_LIO_PCD_DIR by mtime so periodic snapshots
+    # or closed-loop scans_isam2.pcd are never shadowed by a stale older scans.pcd.
+    local latest_pcd=""
+    if [[ -d "$POINT_LIO_PCD_DIR" ]]; then
+        latest_pcd="$(find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name '*.pcd' -size +0c -printf '%T@ %p\n' 2>/dev/null \
+            | sort -nr | head -n 1 | cut -d' ' -f2-)"
+    fi
+    if [[ -n "$latest_pcd" && -f "$latest_pcd" ]]; then
+        echo "$latest_pcd"
+        return
+    fi
+
     local candidates=(
-        "$POINT_LIO_PCD_DIR/scans.pcd"
-        "$POINT_LIO_PCD_DIR/scan.pcd"
         "$PWD/scans.pcd"
         "$PWD/scan.pcd"
     )
@@ -80,18 +90,6 @@ resolve_pcd_file() {
             return
         fi
     done
-
-    # Fallback: newest periodic snapshot scans_*.pcd if point_lio was interrupted before final write
-    local latest_snap=""
-    if [[ -d "$POINT_LIO_PCD_DIR" ]]; then
-        latest_snap="$(find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name 'scans_*.pcd' -size +0c -printf '%T@ %p\n' 2>/dev/null \
-            | sort -nr | head -n 1 | cut -d' ' -f2-)"
-    fi
-    if [[ -n "$latest_snap" && -f "$latest_snap" ]]; then
-        log "WARNING: Final scans.pcd not found; falling back to latest periodic snapshot: $latest_snap" >&2
-        echo "$latest_snap"
-        return
-    fi
 
     die "No PCD file found. Pass --pcd /path/to/scans.pcd"
 }

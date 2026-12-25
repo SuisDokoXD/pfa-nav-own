@@ -98,7 +98,7 @@ if [[ "$SAVE_LOG" == "1" ]]; then
   mkdir -p "$LOG_DIR"
   LOG_FILE="$LOG_DIR/match2_prior_$(date +%Y%m%d_%H%M%S).log"
   echo "[阶段 4] 终端日志同步写入: $LOG_FILE"
-  exec > >(tee -a "$LOG_FILE") 2>&1
+  exec > >(tee -i -a "$LOG_FILE") 2>&1
 fi
 
 exec "${cmd[@]}"

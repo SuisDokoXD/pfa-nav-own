@@ -439,7 +439,15 @@ def generate_launch_description():
             "use_voxel_clearance": use_voxel_clearance,
             "voxel_clearance_params_file": voxel_clearance_params_file,
             "use_tunnel_align": use_tunnel_align,
-            "tunnel_mode": tunnel_mode,
+            "tunnel_mode": PythonExpression(
+                [
+                    "'controller' if ('",
+                    robot_model,
+                    "' == 'new_sentry_robot' and '",
+                    tunnel_mode,
+                    "'.lower() == 'controller') else 'supervisor'",
+                ]
+            ),
             "use_sim_cboard_emulator": use_sim_cboard_emulator,
             "tunnel_align_params_file": tunnel_align_params_file,
             "tunnel_align_nav2_override_file": tunnel_align_nav2_override_file,

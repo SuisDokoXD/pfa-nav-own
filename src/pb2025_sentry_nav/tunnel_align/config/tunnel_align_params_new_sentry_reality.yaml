@@ -73,7 +73,7 @@ tunnel_align_supervisor:
     lateral_kd: 0.30
     lateral_max_decel: 1.8
     max_lateral_speed: 0.60
-    min_entry_lateral_speed: 0.22
+    min_entry_lateral_speed: 0.36
     entry_centering_timeout_sec: 0.85
     lateral_ema_alpha: 0.55
     lateral_deadband_m: 0.002
@@ -169,4 +169,3 @@ tunnel_align_supervisor:
     spin_clear_half_length: 0.42
     spin_clear_half_width: 0.40
     spin_clear_min_points: 3
-    imu_offset_filter_alpha: 0.2

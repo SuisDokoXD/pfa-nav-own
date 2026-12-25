@@ -444,7 +444,7 @@ def generate_launch_description():
                 PythonLaunchDescriptionSource(
                     os.path.join(launch_dir, "localization_launch.py")
                 ),
-                condition=IfCondition(PythonExpression(["not ", slam])),
+                condition=IfCondition(PythonExpression(["'", slam, "'.lower() != 'true'"])),
                 launch_arguments={
                     "namespace": namespace,
                     "map": map_yaml_file,
@@ -464,7 +464,15 @@ def generate_launch_description():
                 name="tunnel_mask_publisher",
                 output="screen",
                 condition=IfCondition(
-                    PythonExpression(["(not ", slam, ") and ", use_tunnel_align])
+                    PythonExpression(
+                        [
+                            "'",
+                            slam,
+                            "'.lower() != 'true' and '",
+                            use_tunnel_align,
+                            "'.lower() == 'true'",
+                        ]
+                    )
                 ),
                 parameters=[
                     {
@@ -490,7 +498,7 @@ def generate_launch_description():
                     "voxel_clearance_params_file": voxel_clearance_params_file,
                     "voxel_publish_free_cells_ext": use_isam2_loop_closure,
                     "voxel_prior_map_topic": PythonExpression(
-                        ["'map' if not ", slam, " else ''"]
+                        ["'map' if '", slam, "'.lower() != 'true' else ''"]
                     ),
                     "enable_smoother": enable_smoother,
                     "enable_waypoint_follower": enable_waypoint_follower,

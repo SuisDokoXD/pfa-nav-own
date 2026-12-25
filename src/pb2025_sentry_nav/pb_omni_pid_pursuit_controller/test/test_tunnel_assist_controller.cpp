@@ -795,4 +795,99 @@ TEST(Live3DRaiseArbitrationTest, OverridesOverPaintedMaskOnlyWhenLoweredSeenAndD
   EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
 }
 
+TEST(TunnelAssistControllerTest, Live3DRaiseDoesNotSnapBackToMaskWhenReachingTop)
+{
+  RaiseOverheadInputs in;
+  in.use_live_3d_raise_clearance = true;
+  in.using_static_mask = true;
+  in.has_fresh_live_3d = true;
+  in.lifter_valid = true;
+  in.lifter_pos = 1;
+  in.saw_live_3d_beam = true;
+  in.mask_overhead = true;
+  in.live_3d_overhead = false;
+  in.clear_confirm_sec = 0.25;
+
+  RaiseOverheadState st;
+  in.now_sec = 10.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 10.26;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_TRUE(st.live_3d_cleared_mask_rim);
+
+  // Reaches TOP (pos == 0) while still inside over-painted static mask rim -> MUST stay clear!
+  in.lifter_pos = 0;
+  in.now_sec = 10.60;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_TRUE(st.live_3d_cleared_mask_rim);
+
+  // If live 3D suddenly sees a real beam again -> immediately re-blocks!
+  in.live_3d_overhead = true;
+  in.now_sec = 10.70;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_FALSE(st.live_3d_cleared_mask_rim);
+
+  // Clear again -> raise latch resets cleanly once robot exits the static mask rim.
+  in.lifter_pos = 1;
+  in.live_3d_overhead = false;
+  in.now_sec = 11.00;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(in, st));
+  in.now_sec = 11.30;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+  in.lifter_pos = 0;
+  in.mask_overhead = false;
+  in.now_sec = 11.60;
+  EXPECT_FALSE(evaluateOverheadBlockedForRaise(in, st));
+  EXPECT_FALSE(st.live_3d_cleared_mask_rim);
+}
+
+TEST(TunnelAssistControllerTest, MidTraverseLowerRetriesAfterTimeout)
+{
+  MidTraverseLiftFlags flags;
+  MidTraverseLiftInputs in;
+  in.lifter_pos = 0;
+  in.beam_phase = BeamPhase::BEFORE_BEAM;
+  in.beam_entering = true;
+  in.lifter_timeout_sec = 4.5;
+
+  in.now_sec = 1.0;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::COMMAND_LOWER);
+  in.now_sec = 1.5;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::HOLD_LOWER_PENDING);
+  in.now_sec = 2.6;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::COMMAND_LOWER);
+  in.now_sec = 3.0;
+  EXPECT_EQ(evaluateMidTraverseLower(in, flags), MidTraverseLowerAction::HOLD_LOWER_PENDING);
+}
+
+TEST(TunnelAssistControllerTest, UnknownLifterPos3NotTreatedAsLowered)
+{
+  WatchdogSafetyInputs win;
+  win.state = TunnelState::EXIT_RESTORE;
+  win.lifter_valid = true;
+  win.lifter_pos = 3;
+  win.lifter_stationary = true;
+  win.enable_lifter_control = true;
+  win.overhead_low = false;
+  win.spin_zone_blocked = false;
+  const WatchdogSafetyAction act = evaluateIdleWatchdogSafety(win);
+  EXPECT_FALSE(act.command_raise_top);
+
+  RaiseOverheadInputs rin;
+  rin.use_live_3d_raise_clearance = true;
+  rin.using_static_mask = true;
+  rin.has_fresh_live_3d = true;
+  rin.lifter_valid = true;
+  rin.lifter_pos = 3;
+  rin.saw_live_3d_beam = true;
+  rin.mask_overhead = true;
+  rin.live_3d_overhead = false;
+  rin.clear_confirm_sec = 0.25;
+  RaiseOverheadState rst;
+  rin.now_sec = 1.0;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(rin, rst));
+  rin.now_sec = 2.0;
+  EXPECT_TRUE(evaluateOverheadBlockedForRaise(rin, rst));
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

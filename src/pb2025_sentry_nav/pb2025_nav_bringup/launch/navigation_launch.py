@@ -271,7 +271,7 @@ def generate_launch_description():
     )
 
     start_terrain_analysis_cmd = Node(
-        condition=IfCondition(PythonExpression(["not ", use_voxel_clearance])),
+        condition=IfCondition(PythonExpression(["'", use_voxel_clearance, "'.lower() != 'true'"])),
         package="terrain_analysis",
         executable="terrainAnalysis",
         name="terrain_analysis",
@@ -283,7 +283,7 @@ def generate_launch_description():
     )
 
     start_terrain_analysis_ext_cmd = Node(
-        condition=IfCondition(PythonExpression(["not ", use_voxel_clearance])),
+        condition=IfCondition(PythonExpression(["'", use_voxel_clearance, "'.lower() != 'true'"])),
         package="terrain_analysis_ext",
         executable="terrainAnalysisExt",
         name="terrain_analysis_ext",
@@ -339,7 +339,15 @@ def generate_launch_description():
 
     start_tunnel_align_supervisor_cmd = Node(
         condition=IfCondition(
-            PythonExpression([use_tunnel_align, " and '", tunnel_mode, "'.lower() != 'controller'"])
+            PythonExpression(
+                [
+                    "'",
+                    use_tunnel_align,
+                    "'.lower() == 'true' and '",
+                    tunnel_mode,
+                    "'.lower() != 'controller'",
+                ]
+            )
         ),
         package="tunnel_align",
         executable="tunnel_align_supervisor_node",
@@ -353,7 +361,15 @@ def generate_launch_description():
 
     start_sim_cboard_emulator_cmd = Node(
         condition=IfCondition(
-            PythonExpression([use_tunnel_align, " and ", use_sim_cboard_emulator])
+            PythonExpression(
+                [
+                    "'",
+                    use_tunnel_align,
+                    "'.lower() == 'true' and '",
+                    use_sim_cboard_emulator,
+                    "'.lower() == 'true'",
+                ]
+            )
         ),
         package="tunnel_align",
         executable="sim_cboard_emulator_node",

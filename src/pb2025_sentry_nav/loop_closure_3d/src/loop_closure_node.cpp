@@ -328,6 +328,9 @@ LoopClosureNode::LoopClosureNode(const rclcpp::NodeOptions & options)
     "map_reproject_trans_thresh_m", map_raster_params_.reproject_trans_thresh_m);
   map_raster_params_.reproject_yaw_thresh_deg = this->declare_parameter<double>(
     "map_reproject_yaw_thresh_deg", map_raster_params_.reproject_yaw_thresh_deg);
+  // Center the robot-clear disc on the chassis/gimbal axis rather than the off-center LiDAR.
+  map_raster_params_.robot_clear_offset_x_m = -wheel_lever_arm_x_m_;
+  map_raster_params_.robot_clear_offset_y_m = -wheel_lever_arm_y_m_;
   map_publish_period_sec_ =
     std::max(0.1, this->declare_parameter<double>("map_publish_period_sec", 0.5));
   dynamic_mask_radius_m_ =

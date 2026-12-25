@@ -79,11 +79,11 @@ private:
   };
   std::vector<std::pair<unsigned int, unsigned int>> cleared_cells_;
   std::vector<SoftCostCell> soft_cost_cells_;
-  bool has_prev_soft_bounds_{false};
-  double prev_soft_min_x_{0.0};
-  double prev_soft_min_y_{0.0};
-  double prev_soft_max_x_{0.0};
-  double prev_soft_max_y_{0.0};
+  bool has_prev_active_bounds_{false};
+  double prev_active_min_x_{0.0};
+  double prev_active_min_y_{0.0};
+  double prev_active_max_x_{0.0};
+  double prev_active_max_y_{0.0};
   double last_robot_x_{0.0};
   double last_robot_y_{0.0};
   rclcpp::Publisher<nav2_msgs::msg::VoxelGrid>::SharedPtr voxel_pub_;

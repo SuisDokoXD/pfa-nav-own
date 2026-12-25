@@ -129,6 +129,7 @@ def generate_launch_description():
                     launch_arguments={
                         "namespace": TextSubstitution(text=robot_name),
                         "rviz_config": rviz_config_file,
+                        "use_sim_time": "True",
                     }.items(),
                 ),
                 IncludeLaunchDescription(

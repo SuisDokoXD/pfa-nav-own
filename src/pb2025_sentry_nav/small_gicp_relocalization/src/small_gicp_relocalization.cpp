@@ -942,7 +942,8 @@ void SmallGicpRelocalizationNode::performRegistration()
     // Layer 1: strip dynamic/parked non-map vehicle clusters BEFORE covariance estimation & GICP.
     // Automatically bypassed during warmup or consecutive non-convergence so recovery never strips walls.
     if (dyn_filter_params_.enable) {
-      const bool bypass_dyn = smoother_->inWarmup() || reg_consec_not_converged_ >= 2;
+      const bool bypass_dyn =
+        smoother_->inWarmup() || reg_consec_not_converged_ >= 2 || reg_consec_poor_fit_ >= 2;
       const bool pub_dyn =
         dynamic_cloud_pub_ && (dynamic_cloud_pub_->get_subscription_count() > 0);
       const auto t_dyn0 = std::chrono::steady_clock::now();
@@ -983,7 +984,8 @@ void SmallGicpRelocalizationNode::performRegistration()
 
     // Note: unused source_tree_ removed (GICPFactor::linearize queries target_tree_ only).
     const bool in_warmup = smoother_->inWarmup();
-    const bool wide_recovery = in_warmup || reg_consec_not_converged_ >= 3;
+    const bool wide_recovery =
+      in_warmup || reg_consec_not_converged_ >= 3 || reg_consec_poor_fit_ >= 3;
     register_->reduction.num_threads = num_threads_;
     register_->rejector.max_dist_sq =
       wide_recovery ? std::max(max_dist_sq_, warmup_max_dist_sq_) : max_dist_sq_;

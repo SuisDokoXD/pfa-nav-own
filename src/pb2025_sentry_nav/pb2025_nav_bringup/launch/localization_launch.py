@@ -150,7 +150,7 @@ def generate_launch_description():
     )
 
     load_nodes = GroupAction(
-        condition=IfCondition(PythonExpression(["not ", use_composition])),
+        condition=IfCondition(PythonExpression(["'", use_composition, "'.lower() != 'true'"])),
         actions=[
             Node(
                 package="sensor_scan_generation",

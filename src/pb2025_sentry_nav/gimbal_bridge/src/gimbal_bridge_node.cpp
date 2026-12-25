@@ -67,7 +67,7 @@ public:
 
     // chassis velocity: linear.x/y -> vx/vy, angular.z -> vw
     sub_cmd_vel_ = create_subscription<geometry_msgs::msg::Twist>(
-      "/cmd_vel", 10, [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
+      "cmd_vel", 10, [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (
           std::isfinite(msg->linear.x) && std::isfinite(msg->linear.y) &&
@@ -90,7 +90,7 @@ public:
 
     // gimbal aim: x -> yaw, y -> pitch, z -> mode
     sub_aim_ = create_subscription<geometry_msgs::msg::Vector3>(
-      "/gimbal_aim", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
+      "gimbal_aim", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         cmd_.yaw = sanitizeFiniteFloat(msg->x, cmd_.yaw);
         cmd_.pitch = sanitizeFiniteFloat(msg->y, cmd_.pitch);
@@ -99,14 +99,14 @@ public:
 
     // lifter target: 0 top, 1 bottom, 2 middle, 255 no change
     sub_lifter_ = create_subscription<std_msgs::msg::UInt8>(
-      "/lifter_cmd", 10, [this](const std_msgs::msg::UInt8::SharedPtr msg) {
+      "lifter_cmd", 10, [this](const std_msgs::msg::UInt8::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         cmd_.lifter_cmd = msg->data;
       });
 
     // tunnel heading alignment: x -> target angle (deg), y -> enable
     sub_align_ = create_subscription<geometry_msgs::msg::Vector3>(
-      "/tunnel_align", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
+      "tunnel_align", 10, [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         const bool req_active = std::isfinite(msg->y) && (msg->y != 0.0);
         if (req_active && std::isfinite(msg->x)) {
@@ -126,26 +126,26 @@ public:
       });
 
     sub_enable_ = create_subscription<std_msgs::msg::Bool>(
-      "/auto_aim_enable", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) {
+      "auto_aim_enable", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         cmd_.enable = msg->data;
       });
 
-    pub_state_ = create_publisher<sensor_msgs::msg::Imu>("/gimbal_state", 10);
-    pub_rate_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rx_hz", 10);
+    pub_state_ = create_publisher<sensor_msgs::msg::Imu>("gimbal_state", 10);
+    pub_rate_ = create_publisher<std_msgs::msg::Float32>("gimbal_rx_hz", 10);
     pub_connected_ = create_publisher<std_msgs::msg::Bool>(
-      "/gimbal_connected", rclcpp::QoS(1).transient_local());
+      "gimbal_connected", rclcpp::QoS(1).transient_local());
     // [lifter_current_pos, is_transformable, transform_state_centi, tunnel_yaw_aligned]
-    pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("/lifter_state", 10);
+    pub_lifter_ = create_publisher<std_msgs::msg::Int32MultiArray>("lifter_state", 10);
     // V2+fric 63 B extended feedback topics (iSAM2 kinematics + MCU link/status flags)
     pub_chassis_twist_ =
-      create_publisher<geometry_msgs::msg::TwistStamped>("/chassis_odom_twist", 10);
-    pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("/gimbal_rel_yaw", 10);
-    pub_lifter_height_m_ = create_publisher<std_msgs::msg::Float32>("/lifter_height_m", 10);
+      create_publisher<geometry_msgs::msg::TwistStamped>("chassis_odom_twist", 10);
+    pub_gimbal_rel_yaw_ = create_publisher<std_msgs::msg::Float32>("gimbal_rel_yaw", 10);
+    pub_lifter_height_m_ = create_publisher<std_msgs::msg::Float32>("lifter_height_m", 10);
     if (publish_compat_lifter_joint_rad_) {
-      pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("/lifter_joint_rad", 10);
+      pub_lifter_joint_rad_ = create_publisher<std_msgs::msg::Float32>("lifter_joint_rad", 10);
     }
-    pub_mcu_flags_ = create_publisher<std_msgs::msg::UInt8>("/mcu_feedback_flags", 10);
+    pub_mcu_flags_ = create_publisher<std_msgs::msg::UInt8>("mcu_feedback_flags", 10);
 
     publishConnected(false);
     RCLCPP_INFO(
@@ -393,7 +393,9 @@ private:
             frames_since += static_cast<int>(parsed);
             const auto rx_now = Clock::now();
             const double rx_sec = std::chrono::duration<double>(rx_now.time_since_epoch()).count();
-            for (const auto & frame : rx_frames) {
+            for (std::size_t idx = 0; idx < rx_frames.size(); ++idx) {
+              const auto & frame = rx_frames[idx];
+              const bool is_newest = (idx + 1U == rx_frames.size());
               const float height_m = frame.lifterHeightMeters();
               const float transform_pct =
                 computeLifterPercent(height_m, lifter_h_min_m_, lifter_h_max_m_);
@@ -411,7 +413,7 @@ private:
               const double since_pub = has_prev_state
                 ? std::chrono::duration<double>(rx_now - last_pub).count()
                 : 1e9;
-              if (state_edge || since_pub >= min_pub_period_sec) {
+              if (state_edge || (is_newest && since_pub >= min_pub_period_sec)) {
                 publishState(frame, filtered_xfm, transform_pct);
                 last_pub = rx_now;
                 has_prev_state = true;
@@ -449,8 +451,61 @@ private:
         }
 
         const VisionToGimbal tx = buildSafeTxFrame(snap, safety_cfg_, tx_seq_++);
-        const ssize_t w = ::write(fd_, &tx, sizeof(tx));
-        if (w == static_cast<ssize_t>(sizeof(tx))) {
+        const auto * raw_tx = reinterpret_cast<const uint8_t *>(&tx);
+        std::size_t written = 0U;
+        int partial_retries = 0;
+        bool tx_disconnected = false;
+        while (written < sizeof(tx)) {
+          const ssize_t w = ::write(fd_, raw_tx + written, sizeof(tx) - written);
+          if (w > 0) {
+            written += static_cast<std::size_t>(w);
+            continue;
+          }
+          if (w < 0) {
+            const int werr = errno;
+            if (werr == EINTR) {
+              continue;
+            }
+            if (werr == EAGAIN || werr == EWOULDBLOCK) {
+              if (written == 0U) {
+                if (++consecutive_tx_eagain >= tx_stall_limit) {
+                  handleDisconnect(
+                    "TX stalled (EAGAIN)", werr, acc, has_prev_state, consecutive_tx_eagain);
+                  next_reconnect = Clock::now() + reconnect_period;
+                  tx_disconnected = true;
+                }
+                break;
+              }
+              if (partial_retries < 3) {
+                ++partial_retries;
+                struct pollfd tx_pfd{};
+                tx_pfd.fd = fd_;
+                tx_pfd.events = POLLOUT;
+                if (::poll(&tx_pfd, 1, 5) > 0) {
+                  continue;
+                }
+              }
+              handleDisconnect(
+                "TX short write stall", werr, acc, has_prev_state, consecutive_tx_eagain);
+              next_reconnect = Clock::now() + reconnect_period;
+              tx_disconnected = true;
+              break;
+            }
+            handleDisconnect("write error", werr, acc, has_prev_state, consecutive_tx_eagain);
+            next_reconnect = Clock::now() + reconnect_period;
+            tx_disconnected = true;
+            break;
+          }
+          handleDisconnect(
+            "TX short write returned 0", EIO, acc, has_prev_state, consecutive_tx_eagain);
+          next_reconnect = Clock::now() + reconnect_period;
+          tx_disconnected = true;
+          break;
+        }
+        if (tx_disconnected) {
+          continue;
+        }
+        if (written == sizeof(tx)) {
           consecutive_tx_eagain = 0;
           if (print_tx_ && logged_tx < 5) {
             RCLCPP_INFO(
@@ -462,24 +517,6 @@ private:
               tx.tunnelAlignAngleDeg(), tx.crc16);
             ++logged_tx;
           }
-        } else if (w < 0) {
-          const int werr = errno;
-          if (werr == EAGAIN || werr == EWOULDBLOCK) {
-            if (++consecutive_tx_eagain >= tx_stall_limit) {
-              handleDisconnect(
-                "TX stalled (EAGAIN)", werr, acc, has_prev_state, consecutive_tx_eagain);
-              next_reconnect = Clock::now() + reconnect_period;
-              continue;
-            }
-          } else if (werr != EINTR) {
-            handleDisconnect("write error", werr, acc, has_prev_state, consecutive_tx_eagain);
-            next_reconnect = Clock::now() + reconnect_period;
-            continue;
-          }
-        } else {
-          RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), 2000,
-            "serial write short: %zd/%zu", w, sizeof(tx));
         }
       }
 
