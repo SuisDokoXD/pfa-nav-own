@@ -2,7 +2,7 @@
 # when use_tunnel_align:=True and tunnel_mode:=controller.
 #
 # Mirrors nav2_tunnel_controller_override_new_sentry.yaml (simulation) with real-hardware
-# calibrated parameters (measured low-posture horizontal Mid-360 ground height = 0.2000 m).
+# calibrated parameters (bag-calibrated horizontal Mid-360 ground height: TOP=0.2434 m, BOTTOM=0.1540 m).
 
 voxel_clearance:
   ros__parameters:

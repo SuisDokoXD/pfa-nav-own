@@ -14,7 +14,9 @@
 
 #include "pb_teleop_twist_joy/pb_teleop_twist_joy.hpp"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 
 namespace pb_teleop_twist_joy
 {
@@ -114,7 +116,7 @@ double TeleopTwistJoyNode::getVal(
   auto scale_it = scale_map.find(fieldname);
 
   if (
-    axis_it == axis_map.end() || axis_it->second == -1L || scale_it == scale_map.end() ||
+    axis_it == axis_map.end() || axis_it->second < 0L || scale_it == scale_map.end() ||
     static_cast<int>(joy_msg->axes.size()) <= axis_it->second) {
     return 0.0;
   }
@@ -126,26 +128,42 @@ void TeleopTwistJoyNode::fillShootMsg(
   const sensor_msgs::msg::Joy::SharedPtr joy_msg, const std::string & which_map,
   example_interfaces::msg::UInt8 * shoot_msg)
 {
-  shoot_msg->data = getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "shoot");
+  auto axis_it = axis_gimbal_map_.find("shoot");
+  if (axis_it == axis_gimbal_map_.end() || axis_it->second < 0L) {
+    return;
+  }
+  const double raw = getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "shoot");
+  const double clamped = std::isfinite(raw) ? std::clamp(raw, 0.0, 255.0) : 0.0;
+  shoot_msg->data = static_cast<uint8_t>(clamped);
   shoot_pub_->publish(*shoot_msg);
 }
 
 void TeleopTwistJoyNode::joyCallback(const sensor_msgs::msg::Joy::SharedPtr joy_msg)
 {
-  // Calculate the frequency of the callback function
-  static auto last_time = this->now();
+  // Calculate the frequency of the callback function (member state, clamped against clock jumps)
   auto current_time = this->now();
-  dt_ = (current_time - last_time).seconds();
-  last_time = current_time;
+  if (has_last_joy_time_) {
+    dt_ = std::clamp((current_time - last_joy_time_).seconds(), 0.0, 0.5);
+  } else {
+    dt_ = 0.0;
+    has_last_joy_time_ = true;
+  }
+  last_joy_time_ = current_time;
 
-  if (
-    enable_turbo_button_ >= 0 && static_cast<int>(joy_msg->buttons.size()) > enable_turbo_button_ &&
-    joy_msg->buttons[enable_turbo_button_]) {
-    sendCmdVelMsg(joy_msg, "turbo");
-  } else if (
-    !require_enable_button_ || (static_cast<int>(joy_msg->buttons.size()) > enable_button_ &&
-                                joy_msg->buttons[enable_button_])) {
-    sendCmdVelMsg(joy_msg, "normal");
+  const bool enabled =
+    !require_enable_button_ ||
+    (enable_button_ >= 0 && static_cast<int>(joy_msg->buttons.size()) > enable_button_ &&
+     joy_msg->buttons[enable_button_]);
+  const bool turbo =
+    enable_turbo_button_ >= 0 &&
+    static_cast<int>(joy_msg->buttons.size()) > enable_turbo_button_ &&
+    joy_msg->buttons[enable_turbo_button_];
+
+  if (enabled) {
+    const std::string which_map = turbo ? "turbo" : "normal";
+    sendCmdVelMsg(joy_msg, which_map);
+    example_interfaces::msg::UInt8 shoot_msg;
+    fillShootMsg(joy_msg, which_map, &shoot_msg);
   } else {
     // When enable button is released, immediately send a single no-motion command
     // in order to stop the robot.
@@ -154,7 +172,6 @@ void TeleopTwistJoyNode::joyCallback(const sensor_msgs::msg::Joy::SharedPtr joy_
       sent_disable_msg_ = false;
     }
   }
-  fillShootMsg(joy_msg, "normal", new example_interfaces::msg::UInt8());
 }
 
 void TeleopTwistJoyNode::sendCmdVelMsg(
@@ -202,15 +219,12 @@ void TeleopTwistJoyNode::fillJointStateMsg(
   const sensor_msgs::msg::Joy::SharedPtr joy_msg, const std::string & which_map,
   sensor_msgs::msg::JointState * joint_state_msg)
 {
-  static double pitch = 0.0;
-  static double yaw = 0.0;
-
-  pitch += getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "pitch") * dt_;
-  yaw += getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "yaw") * dt_;
+  gimbal_pitch_ += getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "pitch") * dt_;
+  gimbal_yaw_ += getVal(joy_msg, axis_gimbal_map_, scale_gimbal_map_[which_map], "yaw") * dt_;
 
   joint_state_msg->header.stamp = this->now();
   joint_state_msg->name = {"gimbal_pitch_joint", "gimbal_yaw_joint"};
-  joint_state_msg->position = {pitch, yaw};
+  joint_state_msg->position = {gimbal_pitch_, gimbal_yaw_};
 }
 
 void TeleopTwistJoyNode::sendGoalPoseAction(
@@ -218,7 +232,7 @@ void TeleopTwistJoyNode::sendGoalPoseAction(
 {
   double x = getVal(joy_msg, axis_chassis_map_, scale_chassis_map_[which_map], "x");
   double y = getVal(joy_msg, axis_chassis_map_, scale_chassis_map_[which_map], "y");
-  if (abs(x) <= 0.1 && abs(y) <= 0.1) {
+  if (std::abs(x) <= 0.1 && std::abs(y) <= 0.1) {
     sent_disable_msg_ = true;
     return;
   }
@@ -226,6 +240,7 @@ void TeleopTwistJoyNode::sendGoalPoseAction(
   geometry_msgs::msg::PoseStamped gimbal_pose;
   gimbal_pose.pose.position.x = x;
   gimbal_pose.pose.position.y = y;
+  gimbal_pose.pose.orientation.w = 1.0;
 
   nav2_msgs::action::NavigateToPose::Goal goal;
   goal.pose.header.stamp = this->now();
@@ -240,18 +255,41 @@ void TeleopTwistJoyNode::sendGoalPoseAction(
       robot_base_frame_.c_str(), ex.what());
     return;
   }
-  static auto last_goal_time = this->now();
   auto current_time = this->now();
-  if ((current_time - last_goal_time).seconds() >= 0.25) {
-    auto goal_handle_future = nav_to_pose_client_->async_send_goal(goal);
-    last_goal_time = current_time;
+  if (!has_last_goal_time_ || (current_time - last_goal_time_).seconds() >= 0.25) {
+    cancel_pending_goal_ = false;
+    rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SendGoalOptions options;
+    options.goal_response_callback =
+      [this](
+        const rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::SharedPtr &
+          goal_handle) {
+        if (!goal_handle) {
+          return;
+        }
+        if (cancel_pending_goal_) {
+          (void)nav_to_pose_client_->async_cancel_goal(goal_handle);
+          return;
+        }
+        active_goal_handle_ = goal_handle;
+      };
+    (void)nav_to_pose_client_->async_send_goal(goal, options);
+    last_goal_time_ = current_time;
+    has_last_goal_time_ = true;
   }
 }
 
 void TeleopTwistJoyNode::sendZeroCommand()
 {
-  if (control_mode_ == "auto_control") {
-    auto goal_handle_future = nav_to_pose_client_->async_cancel_goals_before(this->now());
+  cancel_pending_goal_ = true;
+  if (control_mode_ == "auto_control" && active_goal_handle_) {
+    (void)nav_to_pose_client_->async_cancel_goal(active_goal_handle_);
+    active_goal_handle_.reset();
+  }
+  auto shoot_it = axis_gimbal_map_.find("shoot");
+  if (shoot_it != axis_gimbal_map_.end() && shoot_it->second >= 0L) {
+    example_interfaces::msg::UInt8 zero_shoot;
+    zero_shoot.data = 0U;
+    shoot_pub_->publish(zero_shoot);
   }
   if (publish_stamped_twist_) {
     auto cmd_vel_stamped_msg = std::make_unique<geometry_msgs::msg::TwistStamped>();

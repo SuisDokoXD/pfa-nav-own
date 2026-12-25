@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from action_msgs.msg import GoalStatus
+from builtin_interfaces.msg import Time as TimeMsg
 from online_slam_goal import (
     ROUTE_FORMAT,
     ROUTE_FORMAT_V1,
@@ -38,6 +39,17 @@ class FakeTime:
 
     def __sub__(self, other):
         return SimpleNamespace(nanoseconds=int((self.value - other.value) * 1e9))
+
+    def to_msg(self):
+        sec = int(self.value)
+        nsec = int(round((self.value - sec) * 1e9))
+        if nsec >= 1_000_000_000:
+            sec += 1
+            nsec -= 1_000_000_000
+        elif nsec < 0:
+            sec -= 1
+            nsec += 1_000_000_000
+        return TimeMsg(sec=sec, nanosec=nsec)
 
 
 def make_node(steps, now=100.0):
@@ -564,11 +576,25 @@ class GuiStopTest(unittest.TestCase):
         launcher = GoalLauncher.__new__(GoalLauncher)
         launcher.child = child
 
-        launcher.stop_child()
+        with patch("online_slam_goal_gui.os.name", "posix"):
+            launcher.stop_child()
 
         child.send_signal.assert_called_once_with(signal.SIGINT)
         child.wait.assert_called_once_with(timeout=3)
         child.terminate.assert_not_called()
+        self.assertIsNone(launcher.child)
+
+    def test_gui_stop_child_terminates_on_windows(self):
+        child = Mock()
+        child.poll.side_effect = [None, None, 0]
+        launcher = GoalLauncher.__new__(GoalLauncher)
+        launcher.child = child
+
+        with patch("online_slam_goal_gui.os.name", "nt"):
+            launcher.stop_child()
+
+        child.terminate.assert_called_once()
+        child.send_signal.assert_not_called()
         self.assertIsNone(launcher.child)
 
 

@@ -17,8 +17,8 @@
 ## 操作流程
 
 ```bash
-# 1) 建图（slam 模式）；无裁判系统时加 --test-mode
-./auto_nav/start_reality_online_slam_nav.sh --test-mode
+# 1) 建图（slam 模式）；无裁判系统可参考 match_ops/01_match1_slam_nav/
+./match_ops/01_match1_slam_nav/1_start_slam_and_map.sh
 
 # 2) 走完场地后保存地图
 ros2 service call /map_saver/save_map nav2_msgs/srv/SaveMap \

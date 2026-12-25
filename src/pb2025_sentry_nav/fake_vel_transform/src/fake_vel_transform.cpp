@@ -26,7 +26,7 @@ namespace fake_vel_transform
 
 constexpr double EPSILON = 1e-5;
 constexpr double CONTROLLER_TIMEOUT = 0.5;
-constexpr double TUNNEL_RECOVERY_CONTROLLER_TIMEOUT = 0.08;
+constexpr double TUNNEL_RECOVERY_CONTROLLER_TIMEOUT = 0.20;
 constexpr double TUNNEL_ALIGN_TIMEOUT = 1.0;
 
 FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)

@@ -19,7 +19,7 @@ extern std::vector<V3D> pbody_list;
 extern std::vector<PointVector> Nearest_Points; 
 extern std::shared_ptr<IVoxType> ivox_;                    // localmap in ivox
 extern std::vector<float> pointSearchSqDis;
-extern bool point_selected_surf[100000]; // = {0};
+extern std::vector<std::uint8_t> point_selected_surf;
 extern std::vector<M3D> crossmat_list;
 extern int effct_feat_num;
 extern int k;

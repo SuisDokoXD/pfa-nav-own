@@ -769,6 +769,7 @@ pb_teleop_twist_joy_node:
       roll: -1                    # Disable
       pitch: 4                    # Right thumb stick vertical
       yaw: 3                      # Right thumb stick horizontal
+      shoot: -1                   # Disable joystick firing
     scale_gimbal:
       roll: 0.0
       pitch: -1.0

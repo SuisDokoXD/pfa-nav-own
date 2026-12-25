@@ -66,12 +66,28 @@ resolve_pcd_file() {
         return
     fi
 
-    # Prefer the newest non-empty PCD across POINT_LIO_PCD_DIR by mtime so periodic snapshots
-    # or closed-loop scans_isam2.pcd are never shadowed by a stale older scans.pcd.
+    # Prefer closed-loop scans_isam2.pcd when non-empty and within 10s of (or newer than)
+    # the newest non-open-loop PCD; exclude *open_loop*.pcd from the mtime fallback.
     local latest_pcd=""
+    local latest_ts=0
     if [[ -d "$POINT_LIO_PCD_DIR" ]]; then
-        latest_pcd="$(find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name '*.pcd' -size +0c -printf '%T@ %p\n' 2>/dev/null \
-            | sort -nr | head -n 1 | cut -d' ' -f2-)"
+        local latest_line
+        latest_line="$(find "$POINT_LIO_PCD_DIR" -maxdepth 1 -type f -name '*.pcd' ! -name '*open_loop*.pcd' -size +0c -printf '%T@ %p\n' 2>/dev/null \
+            | sort -nr | head -n 1)"
+        if [[ -n "$latest_line" ]]; then
+            latest_ts="${latest_line%% *}"
+            latest_ts="${latest_ts%%.*}"
+            latest_pcd="${latest_line#* }"
+        fi
+        local isam2_pcd="$POINT_LIO_PCD_DIR/scans_isam2.pcd"
+        if [[ -f "$isam2_pcd" && -s "$isam2_pcd" ]]; then
+            local isam2_ts
+            isam2_ts="$(stat -c %Y "$isam2_pcd" 2>/dev/null || echo 0)"
+            if [[ "$isam2_ts" -ge $((latest_ts - 10)) ]]; then
+                echo "$isam2_pcd"
+                return
+            fi
+        fi
     fi
     if [[ -n "$latest_pcd" && -f "$latest_pcd" ]]; then
         echo "$latest_pcd"

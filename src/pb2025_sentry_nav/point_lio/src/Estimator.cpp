@@ -9,7 +9,7 @@ std::vector<V3D> pbody_list;
 std::vector<PointVector> Nearest_Points;
 std::shared_ptr<IVoxType> ivox_ = nullptr;  // localmap in ivox
 std::vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
-bool point_selected_surf[100000] = {0};
+std::vector<std::uint8_t> point_selected_surf;
 std::vector<M3D> crossmat_list;
 int effct_feat_num = 0;
 int k = 0;
@@ -124,7 +124,8 @@ void h_model_input(
   normvec->resize(time_seq[k]);
   int effect_num_k = 0;
   // 上界与 laserMapping.cpp 里的 resize 一致：越界即停止消耗本段点，不抛异常。
-  const int body_list_size = static_cast<int>(pbody_list.size());
+  const int body_list_size =
+    static_cast<int>(std::min(pbody_list.size(), point_selected_surf.size()));
   for (int j = 0; j < time_seq[k] && idx + j + 1 < body_list_size; j++) {
     PointType & point_body_j = feats_down_body->points[idx + j + 1];
     PointType & point_world_j = feats_down_world->points[idx + j + 1];
@@ -245,7 +246,8 @@ void h_model_output(
   pabcd.setZero();
   normvec->resize(time_seq[k]);
   int effect_num_k = 0;
-  const int body_list_size = static_cast<int>(pbody_list.size());
+  const int body_list_size =
+    static_cast<int>(std::min(pbody_list.size(), point_selected_surf.size()));
   for (int j = 0; j < time_seq[k] && idx + j + 1 < body_list_size; j++) {
     PointType & point_body_j = feats_down_body->points[idx + j + 1];
     PointType & point_world_j = feats_down_world->points[idx + j + 1];
@@ -361,7 +363,8 @@ void h_model_IMU_output(state_output & s, esekfom::dyn_share_modified<double> & 
 {
   std::memset(ekfom_data.satu_check, false, 6);
   ekfom_data.z_IMU.block<3, 1>(0, 0) = angvel_avr - s.omg - s.bg;
-  ekfom_data.z_IMU.block<3, 1>(3, 0) = acc_avr * G_m_s2 / acc_norm - s.acc - s.ba;
+  const double acc_scale = (acc_norm > 1e-6) ? (G_m_s2 / acc_norm) : 1.0;
+  ekfom_data.z_IMU.block<3, 1>(3, 0) = acc_avr * acc_scale - s.acc - s.ba;
   ekfom_data.R_IMU << imu_meas_omg_cov, imu_meas_omg_cov, imu_meas_omg_cov, imu_meas_acc_cov,
     imu_meas_acc_cov, imu_meas_acc_cov;
   if (check_satu) {

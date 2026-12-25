@@ -221,6 +221,7 @@ class OnlineSlamGoal(Node):
         self.goal_sent = False
         self.finished = False
         self.active_goal_uuid = None
+        self.active_goal_handle = None
         self.active_goal_status_seen = False
         self.active_goal_terminal_handled = False
         self.active_goal_sent_at = None
@@ -350,6 +351,11 @@ class OnlineSlamGoal(Node):
                 "请把 RViz Fixed Frame 调整为录点坐标系"
             )
             return
+        if not (math.isfinite(msg.point.x) and math.isfinite(msg.point.y)):
+            self.get_logger().error(
+                f"点击坐标包含 NaN/Inf ({msg.point.x}, {msg.point.y})；本次点击已拒绝"
+            )
+            return
         if self.goal_frame == "map" and (
             self.latest_map is None or self.current_map_id is None
         ):
@@ -365,7 +371,10 @@ class OnlineSlamGoal(Node):
             f"frame={self.goal_frame}"
         )
         if self.save_goal and self.goal_file is not None:
-            self.save_goal_file()
+            if not self.save_goal_file():
+                self.goal_x = None
+                self.goal_y = None
+                return
         if self.record_only:
             self.get_logger().info("仅录点模式完成，不发送导航目标")
             self.finished = True
@@ -392,8 +401,7 @@ class OnlineSlamGoal(Node):
                 except (TypeError, ValueError) as exc:
                     self.get_logger().error(f"无法生成地图身份，已拒绝保存: {exc}")
             if metadata is None:
-                self.finished = True
-                return
+                return False
             data["map"] = metadata
         try:
             self.goal_file.parent.mkdir(parents=True, exist_ok=True)
@@ -402,8 +410,10 @@ class OnlineSlamGoal(Node):
                 encoding="utf-8",
             )
             self.get_logger().info(f"目标点已保存到: {self.goal_file}")
+            return True
         except OSError as exc:
             self.get_logger().error(f"保存目标点失败 {self.goal_file}: {exc}")
+            return False
 
     @staticmethod
     def yaw_from_quaternion(q):
@@ -712,6 +722,7 @@ class OnlineSlamGoal(Node):
             self.get_logger().error("Nav2 拒绝了目标")
             self.finish_route(success=False)
             return
+        self.active_goal_handle = goal_handle
         self.get_logger().info("Nav2 已接受目标，等待结果")
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
@@ -752,12 +763,22 @@ class OnlineSlamGoal(Node):
     def check_action_progress(self):
         if self.active_goal_uuid is None or self.active_goal_terminal_handled:
             return
-        if self.active_goal_status_seen or self.active_goal_wait_warning_sent:
+        if (
+            self.active_goal_status_seen
+            or getattr(self, "active_goal_handle", None) is not None
+        ):
             return
         elapsed = (
             self.get_clock().now() - self.active_goal_sent_at
         ).nanoseconds / 1e9
-        if elapsed >= 5.0:
+        if elapsed >= 20.0:
+            self.get_logger().error(
+                f"已等待 {elapsed:.1f}s 仍未收到该目标的 response/status；"
+                "判定发送超时并结束当前路线"
+            )
+            self.finish_route(success=False)
+            return
+        if not self.active_goal_wait_warning_sent and elapsed >= 5.0:
             self.active_goal_wait_warning_sent = True
             self.get_logger().warn(
                 f"已等待 {elapsed:.1f}s，尚未收到该目标的 response/status；"
@@ -791,6 +812,7 @@ class OnlineSlamGoal(Node):
         self.active_goal_terminal_handled = True
         self.get_logger().info(f"导航结束，状态码: {status}（来源: {source}）")
         self.active_goal_uuid = None
+        self.active_goal_handle = None
 
         if status == GoalStatus.STATUS_SUCCEEDED and self.route_steps:
             self.advance_route()
@@ -906,8 +928,16 @@ def main():
         args.x = float(saved_goal["x"])
         args.y = float(saved_goal["y"])
         args.yaw = float(saved_goal.get("yaw", 0.0))
+        if not (
+            math.isfinite(args.x)
+            and math.isfinite(args.y)
+            and math.isfinite(args.yaw)
+        ):
+            parser.error("目标文件 x/y/yaw 必须是有限数字")
         args.goal_frame = saved_goal["frame"]
-        if args.goal_frame == "map" and saved_goal.get("map") is not None:
+        if args.goal_frame == "map":
+            if saved_goal.get("map") is None:
+                parser.error("map 帧目标文件缺少地图身份 map.map_id；请重新标点")
             try:
                 route_map_id = normalize_map_metadata(saved_goal["map"])["map_id"]
             except ValueError as exc:
@@ -1000,6 +1030,16 @@ def main():
         pass
     finally:
         if rclpy.ok():
+            handle = getattr(node, "active_goal_handle", None)
+            if handle is not None and not node.finished:
+                try:
+                    cancel_future = handle.cancel_goal_async()
+                    rclpy.spin_until_future_complete(
+                        node, cancel_future, timeout_sec=0.5
+                    )
+                except Exception:  # noqa: BLE001 - 收尾路径不允许抛异常
+                    pass
+                node.active_goal_handle = None
             node.shutdown_auto_aim()
         node.destroy_node()
         if rclpy.ok():

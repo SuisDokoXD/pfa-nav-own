@@ -73,6 +73,16 @@ class MapIdentityTest(unittest.TestCase):
         self.assertFalse(legacy)
         self.assertEqual(metadata["map_id"], "abc123")
 
+    def test_numeric_and_scientific_map_id_round_trip_as_str(self):
+        for map_id in ("1234567890123456", "123456e123456789"):
+            with self.subTest(map_id=map_id):
+                meta = dict(MAP_METADATA, map_id=map_id)
+                lines = yaml_map_header("map", meta)
+                data = yaml.safe_load("\n".join(lines))
+                _, parsed, _ = parse_yaml_map_header(data)
+                self.assertIsInstance(parsed["map_id"], str)
+                self.assertEqual(parsed["map_id"], map_id)
+
     def test_legacy_yaml_is_reported_as_legacy(self):
         frame, metadata, legacy = parse_yaml_map_header(
             {"Waypoints_Num": 1, "Waypoint_1": {}}

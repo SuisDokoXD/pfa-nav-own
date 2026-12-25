@@ -80,8 +80,16 @@ private:
   std::map<std::string, int64_t> axis_gimbal_map_;
   std::map<std::string, std::map<std::string, double>> scale_gimbal_map_;
 
-  bool sent_disable_msg_;
-  double dt_;
+  bool sent_disable_msg_{false};
+  double dt_{0.0};
+  rclcpp::Time last_joy_time_{0, 0, RCL_ROS_TIME};
+  bool has_last_joy_time_{false};
+  double gimbal_pitch_{0.0};
+  double gimbal_yaw_{0.0};
+  rclcpp::Time last_goal_time_{0, 0, RCL_ROS_TIME};
+  bool has_last_goal_time_{false};
+  bool cancel_pending_goal_{false};
+  rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::SharedPtr active_goal_handle_;
 };
 
 }  // namespace pb_teleop_twist_joy

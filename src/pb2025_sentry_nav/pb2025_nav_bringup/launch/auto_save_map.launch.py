@@ -30,7 +30,9 @@ def _parse_intervals(intervals_text):
     for value in intervals_text.split(","):
         value = value.strip()
         if value:
-            intervals.append(float(value))
+            parsed = float(value)
+            if parsed > 0.0:
+                intervals.append(parsed)
     return intervals if intervals else [10.0]
 
 
@@ -56,27 +58,25 @@ def _create_save_actions(context):
         save_cmd = (
             f"save_dir={shlex.quote(save_dir)}; "
             f"file_prefix={shlex.quote(file_prefix)}; "
+            f"image_format={shlex.quote(image_format)}; "
+            f"map_mode={shlex.quote(map_mode)}; "
+            f"map_topic={shlex.quote(map_topic)}; "
             "stamp=$(date +%Y%m%d_%H%M%S); "
             'map_base="${save_dir}/${file_prefix}_${stamp}"; '
             'mkdir -p "$save_dir" && '
-            f'echo "[auto_save_map] saving grid map to ${{map_base}}.{image_format} and ${{map_base}}.yaml" && '
+            'echo "[auto_save_map] saving grid map to ${map_base}.${image_format} and ${map_base}.yaml" && '
+            'req_yaml=$(python3 -c \'import json, sys; print(json.dumps({"map_topic": sys.argv[1], "map_url": sys.argv[2], "image_format": sys.argv[3], "map_mode": sys.argv[4], "free_thresh": float(sys.argv[5]), "occupied_thresh": float(sys.argv[6])}))\' '
+            f'"$map_topic" "$map_base" "$image_format" "$map_mode" {free_thresh:g} {occupied_thresh:g}) && '
             f"timeout {service_timeout:g}s "
-            f"ros2 service call {shlex.quote(service_name)} nav2_msgs/srv/SaveMap "
-            '"{'
-            f"map_topic: '{map_topic}', "
-            "map_url: '${map_base}', "
-            f"image_format: '{image_format}', "
-            f"map_mode: '{map_mode}', "
-            f"free_thresh: {free_thresh:g}, "
-            f"occupied_thresh: {occupied_thresh:g}"
-            '}"; '
+            f"ros2 service call {shlex.quote(service_name)} nav2_msgs/srv/SaveMap \"$req_yaml\"; "
             "status=$?; "
             'if [ "$status" -eq 0 ] && '
-            f'[ -f "${{map_base}}.{image_format}" ] && '
+            '[ -f "${map_base}.${image_format}" ] && '
             '[ -f "${map_base}.yaml" ]; then '
-            f'echo "[auto_save_map] saved grid map: ${{map_base}}.{image_format} ${{map_base}}.yaml"; '
+            'echo "[auto_save_map] saved grid map: ${map_base}.${image_format} ${map_base}.yaml"; '
             'elif [ "$status" -eq 0 ]; then '
-            f'echo "[auto_save_map] save service returned, but expected files are missing: ${{map_base}}.{image_format} ${{map_base}}.yaml" >&2; '
+            'echo "[auto_save_map] save service returned, but expected files are missing: ${map_base}.${image_format} ${map_base}.yaml" >&2; '
+            "status=1; "
             "else "
             'echo "[auto_save_map] failed to save grid map: ${map_base} (exit ${status})" >&2; '
             "fi; "

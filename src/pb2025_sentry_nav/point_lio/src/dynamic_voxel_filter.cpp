@@ -96,17 +96,22 @@ inline bool DynamicVoxelFilter::isCellActiveFree(
   if (!cell.ever_free) {
     return false;
   }
+  const double free_age = now_sec - cell.last_free_time;
   const bool fresh_free =
-    (cell.last_free_time > -1e8) && ((now_sec - cell.last_free_time) <= params_.free_ttl_sec);
+    (cell.last_free_time > -1e8) && (free_age >= -0.1) && (free_age <= params_.free_ttl_sec);
+  const double dyn_age = now_sec - cell.last_dyn_time;
   const bool held_dyn =
-    (cell.last_dyn_time > -1e8) && ((now_sec - cell.last_dyn_time) <= params_.dynamic_hold_sec);
+    (cell.last_dyn_time > -1e8) && (dyn_age >= -0.1) && (dyn_age <= params_.dynamic_hold_sec);
   return fresh_free || held_dyn;
 }
 
 bool DynamicVoxelFilter::isPointActiveFree(
   double wx, double wy, double wz, double sensor_z, double now_sec) const
 {
-  if (!params_.enable || !has_center_) {
+  if (
+    !params_.enable || !has_center_ || !std::isfinite(wx) || !std::isfinite(wy) ||
+    !std::isfinite(wz) || !std::isfinite(sensor_z) || !std::isfinite(now_sec))
+  {
     return false;
   }
   const double rel_z = wz - sensor_z;
@@ -227,7 +232,8 @@ void DynamicVoxelFilter::rayMarchFreeSpace(
       if (cell.last_free_seq != seq) {
         cell.last_free_seq = seq;
         // O(1) check against pre-dilated 26-neighbor static occupancy timestamp
-        if (cell.last_static_near_time <= -1e8 || (now_sec - cell.last_static_near_time) > guard) {
+        const double occ_age = now_sec - cell.last_static_near_time;
+        if (cell.last_static_near_time <= -1e8 || occ_age < -0.1 || occ_age > guard) {
           if (cell.free_hits < 60000U) {
             ++cell.free_hits;
           }

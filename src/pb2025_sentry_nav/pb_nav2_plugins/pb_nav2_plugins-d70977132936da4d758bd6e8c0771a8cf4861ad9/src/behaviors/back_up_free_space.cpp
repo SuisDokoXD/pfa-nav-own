@@ -79,9 +79,14 @@ void BackUpFreeSpace::onCleanup()
 nav2_behaviors::Status BackUpFreeSpace::onRun(
   const std::shared_ptr<const BackUpAction::Goal> command)
 {
+  int wait_attempts = 0;
   while (!costmap_client_->wait_for_service(std::chrono::seconds(1))) {
     if (!rclcpp::ok()) {
       RCLCPP_ERROR(logger_, "Interrupted while waiting for the service. Exiting.");
+      return nav2_behaviors::Status::FAILED;
+    }
+    if (++wait_attempts >= 2) {
+      RCLCPP_WARN(logger_, "Costmap service unavailable after 2s; aborting backup.");
       return nav2_behaviors::Status::FAILED;
     }
     RCLCPP_WARN(logger_, "service not available, waiting again...");
@@ -143,11 +148,6 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
 
   end_time_ = clock_->now() + command_time_allowance_;
 
-  if (!nav2_util::getCurrentPose(
-        initial_pose_, *tf_, global_frame_, robot_base_frame_, transform_tolerance_)) {
-    RCLCPP_ERROR(logger_, "Initial robot pose is not available.");
-    return nav2_behaviors::Status::FAILED;
-  }
   RCLCPP_WARN(
     logger_, "backing up %.2f meters (safe %.2f m) towards free space at world angle %.2f rad",
     command_x_, dir.safe_distance, best_world_angle_);

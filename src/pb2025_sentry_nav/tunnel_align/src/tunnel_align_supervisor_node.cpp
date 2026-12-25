@@ -340,6 +340,11 @@ public:
             }
             last_odom_vel_pos_ = new_pos;
             last_odom_vel_stamp_ = odom_stamp;
+          } else if (dt >= 0.5 || dt < -0.5) {
+            est_vel_odom_ = {0.0, 0.0};
+            has_est_vel_odom_ = false;
+            last_odom_vel_pos_ = new_pos;
+            last_odom_vel_stamp_ = odom_stamp;
           }
         } else {
           last_odom_vel_pos_ = new_pos;
@@ -736,9 +741,11 @@ private:
     for (const auto & frame : wall_cloud_buffer_) {
       const bool is_live = (t_now - frame.stamp).seconds() <= front_obstacle_decay_sec_;
       for (const auto & p : frame.points) {
-        const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv_res));
-        const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv_res));
-        const int64_t key = (ix << 32) ^ (iy & 0xFFFFFFFFLL);
+        const uint64_t ix = static_cast<uint64_t>(
+          static_cast<uint32_t>(static_cast<int32_t>(std::floor(p.x * inv_res))));
+        const uint64_t iy = static_cast<uint64_t>(
+          static_cast<uint32_t>(static_cast<int32_t>(std::floor(p.y * inv_res))));
+        const int64_t key = static_cast<int64_t>((ix << 32U) | iy);
         if (seen.insert(key).second) {
           merged.push_back(p);
         }
@@ -927,10 +934,15 @@ private:
         return false;
       }
       const tf2::Vector3 pm = tf_mask_from_odom_ * tf2::Vector3(pt_odom.x, pt_odom.y, 0.0);
-      const int gx = static_cast<int>(std::floor(
-        (pm.x() - info.origin.position.x) / static_cast<double>(info.resolution)));
-      const int gy = static_cast<int>(std::floor(
-        (pm.y() - info.origin.position.y) / static_cast<double>(info.resolution)));
+      const double dx = pm.x() - info.origin.position.x;
+      const double dy = pm.y() - info.origin.position.y;
+      const double origin_yaw = tf2::getYaw(info.origin.orientation);
+      const double c = std::cos(-origin_yaw);
+      const double s = std::sin(-origin_yaw);
+      const double lx = c * dx - s * dy;
+      const double ly = s * dx + c * dy;
+      const int gx = static_cast<int>(std::floor(lx / static_cast<double>(info.resolution)));
+      const int gy = static_cast<int>(std::floor(ly / static_cast<double>(info.resolution)));
       if (gx < 0 || gy < 0 ||
           gx >= static_cast<int>(info.width) || gy >= static_cast<int>(info.height))
       {
@@ -1051,8 +1063,15 @@ private:
       const int h = static_cast<int>(info.height);
       const tf2::Vector3 pm =
         tf_mask_from_odom_ * tf2::Vector3(dw.center_odom.x, dw.center_odom.y, 0.0);
-      const int gx0 = static_cast<int>(std::floor((pm.x() - info.origin.position.x) / res));
-      const int gy0 = static_cast<int>(std::floor((pm.y() - info.origin.position.y) / res));
+      const double origin_yaw = tf2::getYaw(info.origin.orientation);
+      const double c_neg = std::cos(-origin_yaw);
+      const double s_neg = std::sin(-origin_yaw);
+      const double c_pos = std::cos(origin_yaw);
+      const double s_pos = std::sin(origin_yaw);
+      const double dmx = pm.x() - info.origin.position.x;
+      const double dmy = pm.y() - info.origin.position.y;
+      const int gx0 = static_cast<int>(std::floor((c_neg * dmx - s_neg * dmy) / res));
+      const int gy0 = static_cast<int>(std::floor((s_neg * dmx + c_neg * dmy) / res));
       const int search_r = std::max(1, static_cast<int>(std::ceil(0.30 / res)));
       int sx = -1;
       int sy = -1;
@@ -1121,8 +1140,10 @@ private:
           double mx_sum = 0.0;
           double my_sum = 0.0;
           for (const auto & cell : bfs) {
-            const double px_m = info.origin.position.x + (static_cast<double>(cell.first) + 0.5) * res;
-            const double py_m = info.origin.position.y + (static_cast<double>(cell.second) + 0.5) * res;
+            const double lx = (static_cast<double>(cell.first) + 0.5) * res;
+            const double ly = (static_cast<double>(cell.second) + 0.5) * res;
+            const double px_m = info.origin.position.x + c_pos * lx - s_pos * ly;
+            const double py_m = info.origin.position.y + s_pos * lx + c_pos * ly;
             const tf2::Vector3 po = tf_odom_from_mask * tf2::Vector3(px_m, py_m, 0.0);
             comp_pts.push_back({po.x(), po.y()});
             mx_sum += po.x();
@@ -3202,8 +3223,17 @@ private:
             elapsed, cmd_deg);
           pending_action_success_ = false;
           pending_action_msg_ = "Chassis yaw failed to align before tunnel entry";
-          enterStateLocked(State::RESTORE);
-          publishStatus("ALIGN_TIMEOUT -> RESTORE");
+          if (enable_lifter_control_ && has_lifter_state_ && lifter_pos_ != 0) {
+            RCLCPP_WARN(
+              get_logger(),
+              "ALIGN_TUNNEL timed out while lifter_pos=%d; raising safely via RAISE_CHASSIS before spin.",
+              lifter_pos_);
+            enterStateLocked(State::RAISE_CHASSIS);
+            publishStatus("ALIGN_TIMEOUT -> RAISE_CHASSIS");
+          } else {
+            enterStateLocked(State::RESTORE);
+            publishStatus("ALIGN_TIMEOUT -> RESTORE");
+          }
           return;
         }
       } else if (!align_only_mode_ && active_goal_handle_ != nullptr) {

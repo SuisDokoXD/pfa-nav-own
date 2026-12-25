@@ -53,14 +53,24 @@ done
 MAP_DIR="$REPO_ROOT/src/pb2025_sentry_nav/pb2025_nav_bringup/map/reality"
 PCD_DIR="$REPO_ROOT/src/pb2025_sentry_nav/pb2025_nav_bringup/pcd/reality"
 MAP_YAML="$MAP_DIR/${WORLD}.yaml"
-MAP_PGM="$MAP_DIR/${WORLD}.pgm"
+MAP_IMG="$MAP_DIR/${WORLD}.pgm"
+if [[ -s "$MAP_YAML" ]]; then
+  img_field="$(awk -F: '/^[[:space:]]*image[[:space:]]*:/{sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]*$/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit}' "$MAP_YAML")"
+  if [[ -n "$img_field" ]]; then
+    if [[ "$img_field" = /* ]]; then
+      MAP_IMG="$img_field"
+    else
+      MAP_IMG="$MAP_DIR/$img_field"
+    fi
+  fi
+fi
 MAP_PCD="$PCD_DIR/${WORLD}.pcd"
 MASK_YAML="$MAP_DIR/${WORLD}_tunnel_mask.yaml"
 
 echo "================================================================"
 echo "[阶段 4] 第 2 场起：有图全功能比赛导航 (world=${WORLD})"
 missing=0
-for item in "$MAP_YAML" "$MAP_PGM" "$MAP_PCD"; do
+for item in "$MAP_YAML" "$MAP_IMG" "$MAP_PCD"; do
   if [[ -s "$item" ]]; then
     echo "  [OK]   $item"
   else

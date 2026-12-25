@@ -184,6 +184,10 @@ small_gicp_relocalization:
     # The prior_pcd_file does not need to be specified since it going to be set by defaults in launch.
     # prior_pcd_file: ""
 
+prior_pcd_publisher:
+  ros__parameters:
+    lidar_frame: "front_mid360"
+
 pointcloud_to_laserscan:
   ros__parameters:
     use_sim_time: false
@@ -639,6 +643,7 @@ pb_teleop_twist_joy_node:
       roll: -1                    # Disable
       pitch: 4                    # Right thumb stick vertical
       yaw: 3                      # Right thumb stick horizontal
+      shoot: -1                   # Disable joystick firing
     scale_gimbal:
       roll: 0.0
       pitch: -1.0

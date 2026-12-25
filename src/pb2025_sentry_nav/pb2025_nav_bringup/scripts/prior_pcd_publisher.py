@@ -10,13 +10,11 @@
 """Publish a prior PCD map as sensor_msgs/PointCloud2 on `prior_map`."""
 
 import sys
-from threading import Thread
+import time
 
 import numpy as np
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
-from rclpy.duration import Duration
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
@@ -76,7 +74,7 @@ def load_binary_pcd(path):
         fields = header["FIELDS"].split()
         sizes = [int(s) for s in header["SIZE"].split()]
         types = header["TYPE"].split()
-        counts = [int(c) for c in header["COUNT"].split()]
+        counts = [int(c) for c in header["COUNT"].split()] if "COUNT" in header else [1] * len(fields)
         n_points = int(header.get("POINTS", header.get("WIDTH", "0")))
         if not (len(fields) == len(sizes) == len(types) == len(counts)):
             raise ValueError("Inconsistent FIELDS/SIZE/TYPE/COUNT in PCD header")
@@ -272,56 +270,53 @@ class PriorPCDPublisher(Node):
                 f"{old_lidar_pose[4]:.6f}, {old_lidar_pose[5]:.6f})"
             )
         elif base_frame and lidar_frame:
-            tf_buffer = Buffer(node=self)
-            TransformListener(tf_buffer, self)
-            tf_executor = SingleThreadedExecutor()
-            tf_executor.add_node(self)
-
-            def spin_tf():
-                try:
-                    tf_executor.spin()
-                except ExternalShutdownException:
-                    pass
-
-            tf_thread = Thread(target=spin_tf, daemon=True)
-            tf_thread.start()
+            tf_buffer = Buffer()
+            tf_listener = TransformListener(tf_buffer, self)
             self.get_logger().info(
                 f"Waiting for transform {base_frame} <- {lidar_frame} before publishing prior map"
             )
+            last_warn_t = time.monotonic()
             try:
                 while rclpy.ok():
-                    try:
-                        tf_stamped = tf_buffer.lookup_transform(
-                            base_frame, lidar_frame, Time(), timeout=Duration(seconds=timeout_sec)
+                    rclpy.spin_once(self, timeout_sec=0.1)
+                    if tf_buffer.can_transform(base_frame, lidar_frame, Time()):
+                        try:
+                            tf_stamped = tf_buffer.lookup_transform(
+                                base_frame, lidar_frame, Time()
+                            )
+                            arr = transform_xyz(arr, tf_stamped.transform)
+                            t = tf_stamped.transform.translation
+                            q = tf_stamped.transform.rotation
+                            self.get_logger().info(
+                                "Applied prior map transform "
+                                f"{base_frame} <- {lidar_frame}: "
+                                f"translation=({t.x:.6f}, {t.y:.6f}, {t.z:.6f}), "
+                                f"quaternion=({q.x:.6f}, {q.y:.6f}, {q.z:.6f}, {q.w:.6f})"
+                            )
+                            break
+                        except TransformException as exc:
+                            self.get_logger().warn(f"TF lookup failed: {exc} Retrying...")
+                    elif (time.monotonic() - last_warn_t) >= max(timeout_sec, 0.5):
+                        self.get_logger().warn(
+                            f"Waiting for TF {base_frame} <- {lidar_frame}..."
                         )
-                        arr = transform_xyz(arr, tf_stamped.transform)
-                        t = tf_stamped.transform.translation
-                        q = tf_stamped.transform.rotation
-                        self.get_logger().info(
-                            "Applied prior map transform "
-                            f"{base_frame} <- {lidar_frame}: "
-                            f"translation=({t.x:.6f}, {t.y:.6f}, {t.z:.6f}), "
-                            f"quaternion=({q.x:.6f}, {q.y:.6f}, {q.z:.6f}, {q.w:.6f})"
-                        )
-                        break
-                    except KeyboardInterrupt:
-                        raise
-                    except TransformException as exc:
-                        self.get_logger().warn(f"TF lookup failed: {exc} Retrying...")
+                        last_warn_t = time.monotonic()
             finally:
-                tf_executor.shutdown()
-                tf_executor.remove_node(self)
-                tf_thread.join(timeout=1.0)
+                if hasattr(tf_listener, "unregister"):
+                    tf_listener.unregister()
 
         if display_voxel > 1e-4 and len(arr) > 0 and all(f in arr.dtype.names for f in ("x", "y", "z")):
             orig_n = len(arr)
-            inv_v = 1.0 / float(display_voxel)
-            qx = np.floor(arr["x"].astype(np.float64) * inv_v).astype(np.int64)
-            qy = np.floor(arr["y"].astype(np.float64) * inv_v).astype(np.int64)
-            qz = np.floor(arr["z"].astype(np.float64) * inv_v).astype(np.int64)
-            keys = np.stack((qx, qy, qz), axis=1)
-            _, unique_idx = np.unique(keys, axis=0, return_index=True)
-            arr = arr[np.sort(unique_idx)]
+            finite_mask = np.isfinite(arr["x"]) & np.isfinite(arr["y"]) & np.isfinite(arr["z"])
+            arr = arr[finite_mask]
+            if len(arr) > 0:
+                inv_v = 1.0 / float(display_voxel)
+                qx = np.floor(arr["x"].astype(np.float64) * inv_v).astype(np.int64)
+                qy = np.floor(arr["y"].astype(np.float64) * inv_v).astype(np.int64)
+                qz = np.floor(arr["z"].astype(np.float64) * inv_v).astype(np.int64)
+                keys = np.stack((qx, qy, qz), axis=1)
+                _, unique_idx = np.unique(keys, axis=0, return_index=True)
+                arr = arr[np.sort(unique_idx)]
             self.get_logger().info(
                 f"Downsampled display prior_map with voxel={display_voxel:.2f}m: "
                 f"{orig_n} -> {len(arr)} points"

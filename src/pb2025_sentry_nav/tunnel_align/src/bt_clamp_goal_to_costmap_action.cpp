@@ -66,7 +66,7 @@ public:
     sub_opt.callback_group = callback_group_;
 
     costmap_sub_ = node_->create_subscription<nav2_msgs::msg::Costmap>(
-      costmap_topic, rclcpp::QoS(rclcpp::KeepLast(1)).reliable(),
+      costmap_topic, rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
       [this](const nav2_msgs::msg::Costmap::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mtx_);
         last_costmap_ = *msg;

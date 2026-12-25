@@ -80,4 +80,4 @@ match_ops/
 - 上车首测仅需结合实车硬件核对 3 项物理量：
   1. 双雷达外参重合度（`mid360_new_sentry_dual.json`）与 `point_lio.preprocess.self_filter_cyl_center_xy`；
   2. 抬升 TOP / BOTTOM 时主雷达光心离地高度（`lidar_z_offset_high/low`）；
-  3. 首次假洞试跑可先将 `velocity_smoother.max_velocity` 临时限至 `[1.0, 1.0, 1.5]` 测稳后再放开。
+  3. 首次假洞试跑可先临时限制 `velocity_smoother.max_velocity` 至 `[1.0, 1.0, 1.5]`（`TUNNEL_MODE=controller` 时需改 `tunnel_align/config/nav2_tunnel_controller_override_new_sentry_reality.yaml`，仅改 base YAML 会被覆盖），测稳后再放开。

@@ -388,6 +388,7 @@ class AutoNavNode(Node):
         self.calibration_target_xy = None
         self.calibration_start_time = None
         self.calibration_next_idx = None
+        self.calibration_fallback_idx = None
         self.calibration_pair = None
         self.calibration_last_drive_log_time = 0.0
         self.calibration_mode = CALIBRATION_MODE_STRAIGHT
@@ -529,7 +530,7 @@ class AutoNavNode(Node):
             self.get_logger().warn(f"  [{level_name}] [{node_name}]: {text}")
 
     def judge_callback(self, msg):
-        """接收裁判指令：1 回 1 点，2 去 4 点。直行校准中忽略新指令。"""
+        """接收裁判指令：0 回 home_id，1 去 remote_id。直行校准及等待期忽略新指令。"""
         command = int(msg.data)
         if command == 0:
             target_id = self.judge_home_id
@@ -542,9 +543,9 @@ class AutoNavNode(Node):
         if self.through_all_waypoints:
             self.get_logger().warn("整条路线模式下忽略 /judge 指令")
             return
-        if self.calibrating:
+        if self.calibrating or self.base_waiting or self.extra_straight_waiting:
             self.get_logger().warn(
-                f"直线校准中忽略 /judge={command}，当前直线段完成后继续原任务"
+                f"直线校准或静止等待中忽略 /judge={command}，当前段完成后继续响应"
             )
             return
 
@@ -864,7 +865,9 @@ class AutoNavNode(Node):
         goal = NavigateToPose.Goal()
         goal.pose = self.build_pose_stamped(waypoint_idx)
         
-        self.nav_ac.wait_for_server()
+        if not self.nav_ac.server_is_ready():
+            self.get_logger().warn("navigate_to_pose action server 尚未就绪，稍后重试")
+            return
         wp = self.waypoints[waypoint_idx]
         wp_name = wp.get('Name', f'Waypoint_{waypoint_idx+1}')
         self.get_logger().info(
@@ -876,7 +879,6 @@ class AutoNavNode(Node):
             lambda future, seq=goal_sequence: self.goal_response_callback(future, seq)
         )
         self.sending = True
-        self.retry_count = 0
 
 
     def send_route_goal(self):
@@ -887,7 +889,9 @@ class AutoNavNode(Node):
         goal = NavigateThroughPoses.Goal()
         goal.poses = [self.build_pose_stamped(idx) for idx in self.targets]
 
-        self.nav_through_poses_ac.wait_for_server()
+        if not self.nav_through_poses_ac.server_is_ready():
+            self.get_logger().warn("navigate_through_poses action server 尚未就绪，稍后重试")
+            return
         wp_names = [
             self.waypoints[idx].get('Name', f'Waypoint_{idx+1}')
             for idx in self.targets
@@ -899,7 +903,6 @@ class AutoNavNode(Node):
         self._send_goal_future = self.nav_through_poses_ac.send_goal_async(goal)
         self._send_goal_future.add_done_callback(self.route_goal_response_callback)
         self.sending = True
-        self.retry_count = 0
 
     def build_pose_stamped(self, waypoint_idx):
         """根据 waypoint 索引构造 PoseStamped"""
@@ -1020,11 +1023,26 @@ class AutoNavNode(Node):
 
     def goal_response_callback(self, future, goal_sequence):
         """处理导航目标响应"""
-        if goal_sequence != self.active_goal_sequence:
-            self.get_logger().info("忽略过期的目标响应")
+        try:
+            goal_handle = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"目标响应异常: {exc}")
+            if goal_sequence == self.active_goal_sequence:
+                self.active_goal_sequence = None
+                self.sending = False
             return
 
-        goal_handle = future.result()
+        if goal_sequence != self.active_goal_sequence:
+            if goal_handle.accepted:
+                self.get_logger().info("取消过期的在途导航目标")
+                try:
+                    goal_handle.cancel_goal_async()
+                except Exception as exc:
+                    self.get_logger().warn(f"取消过期目标失败: {exc}")
+            else:
+                self.get_logger().info("忽略过期的目标响应")
+            return
+
         if not goal_handle.accepted:
             self.retry_count += 1
             self.active_goal_sequence = None
@@ -1033,17 +1051,18 @@ class AutoNavNode(Node):
                 self.complete_straight_handoff("Nav2 goal 被拒绝，无需取消")
                 return
             if self.retry_count < self.max_retry:
-                self.get_logger().warn(f"目标被拒绝，重试第 {self.retry_count} 次...")
-                self.sending = False
-                self.send_goal(self.targets[self.current_idx])
+                self.get_logger().warn(
+                    f"目标被拒绝，第 {self.retry_count} 次将在下一周期重试..."
+                )
             else:
                 self.get_logger().error(
-                    f"目标连续 {self.max_retry} 次被拒绝，继续重试当前点..."
+                    f"目标连续 {self.max_retry} 次被拒绝，重置计数后继续重试..."
                 )
-                self.sending = False
                 self.retry_count = 0
+            self.sending = False
             return
-        
+
+        self.retry_count = 0
         self.current_goal_handle = goal_handle
         self.get_logger().info('目标已被接受，等待到达...')
         self._get_result_future = goal_handle.get_result_async()
@@ -1052,28 +1071,42 @@ class AutoNavNode(Node):
         )
     def route_goal_response_callback(self, future):
         """处理整条路线导航响应"""
-        goal_handle = future.result()
+        try:
+            goal_handle = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"整条路线目标响应异常: {exc}")
+            self.sending = False
+            return
         if not goal_handle.accepted:
             self.retry_count += 1
             if self.retry_count < self.max_retry:
-                self.get_logger().warn(f"整条路线目标被拒绝，重试第 {self.retry_count} 次...")
-                self.sending = False
-                self.send_route_goal()
+                self.get_logger().warn(
+                    f"整条路线目标被拒绝，第 {self.retry_count} 次将在下一周期重试..."
+                )
             else:
                 self.get_logger().error(
-                    f"整条路线连续 {self.max_retry} 次被拒绝，等待下一轮重发..."
+                    f"整条路线连续 {self.max_retry} 次被拒绝，重置计数后继续重试..."
                 )
-                self.sending = False
                 self.retry_count = 0
+            self.sending = False
             return
 
+        self.retry_count = 0
         self.get_logger().info('整条路线目标已被接受，等待执行完成...')
         self._get_result_future = goal_handle.get_result_async()
         self._get_result_future.add_done_callback(self.route_result_callback)
 
     def result_callback(self, future, goal_sequence=None):
         """处理导航结果"""
-        result = future.result()
+        try:
+            result = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"读取导航结果异常: {exc}")
+            if goal_sequence is None or goal_sequence == self.active_goal_sequence:
+                self.current_goal_handle = None
+                self.active_goal_sequence = None
+                self.sending = False
+            return
         status = result.status
         status_name = self.goal_status_name(status)
 
@@ -1119,7 +1152,6 @@ class AutoNavNode(Node):
                 self.timer.cancel()
                 rclpy.shutdown()
                 return
-            time.sleep(0.5)
         else:
             self.get_logger().warn(f'✗ 导航失败，状态码: {status} ({status_name})')
             self.log_recent_nav_errors()
@@ -1256,6 +1288,9 @@ class AutoNavNode(Node):
         self.calibration_target_xy = target_xy
         self.calibration_start_time = self.get_clock().now()
         self.calibration_next_idx = next_idx
+        self.calibration_fallback_idx = (
+            fallback_idx if fallback_idx is not None else next_idx
+        )
         self.calibration_pair = display_pair
         self.calibration_last_drive_log_time = 0.0
         self.calibration_mode = mode
@@ -1531,8 +1566,13 @@ class AutoNavNode(Node):
         )
 
     def is_calibration_timeout(self):
-        # 超时检查已禁用：直线校准持续运行直到到达目标或被回退
-        return False
+        if self.calibration_start_time is None:
+            return False
+        elapsed = (
+            self.get_clock().now() - self.calibration_start_time
+        ).nanoseconds / 1e9
+        nominal = self.calibration_length / max(self.calibration_speed, 0.1)
+        return elapsed >= nominal + self.straight_timeout_extra
 
     def finish_straight_calibration(self, timeout=False, traveled=0.0):
         """结束直线校准；成功则跳过目标点，超时则交回 Nav2 导航到目标点"""
@@ -1541,6 +1581,11 @@ class AutoNavNode(Node):
         self.calibrating = False
 
         next_idx = self.calibration_next_idx
+        fallback_idx = (
+            self.calibration_fallback_idx
+            if self.calibration_fallback_idx is not None
+            else next_idx
+        )
         pair = self.calibration_pair
         mode = self.calibration_mode
         self.calibration_phase = None
@@ -1551,6 +1596,7 @@ class AutoNavNode(Node):
         self.calibration_target_xy = None
         self.calibration_start_time = None
         self.calibration_next_idx = None
+        self.calibration_fallback_idx = None
         self.calibration_pair = None
         self.calibration_last_drive_log_time = 0.0
         self.calibration_mode = CALIBRATION_MODE_STRAIGHT
@@ -1574,7 +1620,7 @@ class AutoNavNode(Node):
             return
 
         if timeout:
-            self.current_idx = next_idx
+            self.current_idx = fallback_idx
             self.previous_idx_for_navigation = None
             next_wp_name = self.waypoints[self.targets[self.current_idx]].get(
                 'Name', f'Waypoint_{self.targets[self.current_idx]+1}'
@@ -1826,7 +1872,13 @@ class AutoNavNode(Node):
 
     def route_result_callback(self, future):
         """处理整条路线执行结果"""
-        result = future.result()
+        try:
+            result = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"读取整条路线结果异常: {exc}")
+            self.sending = False
+            self.retry_count = 0
+            return
         status = result.status
         status_name = self.goal_status_name(status)
 
@@ -1838,8 +1890,7 @@ class AutoNavNode(Node):
 
         self.sending = False
         self.retry_count = 0
-        time.sleep(0.5)
-        self.get_logger().info('准备重新发送整条路线')
+        self.get_logger().info('准备在下一周期重新发送整条路线')
 
     def map_callback(self, msg):
         """缓存当前 /map 的身份，用于拒绝跨地图路线。"""

@@ -53,13 +53,17 @@ public:
 
   double posIndexToMeters(int pos) const
   {
+    if (pos == 0) {
+      return cfg_.pos_top_m;
+    }
     if (pos == 1) {
       return cfg_.pos_bottom_m;
     }
     if (pos == 2) {
       return cfg_.pos_middle_m;
     }
-    return cfg_.pos_top_m;
+    // Unknown / fault pos code: retain last known height instead of snapping to TOP.
+    return current_z_m_;
   }
 
   /// Update from measured 4-leg mean hip angle (rad), e.g. Jellyfish /lifter_joint_rad.

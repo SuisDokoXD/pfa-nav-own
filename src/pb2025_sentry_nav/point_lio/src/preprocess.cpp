@@ -134,7 +134,8 @@ void Preprocess::process_cut_frame_livox(
   uint cut_num = 0;
   uint valid_pcl_size = pl_surf.points.size();
 
-  int required_cut_num = required_frame_num;
+  const int safe_req_frames = std::max(1, required_frame_num);
+  int required_cut_num = safe_req_frames;
   if (scan_count < 5) required_cut_num = 1;
 
   PointCloudXYZI pcl_cut;
@@ -152,7 +153,7 @@ void Preprocess::process_cut_frame_livox(
       //Update frame head
       last_frame_end_time += pl_surf[i].curvature;
       pcl_cut.clear();
-      pcl_cut.reserve(valid_pcl_size * 2 / required_frame_num);
+      pcl_cut.reserve(valid_pcl_size * 2 / safe_req_frames);
     }
   }
 }
@@ -168,6 +169,9 @@ void Preprocess::process_cut_frame_pcl2(
     pcl::PointCloud<velodyne_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
+    if (plsize == 0) {
+      return;
+    }
     pl_surf.reserve(plsize);
 
     bool is_first[MAX_LINE_NUM];
@@ -204,6 +208,9 @@ void Preprocess::process_cut_frame_pcl2(
 
       if (!given_offset_time) {
         int layer = pl_orig.points[i].ring;
+        if (layer < 0 || layer >= MAX_LINE_NUM) {
+          continue;
+        }
         double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
         if (is_first[layer]) {
@@ -234,6 +241,9 @@ void Preprocess::process_cut_frame_pcl2(
     pcl::PointCloud<ouster_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
+    if (plsize == 0) {
+      return;
+    }
     pl_surf.reserve(plsize);
     for (int i = 0; i < plsize; i++) {
       PointType added_pt;
@@ -261,6 +271,9 @@ void Preprocess::process_cut_frame_pcl2(
     pcl::PointCloud<hesai_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
+    if (plsize == 0) {
+      return;
+    }
     pl_surf.reserve(plsize);
     for (int i = 0; i < plsize; i++) {
       PointType added_pt;
@@ -298,7 +311,8 @@ void Preprocess::process_cut_frame_pcl2(
   uint cut_num = 0;
   uint valid_pcl_size = pl_surf.points.size();
 
-  int required_cut_num = required_frame_num;
+  const int safe_req_frames = std::max(1, required_frame_num);
+  int required_cut_num = safe_req_frames;
 
   if (scan_count < 20) required_cut_num = 1;
 
@@ -316,7 +330,7 @@ void Preprocess::process_cut_frame_pcl2(
       pcl_out.push_back(pcl_temp);
       last_frame_end_time += pl_surf[i].curvature;
       pcl_cut.clear();
-      pcl_cut.reserve(valid_pcl_size * 2 / required_frame_num);
+      pcl_cut.reserve(valid_pcl_size * 2 / safe_req_frames);
     }
   }
 }
@@ -560,6 +574,9 @@ void Preprocess::hesai_handler(const sensor_msgs::msg::PointCloud2::SharedPtr & 
       time_unit_scale;  // curvature unit: ms // std::cout<<added_pt.curvature<<'\n';
     if (!given_offset_time) {
       int layer = pl_orig.points[i].ring;
+      if (layer < 0 || layer >= N_SCANS) {
+        continue;
+      }
       double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
       if (is_first[layer]) {
@@ -820,7 +837,7 @@ int Preprocess::plane_judge(
   group_dis = group_dis * group_dis;
   // i_nex = i_cur;
 
-  double two_dis;
+  double two_dis = 0.0;
   vector<double> disarr;
   disarr.reserve(20);
 
@@ -868,7 +885,7 @@ int Preprocess::plane_judge(
     }
   }
 
-  if ((two_dis * two_dis / leng_wid) < p2l_ratio) {
+  if (two_dis < 1e-12 || (two_dis * two_dis) < p2l_ratio * leng_wid) {
     curr_direct.setZero();
     return 0;
   }

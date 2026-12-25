@@ -58,8 +58,9 @@ inline void fastTransformPointCloud2(
   const size_t step = static_cast<size_t>(in.point_step);
   const size_t n_pts = static_cast<size_t>(in.width) * static_cast<size_t>(in.height);
   if (
-    !has_x || !has_y || !has_z || in.is_bigendian || step < 12U || ox + 4U > step ||
-    oy + 4U > step || oz + 4U > step || in.data.size() < n_pts * step)
+    !has_x || !has_y || !has_z || in.is_bigendian || step < 12U ||
+    in.row_step != in.width * step || ox > step - 4U ||
+    oy > step - 4U || oz > step - 4U || in.data.size() < n_pts * step)
   {
     pcl_ros::transformPointCloud(target_frame, tf, in, out);
     return;

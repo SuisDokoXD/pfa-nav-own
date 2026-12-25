@@ -678,7 +678,7 @@ void ClearanceGrid::classify(
           const double age = now_sec - cur.last_stamp;
           const bool single_scan_hit =
             (cur.count == 1U) ||
-            (cur.count == 2U && (cur.last_stamp - cur.first_stamp) < 0.075);
+            (cur.count == 2U && (cur.last_stamp - cur.first_stamp) < 0.065);
           if (single_scan_hit && !has_prev && !has_next && age > params_.single_hit_decay_time) {
             continue;
           }

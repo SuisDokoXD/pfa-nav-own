@@ -70,6 +70,8 @@ def parse_map_odom(text: str):
         dx, dy, dyaw = (float(value) for value in parts)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"--map-odom 解析失败: {exc}") from exc
+    if not all(math.isfinite(v) for v in (dx, dy, dyaw)):
+        raise argparse.ArgumentTypeError("--map-odom 参数必须是有限数字")
     return dx, dy, dyaw
 
 
@@ -137,14 +139,19 @@ def main() -> int:
             continue
         try:
             x, y = float(data["x"]), float(data["y"])
+            yaw_raw = float(data.get("yaw", 0.0))
         except (KeyError, TypeError, ValueError):
-            print(f"跳过 {path.name}: 缺少合法的 x/y", file=sys.stderr)
+            print(f"跳过 {path.name}: 缺少合法的 x/y/yaw", file=sys.stderr)
+            skipped += 1
+            continue
+        if not all(math.isfinite(v) for v in (x, y, yaw_raw)):
+            print(f"跳过 {path.name}: x/y/yaw 含 NaN/Inf", file=sys.stderr)
             skipped += 1
             continue
 
         x_map = dx + cos_yaw * x - sin_yaw * y
         y_map = dy + sin_yaw * x + cos_yaw * y
-        yaw_map = float(data.get("yaw", 0.0)) + math.radians(dyaw_deg)
+        yaw_map = yaw_raw + math.radians(dyaw_deg)
 
         target = out_dir / path.name
         if target.exists() and not args.force:

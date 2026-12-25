@@ -1,5 +1,7 @@
 #include "parameters.h"
 
+#include <cmath>
+
 bool is_first_frame = true;
 double lidar_end_time = 0.0, first_lidar_time = 0.0, time_con = 0.0;
 double last_timestamp_lidar = -1.0, last_timestamp_imu = -1.0;
@@ -88,6 +90,9 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<double>("mapping.acc_norm", 1.0);
     nh->get_parameter("mapping.acc_norm", acc_norm);
+    if (!std::isfinite(acc_norm) || acc_norm <= 1e-6) {
+      acc_norm = 1.0;
+    }
 
     nh->declare_parameter<float>("mapping.plane_thr", 0.05f);
     nh->get_parameter("mapping.plane_thr", plane_thr);

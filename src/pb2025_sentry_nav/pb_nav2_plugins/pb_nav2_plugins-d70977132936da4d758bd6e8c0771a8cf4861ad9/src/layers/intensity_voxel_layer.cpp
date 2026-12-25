@@ -287,11 +287,19 @@ void IntensityVoxelLayer::updateBounds(
       sensor_msgs::PointCloud2ConstIterator<float> it_x(cloud, "x");
       sensor_msgs::PointCloud2ConstIterator<float> it_y(cloud, "y");
       sensor_msgs::PointCloud2ConstIterator<float> it_z(cloud, "z");
-      sensor_msgs::PointCloud2ConstIterator<float> it_i(cloud, "intensity");
-      for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i) {
-        processPoint(
-          static_cast<double>(*it_x), static_cast<double>(*it_y),
-          static_cast<double>(*it_z), *it_i);
+      if (has_i) {
+        sensor_msgs::PointCloud2ConstIterator<float> it_i(cloud, "intensity");
+        for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i) {
+          processPoint(
+            static_cast<double>(*it_x), static_cast<double>(*it_y),
+            static_cast<double>(*it_z), *it_i);
+        }
+      } else {
+        for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z) {
+          processPoint(
+            static_cast<double>(*it_x), static_cast<double>(*it_y),
+            static_cast<double>(*it_z), 1.0F);
+        }
       }
     }
   }
@@ -303,7 +311,9 @@ void IntensityVoxelLayer::updateBounds(
     grid_msg.size_y = voxel_grid_.sizeY();
     grid_msg.size_z = voxel_grid_.sizeZ();
     grid_msg.data.resize(size);
-    memcpy(&grid_msg.data[0], voxel_grid_.getData(), size * sizeof(unsigned int));
+    if (size > 0U) {
+      memcpy(&grid_msg.data[0], voxel_grid_.getData(), size * sizeof(unsigned int));
+    }
 
     grid_msg.origin.x = origin_x_;
     grid_msg.origin.y = origin_y_;
@@ -387,8 +397,8 @@ void IntensityVoxelLayer::updateOrigin(double new_origin_x, double new_origin_y)
 {
   // project the new origin into the grid
   int cell_ox, cell_oy;
-  cell_ox = static_cast<int>((new_origin_x - origin_x_) / resolution_);
-  cell_oy = static_cast<int>((new_origin_y - origin_y_) / resolution_);
+  cell_ox = static_cast<int>(std::floor((new_origin_x - origin_x_) / resolution_));
+  cell_oy = static_cast<int>(std::floor((new_origin_y - origin_y_) / resolution_));
 
   // update the origin with the appropriate world coordinates
   origin_x_ = origin_x_ + cell_ox * resolution_;

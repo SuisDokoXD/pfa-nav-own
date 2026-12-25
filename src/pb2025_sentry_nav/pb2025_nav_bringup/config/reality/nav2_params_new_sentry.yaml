@@ -762,6 +762,7 @@ pb_teleop_twist_joy_node:
       roll: -1
       pitch: 4
       yaw: 3
+      shoot: -1
     scale_gimbal:
       roll: 0.0
       pitch: -1.0

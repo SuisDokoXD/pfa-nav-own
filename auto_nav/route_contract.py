@@ -73,10 +73,10 @@ def normalize_map_metadata(raw):
 
 
 def _origin_yaw(quaternion):
-    x = float(quaternion.x)
-    y = float(quaternion.y)
-    z = float(quaternion.z)
-    w = float(quaternion.w)
+    x = _finite_float(quaternion.x, "origin.orientation.x")
+    y = _finite_float(quaternion.y, "origin.orientation.y")
+    z = _finite_float(quaternion.z, "origin.orientation.z")
+    w = _finite_float(quaternion.w, "origin.orientation.w")
     return math.atan2(
         2.0 * (w * z + x * y),
         1.0 - 2.0 * (y * y + z * z),
@@ -92,9 +92,9 @@ def map_metadata_from_occupancy(info, data):
         raise ValueError("地图 resolution 必须大于 0")
 
     origin = info.origin
-    origin_x = float(origin.position.x)
-    origin_y = float(origin.position.y)
-    origin_z = float(origin.position.z)
+    origin_x = _finite_float(origin.position.x, "origin.position.x")
+    origin_y = _finite_float(origin.position.y, "origin.position.y")
+    origin_z = _finite_float(origin.position.z, "origin.position.z")
     origin_yaw = _origin_yaw(origin.orientation)
 
     try:
@@ -143,7 +143,7 @@ def yaml_map_header(frame, map_metadata=None):
     if map_metadata is not None:
         metadata = normalize_map_metadata(map_metadata)
         lines.append("Map:")
-        lines.append(f"  map_id: {metadata['map_id']}")
+        lines.append(f'  map_id: "{metadata["map_id"]}"')
         for key in (
             "width",
             "height",

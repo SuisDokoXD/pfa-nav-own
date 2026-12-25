@@ -237,10 +237,14 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in)
     if (last_timestamp_imu - timestamp > 0.5) {
       RCLCPP_WARN(
         rclcpp::get_logger("li_initialization"),
-        "imu clock loopback (%.3f < %.3f); clearing deque and resetting LIO",
+        "imu clock loopback (%.3f < %.3f); clearing buffers and resetting LIO",
         timestamp, last_timestamp_imu);
+      lidar_buffer.clear();
+      time_buffer.clear();
       imu_deque.clear();
+      last_timestamp_lidar = -1.0;
       last_timestamp_imu = timestamp;
+      lidar_pushed = false;
       flg_reset = true;
     } else {
       static rclcpp::Clock steady_clock(RCL_STEADY_TIME);

@@ -165,7 +165,7 @@ def build_waypoints_yaml(points, frame="map", map_metadata=None, source=None):
             [
                 f"Waypoint_{index}:",
                 "  Type: Waypoint",
-                f"  Name: {point.get('name') or index}",
+                f"  Name: {json.dumps(str(point.get('name') or index), ensure_ascii=False)}",
                 f"  Pos_x: {format_number(point['x'])}",
                 f"  Pos_y: {format_number(point['y'])}",
                 "  Pos_z: 0",
@@ -338,8 +338,11 @@ class GoalLauncher:
             return
 
         try:
-            child.send_signal(signal.SIGINT)
-        except ProcessLookupError:
+            if os.name == "nt":
+                child.terminate()
+            else:
+                child.send_signal(signal.SIGINT)
+        except (ProcessLookupError, OSError):
             pass
         if child.poll() is None:
             try:
@@ -552,12 +555,17 @@ class GoalLauncher:
             self.name_prompt_open = True
             self.root.after(50, self.name_pending_goal)
             return
-        if self.child is not None and self.child.poll() is not None:
+        if self.child is None or self.child.poll() is not None:
             self.status.config(text="目标节点已退出，没有检测到点击目标。")
             return
         self.root.after(400, self.watch_pending_goal)
 
     def name_pending_goal(self):
+        if self.pending_file is None or not self.pending_file.exists():
+            self.pending_file = None
+            self.pending_temp = False
+            self.name_prompt_open = False
+            return
         default = f"goal_{time.strftime('%Y%m%d_%H%M%S')}"
         name = simpledialog.askstring(
             "保存目标点",
@@ -565,8 +573,19 @@ class GoalLauncher:
             initialvalue=default,
             parent=self.root,
         )
-        if not name:
-            name = default
+        if name is None:
+            self.pending_file.unlink(missing_ok=True)
+            self.pending_file = None
+            self.pending_temp = False
+            self.name_prompt_open = False
+            self.status.config(text="已取消保存点击目标。")
+            return
+        name = name.strip() or default
+        if not self.pending_file.exists():
+            self.pending_file = None
+            self.pending_temp = False
+            self.name_prompt_open = False
+            return
         target_dir = (
             self.session.points_dir if self.pending_temp else self.goal_dir
         )

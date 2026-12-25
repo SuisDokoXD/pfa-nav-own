@@ -539,7 +539,6 @@ int main(int argc, char ** argv)
   double aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0,
          aver_time_solve = 0, aver_time_propag = 0;
 
-  memset(point_selected_surf, true, sizeof(point_selected_surf));
   downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
   downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
 
@@ -1024,6 +1023,8 @@ int main(int argc, char ** argv)
       const size_t feats_body_size = feats_down_body->size();
       crossmat_list.resize(feats_body_size);
       pbody_list.resize(feats_body_size);
+      point_selected_surf.assign(
+        std::max<size_t>(static_cast<size_t>(std::max(0, feats_down_size)), feats_body_size), 0U);
       // pbody_ext_list.reserve(feats_body_size);
 
       for (size_t i = 0; i < feats_body_size; i++) {

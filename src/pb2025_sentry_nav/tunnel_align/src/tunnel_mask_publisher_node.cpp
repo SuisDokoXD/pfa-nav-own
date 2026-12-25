@@ -207,18 +207,31 @@ bool loadPgmToOccupancyGrid(
     err = "Unsupported PGM format (expected P5 or P2): " + magic;
     return false;
   }
-  const int width = std::stoi(w_tok);
-  const int height = std::stoi(h_tok);
-  const int maxval = std::stoi(max_tok);
-  if (width <= 0 || height <= 0 || maxval <= 0 || maxval > 65535) {
+  int width = 0;
+  int height = 0;
+  int maxval = 0;
+  try {
+    width = std::stoi(w_tok);
+    height = std::stoi(h_tok);
+    maxval = std::stoi(max_tok);
+  } catch (const std::exception & e) {
+    err = std::string("Malformed PGM header numbers in ") + meta.image_path + ": " + e.what();
+    return false;
+  }
+  constexpr int kMaxPgmDim = 16384;
+  if (
+    width <= 0 || height <= 0 || width > kMaxPgmDim || height > kMaxPgmDim ||
+    maxval <= 0 || maxval > 65535)
+  {
     err = "Invalid PGM dimensions/maxval in: " + meta.image_path;
     return false;
   }
 
-  std::vector<int> pixels(static_cast<size_t>(width * height), maxval);
+  const size_t n_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+  std::vector<int> pixels(n_pixels, maxval);
   if (magic == "P5") {
     if (maxval < 256) {
-      std::vector<uint8_t> buf(static_cast<size_t>(width * height));
+      std::vector<uint8_t> buf(n_pixels);
       ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
       if (ifs.gcount() != static_cast<std::streamsize>(buf.size())) {
         err = "Truncated P5 PGM payload: " + meta.image_path;
@@ -228,7 +241,7 @@ bool loadPgmToOccupancyGrid(
         pixels[i] = static_cast<int>(buf[i]);
       }
     } else {
-      std::vector<uint8_t> buf(static_cast<size_t>(width * height * 2));
+      std::vector<uint8_t> buf(n_pixels * 2U);
       ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
       if (ifs.gcount() != static_cast<std::streamsize>(buf.size())) {
         err = "Truncated 16-bit P5 PGM payload: " + meta.image_path;
@@ -245,7 +258,12 @@ bool loadPgmToOccupancyGrid(
         err = "Truncated P2 PGM payload: " + meta.image_path;
         return false;
       }
-      pixels[i] = std::stoi(vtok);
+      try {
+        pixels[i] = std::stoi(vtok);
+      } catch (const std::exception & e) {
+        err = std::string("Malformed P2 pixel value in ") + meta.image_path + ": " + e.what();
+        return false;
+      }
     }
   }
 
@@ -260,7 +278,7 @@ bool loadPgmToOccupancyGrid(
   out.info.origin.orientation.y = 0.0;
   out.info.origin.orientation.z = std::sin(0.5 * meta.origin_yaw);
   out.info.origin.orientation.w = std::cos(0.5 * meta.origin_yaw);
-  out.data.assign(static_cast<size_t>(width * height), 0);
+  out.data.assign(n_pixels, 0);
 
   painted_cells = 0;
   const double inv_max = 1.0 / static_cast<double>(maxval);
