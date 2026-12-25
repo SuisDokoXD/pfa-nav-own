@@ -83,7 +83,7 @@ controller_server:
         conservative_lower_posture: true
         trigger_only_on_tunnel_mask: true
         lifter_timeout_sec: 4.5
-        raise_clearance_radius_m: 0.32
+        raise_clearance_radius_m: 0.26
         mid_traverse_raise_lookahead_m: 0.95
         # Rolling pre-align & doorway approach (conservative real-robot tuning until worn wheels replaced)
         rolling_pre_align: false
@@ -104,14 +104,16 @@ controller_server:
         lateral_kd: 0.35
         lateral_max_decel: 1.8
         max_lateral_speed: 0.60
-        min_entry_lateral_speed: 0.22
+        # Raised from 0.22: real bag diag_tunnel_prior_20261225_142924 showed 0.22 m/s inside
+        # chassis static-friction deadzone (mcu_vy <= 0.01 m/s), causing ENTRY_GATE ctr=0 timeout.
+        min_entry_lateral_speed: 0.36
         entry_centering_timeout_sec: 1.8
         lateral_ema_alpha: 0.55
         lateral_deadband_m: 0.002
         lateral_entry_tol_m: 0.028
         lateral_cruise_slow_m: 0.035
         max_traverse_distance: 6.5
-        exit_clear_distance: 0.50
+        exit_clear_distance: 0.30
         post_beam_exit_roi_max_x: 1.05
         # Wall cloud filtering
         wall_z_min_rel: 0.08

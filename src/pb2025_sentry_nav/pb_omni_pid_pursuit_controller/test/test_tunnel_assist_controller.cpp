@@ -594,4 +594,127 @@ TEST(UnmaskedLowClearanceWallGuardTest, RejectsOpenFieldAndVehicleAcceptsCorrido
   EXPECT_TRUE(hasBilateralWallsForUnmaskedLowClearance(arch, center, 0.0, est));
 }
 
+TEST(TraverseLateralArbitrationTest, MaskedShortTunnelRejectsWideOuterWallMidTunnelSwerve)
+{
+  // Reproduces bag diag_tunnel_prior_20261225_142924 at t=14.00 s: robot dead-center under beam,
+  // wide outer-wall mix (width=1.08 m, lat=-0.16 m) must NOT override mask centerline (+0.02 m).
+  TraverseLateralInputs in;
+  in.est_valid = true;
+  in.est_corridor_width_m = 1.08;
+  in.est_bilateral_overlap_m = 0.50;
+  in.est_lateral_offset_m = -0.16;
+  in.doorway_mask_centered = true;
+  in.mask_lat_err_m = 0.02;
+  in.past_mouth_s = 0.01;
+  in.beam_phase = BeamPhase::UNDER_BEAM;
+  in.overhead_now = true;
+
+  auto res = selectTraverseLateralError(in);
+  EXPECT_TRUE(res.valid);
+  EXPECT_NEAR(res.lat_err_m, 0.02, 1e-9);
+
+  // Tight bilateral wall agreeing with mask (diff=0.03 <= 0.08) IS accepted.
+  in.est_corridor_width_m = 0.80;
+  in.est_bilateral_overlap_m = 0.45;
+  in.est_lateral_offset_m = 0.05;
+  res = selectTraverseLateralError(in);
+  EXPECT_TRUE(res.valid);
+  EXPECT_NEAR(res.lat_err_m, 0.05, 1e-9);
+
+  // Tight bilateral wall disagreeing with mask (diff=0.16 > 0.08) falls back to mask centerline.
+  in.est_lateral_offset_m = -0.14;
+  res = selectTraverseLateralError(in);
+  EXPECT_TRUE(res.valid);
+  EXPECT_NEAR(res.lat_err_m, 0.02, 1e-9);
+}
+
+TEST(TraverseLateralArbitrationTest, SingleWallExitPushBlockedWhileUnderBeamOrBeforePastBeam)
+{
+  TraverseLateralInputs in;
+  in.est_valid = false;
+  in.doorway_mask_centered = false;
+  in.past_mouth_s = 0.30;
+  in.single_wall_too_close = true;
+  in.single_wall_push_lat_err_m = -0.20;
+
+  // Blocked while still under beam or with beam immediately ahead
+  in.beam_phase = BeamPhase::UNDER_BEAM;
+  EXPECT_FALSE(selectTraverseLateralError(in).valid);
+
+  in.beam_phase = BeamPhase::PAST_BEAM;
+  in.overhead_now = true;
+  EXPECT_FALSE(selectTraverseLateralError(in).valid);
+
+  in.overhead_now = false;
+  in.beam_immediately_ahead = true;
+  EXPECT_FALSE(selectTraverseLateralError(in).valid);
+
+  // Allowed strictly when PAST_BEAM and clear of overhead beams, clamped to +-0.14 m
+  in.beam_immediately_ahead = false;
+  auto res = selectTraverseLateralError(in);
+  EXPECT_TRUE(res.valid);
+  EXPECT_NEAR(res.lat_err_m, -0.14, 1e-9);
+
+  // Unmasked wide-wall jump under beam falls back to mask_lat_err_m
+  in.est_valid = true;
+  in.est_corridor_width_m = 1.08;
+  in.est_lateral_offset_m = -0.16;
+  in.mask_lat_err_m = 0.02;
+  in.past_mouth_s = 0.05;
+  in.overhead_now = true;
+  res = selectTraverseLateralError(in);
+  EXPECT_TRUE(res.valid);
+  EXPECT_NEAR(res.lat_err_m, 0.02, 1e-9);
+}
+
+TEST(MidTraverseLiftTest, StaticMaskUsesCompactPastBeamHysteresis)
+{
+  // Static-mask mode uses 0.05 m hysteresis (transitions at 0.86 after last_beam_s=0.80)
+  BeamPhase phase_masked = BeamPhase::UNDER_BEAM;
+  double last_beam_masked = 0.80;
+  updateTraverseBeamPhase(false, false, false, false, 0.86, phase_masked, last_beam_masked, 0.05);
+  EXPECT_EQ(phase_masked, BeamPhase::PAST_BEAM);
+
+  // Default (unmasked) mode keeps 0.20 m hysteresis
+  BeamPhase phase_default = BeamPhase::UNDER_BEAM;
+  double last_beam_default = 0.80;
+  updateTraverseBeamPhase(false, false, false, false, 0.86, phase_default, last_beam_default);
+  EXPECT_EQ(phase_default, BeamPhase::UNDER_BEAM);
+  updateTraverseBeamPhase(false, false, false, false, 1.01, phase_default, last_beam_default);
+  EXPECT_EQ(phase_default, BeamPhase::PAST_BEAM);
+}
+
+TEST(PostBeamGoalReleaseTest, ReleasesImmediatelyWhenNearOrPastLockedGoalWithoutOvershoot)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  const double axis = 14.7 * kPi / 180.0;
+  // Bag diag_tunnel_prior_fix_20261225_151324: robot at RAISE_CMD=(1.42, 0.28), goal=(1.434, 0.099)
+  const tunnel_align::Point2D robot{1.42, 0.28};
+  const tunnel_align::Point2D bag_goal{1.434, 0.099};
+  EXPECT_TRUE(shouldReleaseTraverseNearOrPastGoal(
+    true, robot, bag_goal, axis, true, BeamPhase::PAST_BEAM, false, 0.78));
+
+  // Goal 0.15 m ahead along axis (<= 0.20 m) -> release cleanly
+  EXPECT_TRUE(shouldReleaseTraverseNearOrPastGoal(
+    true, {0.0, 0.0}, {0.15, 0.0}, 0.0, true, BeamPhase::PAST_BEAM, false, 0.60));
+
+  // 90-deg L-turn goal past mouth (goal_ahead_s=0.40, lat=1.50, dot < 0.35) -> release cleanly
+  EXPECT_TRUE(shouldReleaseTraverseNearOrPastGoal(
+    true, {0.0, 0.0}, {0.40, 1.50}, 0.0, true, BeamPhase::PAST_BEAM, false, 0.60));
+
+  // Far straight goal (+2.0 m ahead) -> keep traversing
+  EXPECT_FALSE(shouldReleaseTraverseNearOrPastGoal(
+    true, {0.0, 0.0}, {2.00, 0.0}, 0.0, true, BeamPhase::PAST_BEAM, false, 0.60));
+
+  // Safety blocks: no goal, not eligible, bilateral walls still valid, or UNDER_BEAM < 0.80 m
+  EXPECT_FALSE(shouldReleaseTraverseNearOrPastGoal(
+    false, robot, bag_goal, axis, true, BeamPhase::PAST_BEAM, false, 0.78));
+  EXPECT_FALSE(shouldReleaseTraverseNearOrPastGoal(
+    true, robot, bag_goal, axis, false, BeamPhase::PAST_BEAM, false, 0.78));
+  EXPECT_FALSE(shouldReleaseTraverseNearOrPastGoal(
+    true, robot, bag_goal, axis, true, BeamPhase::PAST_BEAM, true, 0.78));
+  EXPECT_FALSE(shouldReleaseTraverseNearOrPastGoal(
+    true, robot, bag_goal, axis, true, BeamPhase::UNDER_BEAM, false, 0.50));
+}
+
 }  // namespace pb_omni_pid_pursuit_controller

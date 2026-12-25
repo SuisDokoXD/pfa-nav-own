@@ -1594,4 +1594,38 @@ TEST(TunnelGeometryTest, EvaluatePlanReversalDebouncesFlickerAndReactsImmediatel
   EXPECT_TRUE(r_new.reversed);
 }
 
+TEST(TunnelGeometryTest, RefineDoorwayWideShortPaintedMaskSnapsToPhysicalWallAxisAndCenter)
+{
+  // Short, over-painted 0.94 m x 0.53 m mask tilted +6 deg from true -90 deg and shifted +8 cm
+  const double cx = 0.08;
+  const double tilt = deg2rad(6.0);
+  const double ct = std::cos(tilt);
+  const double st = std::sin(tilt);
+  std::vector<Point2D> mask_pts;
+  for (double um = -0.45; um <= 0.45 + 1e-6; um += 0.05) {
+    for (double vm = -0.24; vm <= 0.24 + 1e-6; vm += 0.04) {
+      mask_pts.push_back({cx + um * ct - vm * st, um * st + vm * ct});
+    }
+  }
+
+  DoorwayEstimate dw;
+  dw.valid = true;
+  dw.center_odom = {cx, 0.0};
+  dw.axis_heading_rad = deg2rad(-90.0 + 6.0);
+  dw.opening_width_m = 1.00;
+
+  // Physical parallel 0.80 m-wide doorway walls centered at x=0.00 along -Y
+  std::vector<Point2D> walls;
+  for (double y = -0.28; y <= 0.28 + 1e-6; y += 0.04) {
+    walls.push_back({-0.40, y});
+    walls.push_back({0.40, y});
+  }
+
+  const bool centered = refineDoorwayWithMaskPointsAndJambs(dw, mask_pts, 0.05, walls, 42.0);
+  EXPECT_TRUE(centered);
+  const double err_deg = std::abs(rad2deg(normalizeAngleRad(dw.axis_heading_rad - deg2rad(-90.0))));
+  EXPECT_LT(err_deg, 1.0);
+  EXPECT_NEAR(dw.center_odom.x, 0.0, 0.02);
+}
+
 }  // namespace tunnel_align

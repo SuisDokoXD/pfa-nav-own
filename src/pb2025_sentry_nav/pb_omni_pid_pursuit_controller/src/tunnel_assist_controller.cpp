@@ -343,6 +343,107 @@ bool shouldPublishTraverseAheadHint(
   return !cleanly_exiting_open;
 }
 
+TraverseLateralResult selectTraverseLateralError(const TraverseLateralInputs & in)
+{
+  TraverseLateralResult res;
+  const bool tight_bilateral =
+    in.est_valid &&
+    (in.est_corridor_width_m <= 0.94) &&
+    (in.est_bilateral_overlap_m >= 0.30);
+  const bool allow_single_wall_exit =
+    in.single_wall_too_close &&
+    (in.beam_phase == BeamPhase::PAST_BEAM) &&
+    !in.overhead_now && !in.beam_immediately_ahead;
+
+  if (in.doorway_mask_centered) {
+    const bool in_masked_tunnel =
+      (in.beam_phase != BeamPhase::PAST_BEAM) ||
+      in.overhead_now || in.beam_immediately_ahead ||
+      (in.past_mouth_s < 0.35);
+    if (in_masked_tunnel) {
+      if (tight_bilateral &&
+          std::abs(in.est_lateral_offset_m - in.mask_lat_err_m) <= in.max_wall_vs_mask_diff_m)
+      {
+        res.valid = true;
+        res.lat_err_m = in.est_lateral_offset_m;
+        return res;
+      }
+      res.valid = true;
+      res.lat_err_m = in.mask_lat_err_m;
+      return res;
+    }
+    // Past masked beam: adopt only tight walls agreeing closely with mask, else guarded exit push
+    if (tight_bilateral &&
+        std::abs(in.est_lateral_offset_m - in.mask_lat_err_m) <= 0.12)
+    {
+      res.valid = true;
+      res.lat_err_m = in.est_lateral_offset_m;
+      return res;
+    }
+    if (allow_single_wall_exit) {
+      res.valid = true;
+      res.lat_err_m = std::clamp(in.single_wall_push_lat_err_m, -0.14, 0.14);
+      return res;
+    }
+    return res;
+  }
+
+  // Unmasked mode (e.g. online SLAM): reject wide outer-wall jumps while inside tunnel/beam
+  if (in.est_valid && (in.past_mouth_s >= -0.10 || in.est_corridor_width_m <= 0.92)) {
+    const bool wide_wall_jump =
+      (in.est_corridor_width_m > 0.96) &&
+      (std::abs(in.est_lateral_offset_m - in.mask_lat_err_m) > 0.12);
+    if (wide_wall_jump && (in.overhead_now || in.beam_immediately_ahead || in.past_mouth_s < 0.35)) {
+      res.valid = true;
+      res.lat_err_m = in.mask_lat_err_m;
+      return res;
+    }
+    res.valid = true;
+    res.lat_err_m = in.est_lateral_offset_m;
+    return res;
+  }
+  if (in.past_mouth_s < 0.20) {
+    res.valid = true;
+    res.lat_err_m = in.mask_lat_err_m;
+    return res;
+  }
+  if (allow_single_wall_exit) {
+    res.valid = true;
+    res.lat_err_m = std::clamp(in.single_wall_push_lat_err_m, -0.14, 0.14);
+    return res;
+  }
+  return res;
+}
+
+bool shouldReleaseTraverseNearOrPastGoal(
+  bool has_locked_goal,
+  const tunnel_align::Point2D & robot_odom,
+  const tunnel_align::Point2D & locked_goal_odom,
+  double locked_axis_rad,
+  bool eligible_for_exit,
+  BeamPhase beam_phase,
+  bool walls_valid,
+  double past_mouth_s,
+  double goal_release_ahead_m)
+{
+  if (!has_locked_goal || !eligible_for_exit || walls_valid) {
+    return false;
+  }
+  if (beam_phase != BeamPhase::PAST_BEAM && past_mouth_s < 0.80) {
+    return false;
+  }
+  const double c_ax = std::cos(locked_axis_rad);
+  const double s_ax = std::sin(locked_axis_rad);
+  const double dx = locked_goal_odom.x - robot_odom.x;
+  const double dy = locked_goal_odom.y - robot_odom.y;
+  const double goal_ahead_s = dx * c_ax + dy * s_ax;
+  if (goal_ahead_s <= goal_release_ahead_m) {
+    return true;
+  }
+  const double goal_dist = std::hypot(dx, dy);
+  return (goal_dist >= 0.15) && ((goal_ahead_s / goal_dist) < 0.35);
+}
+
 void updateTraverseBeamPhase(
   bool overhead_now,
   bool beam_under_or_near,
@@ -350,14 +451,15 @@ void updateTraverseBeamPhase(
   bool beam_ahead_for_raise,
   double traveled_m,
   BeamPhase & beam_phase,
-  double & last_beam_s)
+  double & last_beam_s,
+  double past_beam_hysteresis_m)
 {
   if (overhead_now || beam_under_or_near) {
     beam_phase = BeamPhase::UNDER_BEAM;
     last_beam_s = traveled_m;
   } else if (beam_phase == BeamPhase::UNDER_BEAM &&
              !beam_immediately_ahead && !beam_ahead_for_raise &&
-             (traveled_m - last_beam_s) >= 0.20)
+             (traveled_m - last_beam_s) >= std::max(0.0, past_beam_hysteresis_m))
   {
     beam_phase = BeamPhase::PAST_BEAM;
   }
@@ -1708,6 +1810,10 @@ void TunnelAssistController::stepPreAlignApproachLocked(
     du, v_along, cfg_.approach_kp, cfg_.approach_kd, cfg_.approach_max_decel, cfg_.approach_speed);
   double v_v = tunnel_align::computeSqrtDampedVelocity1D(
     dv, v_lat, cfg_.approach_kp, cfg_.approach_kd, cfg_.approach_max_decel, cfg_.approach_speed);
+  if (yaw_ok && du <= 0.35 && std::abs(dv) > cfg_.lateral_entry_tol_m) {
+    v_v = tunnel_align::applyBreakawayFloor1D(
+      dv, v_v, v_lat, cfg_.min_entry_lateral_speed, cfg_.lateral_entry_tol_m, 0.08);
+  }
 
   // Rolling pre-align: if laterally well-centered & yaw aligned & clear & not lowering, keep
   // smooth forward glide speed right into the mouth without braking to zero at stage_pt!
@@ -2002,15 +2108,19 @@ void TunnelAssistController::stepCorridorTraverseLocked(
     perception_.hasLowClearanceAlongAxis(
       pose.pos, locked_axis_rad_, -0.20, cfg_.mid_traverse_raise_lookahead_m, 0.24, 1);
 
+  const double past_beam_hyst_m =
+    (perception_.usingStaticTunnelMask() && doorway_mask_centered_) ? 0.05 : 0.20;
   updateTraverseBeamPhase(
     overhead_now, beam_under_or_near, beam_immediately_ahead, beam_ahead_for_raise,
-    traveled, beam_phase_, last_beam_s_);
+    traveled, beam_phase_, last_beam_s_, past_beam_hyst_m);
 
   // Evaluate corridor walls strictly along locked_axis_rad_ (restrict ROI after clearing beam
   // so distant highland walls 1.5-3.5 m ahead never prevent tunnel exit!).
   tunnel_align::TunnelEstimatorParams trav_est = cfg_.estimator;
   if (beam_phase_ == BeamPhase::PAST_BEAM) {
     trav_est.roi_max_x = std::min(trav_est.roi_max_x, cfg_.post_beam_exit_roi_max_x);
+  } else if (doorway_mask_centered_) {
+    trav_est.roi_max_x = std::min(trav_est.roi_max_x, 1.35);
   }
   const tunnel_align::TunnelEstimate est =
     tunnel_align::evaluateTunnelAtLockedHeading(wall_pts, pose.pos, locked_axis_rad_, trav_est);
@@ -2028,6 +2138,15 @@ void TunnelAssistController::stepCorridorTraverseLocked(
         goal_diverged_from_axis_, eligible_for_exit, beam_phase_, est.valid, past_mouth_s))
   {
     setStateLocked(TunnelState::EXIT_RESTORE, now_t, "post-beam goal diverged");
+    stepExitRestoreLocked(pose, wall_pts, now_t, out);
+    return;
+  }
+
+  if (shouldReleaseTraverseNearOrPastGoal(
+        has_locked_goal_, pose.pos, locked_goal_odom_, locked_axis_rad_,
+        eligible_for_exit, beam_phase_, est.valid, past_mouth_s))
+  {
+    setStateLocked(TunnelState::EXIT_RESTORE, now_t, "post-beam near or past locked goal");
     stepExitRestoreLocked(pose, wall_pts, now_t, out);
     return;
   }
@@ -2097,21 +2216,26 @@ void TunnelAssistController::stepCorridorTraverseLocked(
     return;
   }
 
-  // Compute lateral centering signal (fall back to mask centerline while still entering mouth)
-  double raw_lat_err = 0.0;
-  bool has_lat_signal = false;
-  if (est.valid && (past_mouth_s >= -0.10 || est.corridor_width_m <= 0.92)) {
-    raw_lat_err = est.lateral_offset_m;
-    has_lat_signal = true;
-  } else if (past_mouth_s < 0.20) {
-    const double dx = pose.pos.x - doorway_center_odom_.x;
-    const double dy = pose.pos.y - doorway_center_odom_.y;
-    raw_lat_err = -dx * s_ax + dy * c_ax;
-    has_lat_signal = true;
-  } else if (single_wall_exit.single_wall_too_close) {
-    raw_lat_err = single_wall_exit.push_lat_err_m;
-    has_lat_signal = true;
-  }
+  // Compute lateral centering signal with guarded wall/mask arbitration
+  const double mask_lat_err =
+    -(pose.pos.x - doorway_center_odom_.x) * s_ax +
+    (pose.pos.y - doorway_center_odom_.y) * c_ax;
+  TraverseLateralInputs lat_in;
+  lat_in.est_valid = est.valid;
+  lat_in.est_lateral_offset_m = est.lateral_offset_m;
+  lat_in.est_corridor_width_m = est.corridor_width_m;
+  lat_in.est_bilateral_overlap_m = est.bilateral_overlap_m;
+  lat_in.doorway_mask_centered = doorway_mask_centered_;
+  lat_in.mask_lat_err_m = mask_lat_err;
+  lat_in.past_mouth_s = past_mouth_s;
+  lat_in.beam_phase = beam_phase_;
+  lat_in.overhead_now = overhead_now;
+  lat_in.beam_immediately_ahead = beam_immediately_ahead;
+  lat_in.single_wall_too_close = single_wall_exit.single_wall_too_close;
+  lat_in.single_wall_push_lat_err_m = single_wall_exit.push_lat_err_m;
+  const TraverseLateralResult lat_res = selectTraverseLateralError(lat_in);
+  const double raw_lat_err = lat_res.lat_err_m;
+  const bool has_lat_signal = lat_res.valid;
   if (has_lat_signal) {
     filtered_lat_err_ = has_filtered_lat_
       ? (cfg_.lateral_ema_alpha * raw_lat_err + (1.0 - cfg_.lateral_ema_alpha) * filtered_lat_err_)
@@ -2514,9 +2638,17 @@ void TunnelAssistController::stepCorridorTraverseLocked(
   const double lat_input =
     (has_lat_signal && std::abs(filtered_lat_err_) > cfg_.lateral_deadband_m)
     ? filtered_lat_err_ : 0.0;
-  const auto vel_odom = tunnel_align::computeCenteredTraverseVelocity(
+  auto vel_odom = tunnel_align::computeCenteredTraverseVelocity(
     locked_axis_rad_, lat_input, fwd_speed, cfg_.lateral_kp, cfg_.max_lateral_speed,
     cfg_.lateral_kd, v_lat_meas, cfg_.lateral_max_decel);
+  if (!entry_centered_ && has_lat_signal && std::abs(filtered_lat_err_) > cfg_.lateral_deadband_m) {
+    const double v_lat_cmd = -vel_odom.vx * s_ax + vel_odom.vy * c_ax;
+    const double boosted = tunnel_align::applyBreakawayFloor1D(
+      -filtered_lat_err_, v_lat_cmd, v_lat_meas, cfg_.min_entry_lateral_speed,
+      cfg_.lateral_deadband_m, 0.08);
+    vel_odom.vx = -boosted * s_ax;
+    vel_odom.vy = boosted * c_ax;
+  }
 
   out.override_velocity = true;
   out.bypass_local_costmap_collision = true;

@@ -1810,6 +1810,7 @@ bool refineDoorwayWithMaskPointsAndJambs(
   double max_pca_snap_deg)
 {
   bool mask_centered = false;
+  double mask_w = 0.0;
   if (mask_comp_pts_odom.size() >= 12 && mask_resolution_m > 1e-4) {
     double mx_sum = 0.0;
     double my_sum = 0.0;
@@ -1864,18 +1865,78 @@ bool refineDoorwayWithMaskPointsAndJambs(
       v_min = std::min(v_min, v);
       v_max = std::max(v_max, v);
     }
-    const double mask_w = (v_max - v_min) + mask_resolution_m;
-    if (mask_w >= 0.45 && mask_w <= 1.25) {
+    const double init_mask_w = (v_max - v_min) + mask_resolution_m;
+    if (init_mask_w >= 0.45 && init_mask_w <= 1.25) {
       const double v_shift = std::clamp(0.5 * (v_min + v_max), -0.30, 0.30);
       dw.center_odom.x += v_shift * nx;
       dw.center_odom.y += v_shift * ny;
+      mask_w = init_mask_w;
       dw.opening_width_m = std::min(dw.opening_width_m, mask_w);
       mask_centered = true;
     }
   }
 
+  // Refine short/wide hand-painted mask PCA heading against clean bilateral doorway walls,
+  // then re-center the mask laterally onto the refined axis normal.
+  if (mask_centered && !wall_pts.empty()) {
+    TunnelEstimatorParams p_wall;
+    p_wall.roi_min_x = -0.55;
+    p_wall.roi_max_x = 0.85;
+    p_wall.min_half_width = 0.22;
+    p_wall.max_half_width = 0.65;
+    p_wall.min_corridor_width = 0.65;
+    p_wall.max_corridor_width = 0.94;
+    p_wall.slice_length = 0.12;
+    p_wall.wall_inlier_band = 0.16;
+    p_wall.min_slices_per_side = 3;
+    p_wall.min_wall_length = 0.35;
+    p_wall.min_bilateral_overlap = 0.35;
+    p_wall.max_side_rms = 0.06;
+    p_wall.max_side_angle_diff_deg = 12.0;
+
+    std::vector<Point2D> rel_pts;
+    rel_pts.reserve(std::min<size_t>(wall_pts.size(), 256));
+    filterRelativePoints(wall_pts, dw.center_odom, computeEstimatorMaxRadiusSq(p_wall), rel_pts);
+    HeadingEvalScratch scratch;
+    double q_cand = -1.0;
+    const TunnelEstimate cand =
+      evaluateSingleHeadingRel(rel_pts, dw.axis_heading_rad, p_wall, q_cand, false, scratch);
+    if (cand.valid) {
+      double q_ref = -1.0;
+      const TunnelEstimate refined =
+        evaluateSingleHeadingRel(rel_pts, cand.axis_heading_rad, p_wall, q_ref, false, scratch);
+      const double d_ang_deg =
+        std::abs(normalizeAngleRad(refined.axis_heading_rad - dw.axis_heading_rad)) * 180.0 / kPi;
+      if (refined.valid && refined.corridor_width_m <= 0.92 &&
+          refined.bilateral_overlap_m >= 0.35 && d_ang_deg <= 12.0)
+      {
+        dw.axis_heading_rad = refined.axis_heading_rad;
+        const double ref_c = std::cos(dw.axis_heading_rad);
+        const double ref_s = std::sin(dw.axis_heading_rad);
+        const double ref_nx = -ref_s;
+        const double ref_ny = ref_c;
+        double rv_min = 1e9;
+        double rv_max = -1e9;
+        for (const auto & p : mask_comp_pts_odom) {
+          const double v = (p.x - dw.center_odom.x) * ref_nx + (p.y - dw.center_odom.y) * ref_ny;
+          rv_min = std::min(rv_min, v);
+          rv_max = std::max(rv_max, v);
+        }
+        const double ref_mask_w = (rv_max - rv_min) + mask_resolution_m;
+        if (ref_mask_w >= 0.45 && ref_mask_w <= 1.25) {
+          const double rv_shift = std::clamp(0.5 * (rv_min + rv_max), -0.30, 0.30);
+          dw.center_odom.x += rv_shift * ref_nx;
+          dw.center_odom.y += rv_shift * ref_ny;
+          mask_w = ref_mask_w;
+          dw.opening_width_m = std::min(dw.opening_width_m, mask_w);
+        }
+      }
+    }
+  }
+
   // Physical 3D bilateral jamb walls refine lateral center when both sides are firmly seen;
-  // when static mask PCA already centered the doorway, bound jamb nudge to +-4 cm.
+  // when static mask PCA already centered the doorway, bound jamb nudge to +-4 cm unless
+  // the painted mask is visibly wider than the physical jamb gap (overpaint > 6 cm).
   const double c_ax = std::cos(dw.axis_heading_rad);
   const double s_ax = std::sin(dw.axis_heading_rad);
   const double nx = -s_ax;
@@ -1902,7 +1963,11 @@ bool refineDoorwayWithMaskPointsAndJambs(
   const double jamb_w = min_left_v + min_right_v;
   const int min_jamb_pts = mask_centered ? 6 : 3;
   if (left_cnt >= min_jamb_pts && right_cnt >= min_jamb_pts && jamb_w >= 0.62 && jamb_w <= 1.05) {
-    const double max_shift = mask_centered ? 0.04 : 0.25;
+    const double overpaint_m =
+      (mask_centered && mask_w > 0.0) ? std::max(0.0, mask_w - jamb_w) : 0.0;
+    const double max_shift = mask_centered
+      ? ((overpaint_m > 0.06) ? std::clamp(0.5 * overpaint_m + 0.04, 0.04, 0.14) : 0.04)
+      : 0.25;
     const double v_shift = std::clamp(0.5 * (min_left_v - min_right_v), -max_shift, max_shift);
     dw.center_odom.x += v_shift * nx;
     dw.center_odom.y += v_shift * ny;

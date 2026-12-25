@@ -218,7 +218,8 @@ void updateTraverseBeamPhase(
   bool beam_ahead_for_raise,
   double traveled_m,
   BeamPhase & beam_phase,
-  double & last_beam_s);
+  double & last_beam_s,
+  double past_beam_hysteresis_m = 0.20);
 
 /// Decide whether a TOP chassis inside CORRIDOR_TRAVERSE must lower for an incoming low beam.
 /// Always clears `flags.commanded_top` on lowering so completing the lower NEVER deadlocks in
@@ -299,6 +300,50 @@ bool shouldPublishTraverseAheadHint(
   bool single_wall_too_close,
   double corridor_open_dist_m,
   double exit_clear_distance_m);
+
+struct TraverseLateralInputs
+{
+  bool est_valid = false;
+  double est_lateral_offset_m = 0.0;
+  double est_corridor_width_m = 0.0;
+  double est_bilateral_overlap_m = 0.0;
+  bool doorway_mask_centered = false;
+  double mask_lat_err_m = 0.0;
+  double past_mouth_s = 0.0;
+  BeamPhase beam_phase = BeamPhase::BEFORE_BEAM;
+  bool overhead_now = false;
+  bool beam_immediately_ahead = false;
+  bool single_wall_too_close = false;
+  double single_wall_push_lat_err_m = 0.0;
+  double max_wall_vs_mask_diff_m = 0.08;
+};
+
+struct TraverseLateralResult
+{
+  bool valid = false;
+  double lat_err_m = 0.0;
+};
+
+/// Select lateral centering error during CORRIDOR_TRAVERSE.
+/// Guards masked short tunnels against wide outer-wall mixes (`width > 0.94 m` or
+/// disagreement > `max_wall_vs_mask_diff_m` with the calibrated doorway centerline) and
+/// restricts single-wall exit repulsion strictly to `BeamPhase::PAST_BEAM` clear of beams.
+TraverseLateralResult selectTraverseLateralError(const TraverseLateralInputs & in);
+
+/// Decide whether CORRIDOR_TRAVERSE should immediately release to EXIT_RESTORE once the robot
+/// has cleared the overhead beam and bilateral tunnel walls AND has reached/passed its locked
+/// Nav2 goal along `locked_axis_rad` (`goal_ahead_s <= goal_release_ahead_m`) or the remaining
+/// vector to that goal diverges off-axis (`goal_ahead_s / goal_dist < 0.35`).
+bool shouldReleaseTraverseNearOrPastGoal(
+  bool has_locked_goal,
+  const tunnel_align::Point2D & robot_odom,
+  const tunnel_align::Point2D & locked_goal_odom,
+  double locked_axis_rad,
+  bool eligible_for_exit,
+  BeamPhase beam_phase,
+  bool walls_valid,
+  double past_mouth_s,
+  double goal_release_ahead_m = 0.20);
 
 struct BlockedTunnelEntry
 {
