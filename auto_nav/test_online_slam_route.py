@@ -28,6 +28,10 @@ class FakeTime:
     def __init__(self, value):
         self.value = float(value)
 
+    @property
+    def nanoseconds(self):
+        return int(round(self.value * 1e9))
+
     def __add__(self, duration):
         return FakeTime(self.value + duration.nanoseconds / 1e9)
 
@@ -302,6 +306,8 @@ class RouteExecutionTest(unittest.TestCase):
 
     def test_failed_goal_stops_route_and_closes_gate(self):
         node = make_node(self.steps_with_wait())
+        node.max_waypoint_retries = 0
+        node.on_waypoint_failure = "abort"
         node.active_goal_uuid = b"goal"
         node.active_goal_terminal_handled = False
         node.advance_route()
@@ -311,6 +317,86 @@ class RouteExecutionTest(unittest.TestCase):
         self.assertTrue(node.finished)
         self.assertFalse(node.auto_aim_allowed)
         self.assertTrue(any("不会跳过失败点" in line for line in node.logs))
+
+    def test_failed_goal_retries_with_standoff_then_skips_with_attached_wait(self):
+        node = make_node(self.steps_with_wait())
+        node.max_waypoint_retries = 2
+        node.retry_backoff_sec = 2.0
+        node.on_waypoint_failure = "skip"
+        node.standoff_radii = (0.45,)
+        node.goal_frame = "map"
+        node.map_frame = "map"
+        node.base_frame = "gimbal_yaw"
+        node.latest_map = SimpleNamespace(
+            info=SimpleNamespace(
+                width=40,
+                height=40,
+                resolution=0.1,
+                origin=SimpleNamespace(
+                    position=SimpleNamespace(x=0.0, y=0.0),
+                    orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                ),
+            ),
+            data=[0] * (40 * 40),
+        )
+        node.latest_costmap = None
+        node.goal_in_map = lambda: (node.goal_x, node.goal_y, node.goal_yaw)
+        node.advance_route()  # index 0: a1
+        node.active_goal_uuid = b"g1"
+        node.active_goal_terminal_handled = False
+
+        # First failure -> retry #1 using standoff candidate
+        node.complete_active_goal(GoalStatus.STATUS_ABORTED, "result")
+        self.assertFalse(node.finished)
+        self.assertEqual(node.waypoint_attempt_index, 1)
+        self.assertIsNotNone(node.active_send_goal)
+        self.assertFalse(node.goal_sent)
+
+        # Second failure -> retry #2
+        node.active_goal_uuid = b"g2"
+        node.complete_active_goal(GoalStatus.STATUS_ABORTED, "result")
+        self.assertFalse(node.finished)
+        self.assertEqual(node.waypoint_attempt_index, 2)
+
+        # Third failure on a4 (index 1, followed by wait@2 + a1@3) -> skip a4 AND wait@2!
+        node.advance_route()  # index 1: a4
+        node.waypoint_attempt_index = 2
+        node.active_goal_uuid = b"g3"
+        node.active_goal_terminal_handled = False
+        node.complete_active_goal(GoalStatus.STATUS_ABORTED, "result")
+        self.assertFalse(node.finished)
+        self.assertFalse(node.auto_aim_allowed)
+        self.assertFalse(node.in_dwell)
+        self.assertEqual(node.route_index, 3)
+        self.assertEqual(node.current_goal_name, "a1")
+
+    def test_stuck_watchdog_cancels_active_goal_and_triggers_recovery(self):
+        node = make_node([dict(self.STEP_A1), dict(self.STEP_A4)], now=100.0)
+        node.max_waypoint_retries = 1
+        node.retry_backoff_sec = 1.0
+        node.stuck_window_sec = 10.0
+        node.stuck_min_progress_m = 0.35
+        node.waypoint_timeout_sec = 45.0
+        node.goal_in_map = lambda: (node.goal_x, node.goal_y, node.goal_yaw)
+        node.advance_route()
+        handle = Mock()
+        node.active_goal_uuid = b"stuck"
+        node.active_goal_handle = handle
+        node.active_goal_terminal_handled = False
+        node.watchdog = node._get_watchdog()
+        node.watchdog.start(100.0)
+        node.watchdog.mark_accepted(100.0)
+        node.watchdog.on_feedback(101.0, 2.0)
+
+        # Oscillating >= 0.5 m around 2.0 m never beats best_distance - 0.35 m
+        node.clock_now = 106.0
+        node.watchdog.on_feedback(106.0, 2.6)
+        node.clock_now = 112.0
+        node.check_action_progress()
+
+        handle.cancel_goal_async.assert_called_once()
+        self.assertEqual(node.waypoint_attempt_index, 1)
+        self.assertFalse(node.goal_sent)
 
     def test_slam_goal_outside_current_map_still_sends_to_nav2(self):
         node = make_node([dict(self.STEP_A4)])

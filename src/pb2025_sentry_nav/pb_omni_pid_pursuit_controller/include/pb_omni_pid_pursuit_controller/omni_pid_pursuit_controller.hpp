@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "pb_omni_pid_pursuit_controller/pid.hpp"
 #include "pb_omni_pid_pursuit_controller/pursuit_geometry.hpp"
@@ -207,7 +208,12 @@ private:
    */
   void applyCurvatureLimitation(
     const std::vector<Point2D> & path_points, const std::vector<double> & cumulative_arc_lengths,
-    double carrot_arc_length, const std_msgs::msg::Header & header, double & linear_vel);
+    double carrot_arc_length, const std_msgs::msg::Header & header, double current_speed,
+    bool reaches_goal, double & linear_vel);
+
+  bool getMeasuredBaseVelocity(
+    const geometry_msgs::msg::PoseStamped & robot_pose_in_costmap, Point2D & v_meas_base,
+    bool * used_mcu_twist = nullptr);
 
   CostQuery makeRobotFrameCostQuery(const geometry_msgs::msg::PoseStamped & robot_pose_in_costmap) const;
 
@@ -312,6 +318,7 @@ private:
   double max_cte_vel_{0.4};
   double min_curvature_linear_velocity_{0.25};
   double collision_check_dist_{0.6};
+  bool enable_collision_check_{true};
   double lookahead_dist_filter_alpha_{0.2};
   double max_lookahead_dist_rate_{0.5};
   double filtered_lookahead_dist_{0.5};
@@ -321,6 +328,37 @@ private:
   double profile_max_lat_accel_{1.6};
   double profile_max_decel_{1.8};
   double profile_horizon_m_{2.5};
+  double profile_brake_lead_dist_m_{0.0};
+  double profile_brake_lead_time_sec_{0.0};
+  double pose_lead_time_sec_{0.0};
+  double max_pose_lead_dist_m_{0.70};
+  bool enable_goal_braking_profile_{false};
+  double profile_goal_max_decel_{1.8};
+  double profile_goal_stop_margin_m_{0.0};
+  bool enable_active_reverse_braking_{false};
+  double active_reverse_brake_kp_{2.5};
+  double active_reverse_brake_deadband_{0.20};
+  double active_reverse_brake_min_speed_{0.25};
+  double active_reverse_brake_max_vel_{3.5};
+  std::string chassis_twist_topic_{"chassis_odom_twist"};
+  double chassis_twist_timeout_sec_{0.25};
+  bool transformed_plan_reaches_goal_{false};
+
+  std::mutex chassis_twist_mtx_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr chassis_twist_sub_;
+  bool has_chassis_twist_{false};
+  double chassis_vx_{0.0};
+  double chassis_vy_{0.0};
+  std::string chassis_twist_frame_{"base_footprint"};
+  rclcpp::Time last_chassis_twist_recv_{0, 0, RCL_ROS_TIME};
+
+  bool has_prev_pose_vel_{false};
+  bool has_pose_vel_{false};
+  double prev_pose_x_{0.0};
+  double prev_pose_y_{0.0};
+  rclcpp::Time prev_pose_stamp_{0, 0, RCL_ROS_TIME};
+  double pose_vx_world_{0.0};
+  double pose_vy_world_{0.0};
   bool enable_soft_costmap_repulsion_{true};
   double repulsion_sample_radius_m_{0.36};
   int repulsion_cost_threshold_{120};

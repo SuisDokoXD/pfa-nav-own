@@ -17,3 +17,8 @@ slam_toolbox:
     min_pass_through: 3
     occupancy_threshold: 0.25
     scan_buffer_maximum_scan_distance: 5.0
+
+planner_server:
+  ros__parameters:
+    GridBased:
+      allow_unknown: true

@@ -473,7 +473,10 @@ controller_server:
       lookahead_time: 0.5
       min_lookahead_dist: 0.5
       max_lookahead_dist: 1.0
-      use_interpolation: false
+      use_interpolation: true
+      max_chord_deviation: 0.12
+      min_curvature_linear_velocity: 0.35
+      collision_check_dist: 0.35
       use_rotate_to_heading: false
       use_rotate_to_heading_treshold: 0.1
       min_approach_linear_velocity: 0.5
@@ -493,8 +496,8 @@ controller_server:
       profile_max_decel: 2.0
       profile_horizon_m: 2.2
       enable_soft_costmap_repulsion: true
-      repulsion_sample_radius_m: 0.36
-      repulsion_cost_threshold: 140
+      repulsion_sample_radius_m: 0.30
+      repulsion_cost_threshold: 180
       repulsion_gain: 0.55
       max_repulsion_vel: 0.50
       enable_open_field_detour: true
@@ -512,7 +515,8 @@ local_costmap:
       width: 6
       height: 6
       resolution: 0.05
-      robot_radius: 0.36
+      robot_radius: 0.28
+      footprint_padding: 0.0
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
@@ -546,8 +550,8 @@ local_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.65
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.34
       always_send_full_costmap: False
 
 global_costmap:
@@ -559,10 +563,10 @@ global_costmap:
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
       transform_tolerance: 0.15
-      # 0.27 m topological planning radius keeps genuine 0.795 m doorways open in SmacPlanner2D
-      # even under realistic dual-Mid360 range noise + extrinsic/time-skew wall smear (~8-9 cm/side);
-      # local_costmap stays strictly at 0.36 m (0.31 m with tunnel override) for spinning-corner safety.
-      robot_radius: 0.27
+      # Match local_costmap open-field clearance (0.28 m) to eliminate plannable-but-impassable
+      # gaps; tunnel_corridor_layer relaxes inflation strictly inside verified tunnel corridors.
+      robot_radius: 0.28
+      footprint_padding: 0.0
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
@@ -610,8 +614,8 @@ global_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.65
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.40
       always_send_full_costmap: False
 
 map_server:
@@ -634,8 +638,8 @@ planner_server:
     GridBased:
       # Omnidirectional 4-wheel sentry -> 2D 8-connected Moore grid planner (matches sim new_sentry)
       plugin: "nav2_smac_planner/SmacPlanner2D"
-      tolerance: 0.5
-      allow_unknown: true
+      tolerance: 0.20
+      allow_unknown: false
       downsample_costmap: false
       downsampling_factor: 1
       max_iterations: 1000000
@@ -659,8 +663,8 @@ planner_server:
       smooth_path: True
       smoother:
         max_iterations: 200
-        w_smooth: 0.3
-        w_data: 0.2
+        w_smooth: 0.2
+        w_data: 0.3
         tolerance: 1.0e-4
         do_refinement: true
 
@@ -707,6 +711,10 @@ behavior_server:
     rotational_acc_lim: 3.2
     service_name: "global_costmap/get_costmap"
     max_radius: 2.0
+    min_clearance_radius: 0.27
+    require_top_posture: false
+    skip_when_already_clear: true
+    clear_cost_threshold: 180
     visualize: false
 
 waypoint_follower:

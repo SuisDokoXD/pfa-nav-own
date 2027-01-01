@@ -444,7 +444,11 @@ def generate_launch_description():
                         output="screen",
                         respawn=use_respawn,
                         respawn_delay=2.0,
-                        parameters=[configured_params, configured_nav2_tunnel_override],
+                        parameters=[
+                            configured_params,
+                            configured_nav2_tunnel_override,
+                            configured_slam_mapping_override,
+                        ],
                         arguments=["--ros-args", "--log-level", log_level],
                     ),
                     Node(
@@ -548,7 +552,11 @@ def generate_launch_description():
                     package="nav2_planner",
                     plugin="nav2_planner::PlannerServer",
                     name="planner_server",
-                    parameters=[configured_params, configured_nav2_tunnel_override],
+                    parameters=[
+                        configured_params,
+                        configured_nav2_tunnel_override,
+                        configured_slam_mapping_override,
+                    ],
                 ),
                 ComposableNode(
                     package="nav2_behaviors",

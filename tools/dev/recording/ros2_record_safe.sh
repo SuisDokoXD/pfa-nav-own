@@ -116,14 +116,24 @@ else
   RECORD_TARGETS=(-a)
 fi
 
+record_help="$(ros2 bag record --help 2>&1 || true)"
+
 record_cmd=(
   ros2 bag record
   -s "$STORAGE_ID"
-  --storage-preset-profile "$STORAGE_PRESET"
+)
+if [[ -n "$STORAGE_PRESET" ]] && grep -q -- '--storage-preset-profile' <<<"$record_help"; then
+  record_cmd+=(--storage-preset-profile "$STORAGE_PRESET")
+fi
+record_cmd+=(
   -d "$SPLIT_SECONDS"
   -b "$SPLIT_SIZE_BYTES"
   --max-cache-size "$CACHE_SIZE_BYTES"
-  --stats_max_publishing_rate "$STATS_RATE"
+)
+if [[ -n "$STATS_RATE" ]] && grep -q -- '--stats_max_publishing_rate' <<<"$record_help"; then
+  record_cmd+=(--stats_max_publishing_rate "$STATS_RATE")
+fi
+record_cmd+=(
   -o "$OUTPUT_DIR"
   "${RECORD_TARGETS[@]}"
 )

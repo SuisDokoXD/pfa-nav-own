@@ -130,6 +130,13 @@ struct LookaheadVelocityProfileParams
   double sample_step_m = 0.12;
   double backward_dist = 0.3;
   double forward_dist = 0.7;
+  double brake_lead_dist_m = 0.0;
+  double brake_lead_time_sec = 0.0;
+  double current_speed = 0.0;
+  bool enforce_end_stop = false;
+  double goal_max_decel = 1.8;
+  double end_vel = 0.25;
+  double goal_stop_margin_m = 0.0;
 };
 
 /// Compute smooth backward-integrated velocity ceiling at the robot's current position along the
@@ -137,6 +144,22 @@ struct LookaheadVelocityProfileParams
 double computeLookaheadVelocityLimit(
   const std::vector<Point2D> & path, const std::vector<double> & cumulative_arc_lengths,
   const LookaheadVelocityProfileParams & params);
+
+struct ActiveReverseBrakeParams
+{
+  bool enabled = false;
+  double kp = 2.5;
+  double overspeed_deadband = 0.20;
+  double min_meas_speed = 0.25;
+  double max_reverse_vel = 3.5;
+  double max_total_vel = 6.0;
+};
+
+/// Apply active reverse counter-braking opposite to actual motion when measured speed exceeds
+/// the desired forward velocity along the direction of travel.
+Point2D applyActiveReverseBraking(
+  const Point2D & v_des, const Point2D & v_meas,
+  const ActiveReverseBrakeParams & params);
 
 struct SoftRepulsionParams
 {
@@ -182,6 +205,13 @@ struct OpenFieldDetourResult
 OpenFieldDetourResult selectOpenFieldDetourVelocity(
   double desired_heading_rad, double desired_speed, int prev_side_sign,
   const CostQuery & cost_query, const OpenFieldDetourParams & params = OpenFieldDetourParams{});
+
+/// Shift a robot-frame path by -lead_offset (predicting robot forward by +lead_offset to
+/// compensate odometry pose latency) and prune passed waypoints ahead of the predicted origin
+/// using a bounded arc-length search so tight parallel lanes/hairpins are never skipped.
+std::vector<Point2D> shiftAndPrunePathForPoseLead(
+  const std::vector<Point2D> & path, const Point2D & lead_offset,
+  double max_lead_dist_m = 0.80);
 
 }  // namespace pb_omni_pid_pursuit_controller
 

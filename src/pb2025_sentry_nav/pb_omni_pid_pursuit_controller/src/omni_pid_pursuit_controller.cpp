@@ -131,6 +131,8 @@ void OmniPidPursuitController::configure(
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".collision_check_dist", rclcpp::ParameterValue(0.6));
   declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_collision_check", rclcpp::ParameterValue(true));
+  declare_parameter_if_not_declared(
     node, plugin_name_ + ".lookahead_dist_filter_alpha", rclcpp::ParameterValue(0.2));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".max_lookahead_dist_rate", rclcpp::ParameterValue(0.5));
@@ -142,6 +144,34 @@ void OmniPidPursuitController::configure(
     node, plugin_name_ + ".profile_max_decel", rclcpp::ParameterValue(2.0));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".profile_horizon_m", rclcpp::ParameterValue(2.2));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_brake_lead_dist_m", rclcpp::ParameterValue(0.0));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_brake_lead_time_sec", rclcpp::ParameterValue(0.0));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".pose_lead_time_sec", rclcpp::ParameterValue(0.0));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".max_pose_lead_dist_m", rclcpp::ParameterValue(0.70));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_goal_braking_profile", rclcpp::ParameterValue(false));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_goal_max_decel", rclcpp::ParameterValue(1.8));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".profile_goal_stop_margin_m", rclcpp::ParameterValue(0.0));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".enable_active_reverse_braking", rclcpp::ParameterValue(false));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".active_reverse_brake_kp", rclcpp::ParameterValue(2.5));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".active_reverse_brake_deadband", rclcpp::ParameterValue(0.20));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".active_reverse_brake_min_speed", rclcpp::ParameterValue(0.25));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".active_reverse_brake_max_vel", rclcpp::ParameterValue(3.5));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".chassis_twist_topic", rclcpp::ParameterValue(std::string("chassis_odom_twist")));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".chassis_twist_timeout_sec", rclcpp::ParameterValue(0.25));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".enable_soft_costmap_repulsion", rclcpp::ParameterValue(true));
   declare_parameter_if_not_declared(
@@ -213,6 +243,7 @@ void OmniPidPursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".min_curvature_linear_velocity", min_curvature_linear_velocity_);
   node->get_parameter(plugin_name_ + ".collision_check_dist", collision_check_dist_);
+  node->get_parameter(plugin_name_ + ".enable_collision_check", enable_collision_check_);
   node->get_parameter(
     plugin_name_ + ".lookahead_dist_filter_alpha", lookahead_dist_filter_alpha_);
   node->get_parameter(plugin_name_ + ".max_lookahead_dist_rate", max_lookahead_dist_rate_);
@@ -221,6 +252,29 @@ void OmniPidPursuitController::configure(
   node->get_parameter(plugin_name_ + ".profile_max_lat_accel", profile_max_lat_accel_);
   node->get_parameter(plugin_name_ + ".profile_max_decel", profile_max_decel_);
   node->get_parameter(plugin_name_ + ".profile_horizon_m", profile_horizon_m_);
+  node->get_parameter(
+    plugin_name_ + ".profile_brake_lead_dist_m", profile_brake_lead_dist_m_);
+  node->get_parameter(
+    plugin_name_ + ".profile_brake_lead_time_sec", profile_brake_lead_time_sec_);
+  node->get_parameter(plugin_name_ + ".pose_lead_time_sec", pose_lead_time_sec_);
+  node->get_parameter(plugin_name_ + ".max_pose_lead_dist_m", max_pose_lead_dist_m_);
+  node->get_parameter(
+    plugin_name_ + ".enable_goal_braking_profile", enable_goal_braking_profile_);
+  node->get_parameter(plugin_name_ + ".profile_goal_max_decel", profile_goal_max_decel_);
+  node->get_parameter(
+    plugin_name_ + ".profile_goal_stop_margin_m", profile_goal_stop_margin_m_);
+  node->get_parameter(
+    plugin_name_ + ".enable_active_reverse_braking", enable_active_reverse_braking_);
+  node->get_parameter(plugin_name_ + ".active_reverse_brake_kp", active_reverse_brake_kp_);
+  node->get_parameter(
+    plugin_name_ + ".active_reverse_brake_deadband", active_reverse_brake_deadband_);
+  node->get_parameter(
+    plugin_name_ + ".active_reverse_brake_min_speed", active_reverse_brake_min_speed_);
+  node->get_parameter(
+    plugin_name_ + ".active_reverse_brake_max_vel", active_reverse_brake_max_vel_);
+  node->get_parameter(plugin_name_ + ".chassis_twist_topic", chassis_twist_topic_);
+  node->get_parameter(
+    plugin_name_ + ".chassis_twist_timeout_sec", chassis_twist_timeout_sec_);
   node->get_parameter(
     plugin_name_ + ".enable_soft_costmap_repulsion", enable_soft_costmap_repulsion_);
   node->get_parameter(
@@ -259,6 +313,23 @@ void OmniPidPursuitController::configure(
   heading_pid_ = std::make_shared<PID>(
     control_duration_, v_angular_max_, v_angular_min_, rotation_kp_, rotation_kd_, rotation_ki_);
 
+  if (!chassis_twist_topic_.empty()) {
+    chassis_twist_sub_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+      chassis_twist_topic_, rclcpp::SensorDataQoS(),
+      [this](const geometry_msgs::msg::TwistStamped::ConstSharedPtr msg) {
+        if (!std::isfinite(msg->twist.linear.x) || !std::isfinite(msg->twist.linear.y)) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(chassis_twist_mtx_);
+        chassis_vx_ = msg->twist.linear.x;
+        chassis_vy_ = msg->twist.linear.y;
+        chassis_twist_frame_ =
+          msg->header.frame_id.empty() ? std::string("base_footprint") : msg->header.frame_id;
+        last_chassis_twist_recv_ = clock_->now();
+        has_chassis_twist_ = true;
+      });
+  }
+
   tunnel_assist_ = std::make_unique<TunnelAssistController>();
   tunnel_assist_->configure(node, plugin_name_, tf_);
 }
@@ -274,6 +345,7 @@ void OmniPidPursuitController::cleanup()
     tunnel_assist_->cleanup();
     tunnel_assist_.reset();
   }
+  chassis_twist_sub_.reset();
   local_path_pub_.reset();
   carrot_pub_.reset();
   curvature_points_pub_.reset();
@@ -299,6 +371,17 @@ void OmniPidPursuitController::activate()
   detour_active_sec_ = 0.0;
   has_prev_goal_pos_ = false;
   was_tunnel_override_ = false;
+  transformed_plan_reaches_goal_ = false;
+  {
+    std::lock_guard<std::mutex> lock(chassis_twist_mtx_);
+    has_chassis_twist_ = false;
+    chassis_vx_ = 0.0;
+    chassis_vy_ = 0.0;
+  }
+  has_prev_pose_vel_ = false;
+  has_pose_vel_ = false;
+  pose_vx_world_ = 0.0;
+  pose_vy_world_ = 0.0;
   if (move_pid_) {
     move_pid_->reset();
   }
@@ -384,7 +467,8 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   for (const auto & ps : transformed_plan.poses) {
     plan_points.push_back({ps.pose.position.x, ps.pose.position.y});
   }
-  const auto cumulative_arc_lengths = computeCumulativeArcLengths(plan_points);
+  auto cumulative_arc_lengths_mutable = computeCumulativeArcLengths(plan_points);
+  const auto & cumulative_arc_lengths = cumulative_arc_lengths_mutable;
 
   // Build O(1) costmap query from robot base frame into local costmap frame
   geometry_msgs::msg::PoseStamped robot_pose_in_costmap;
@@ -394,8 +478,36 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   }
   CostQuery cost_query = makeRobotFrameCostQuery(robot_pose_in_costmap);
 
+  const std::vector<Point2D> unshifted_plan_points = plan_points;
+  const bool in_open_field = !tunnel_assist_ || !tunnel_assist_->isTunnelActive();
+
+  Point2D v_meas_base{0.0, 0.0};
+  bool used_mcu_twist = false;
+  const bool have_v_meas =
+    getMeasuredBaseVelocity(robot_pose_in_costmap, v_meas_base, &used_mcu_twist);
+  const double current_speed =
+    have_v_meas ? hypot(v_meas_base.x, v_meas_base.y) : hypot(velocity.linear.x, velocity.linear.y);
+
+  // Compensate Point-LIO pose lag using fresh 100 Hz MCU wheel twist (only when costmap LOS
+  // clamp is disabled so cost_query frame never mismatches the shifted carrot geometry).
+  if (
+    used_mcu_twist && in_open_field && pose_lead_time_sec_ > 1e-6 &&
+    max_pose_lead_dist_m_ > 1e-6 && !use_costmap_los_clamp_)
+  {
+    const Point2D lead_offset{
+      v_meas_base.x * pose_lead_time_sec_, v_meas_base.y * pose_lead_time_sec_};
+    plan_points = shiftAndPrunePathForPoseLead(
+      unshifted_plan_points, lead_offset, max_pose_lead_dist_m_);
+    cumulative_arc_lengths_mutable = computeCumulativeArcLengths(plan_points);
+  }
+
   // Find velocity-scaled lookahead distance and clamp carrot by chord deviation & costmap LOS
-  double lookahead_dist = getLookAheadDistance(velocity);
+  geometry_msgs::msg::Twist la_vel = velocity;
+  if (used_mcu_twist) {
+    la_vel.linear.x = v_meas_base.x;
+    la_vel.linear.y = v_meas_base.y;
+  }
+  double lookahead_dist = getLookAheadDistance(la_vel);
 
   LookaheadParams lookahead_params;
   lookahead_params.lookahead_dist = lookahead_dist;
@@ -416,6 +528,8 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   carrot_pose.pose.position.z = 0.0;
   carrot_pub_->publish(createCarrotMsg(carrot_pose));
 
+  const double remaining_goal_dist =
+    cumulative_arc_lengths.empty() ? 0.0 : cumulative_arc_lengths.back();
   double lin_dist = hypot(carrot_pose.pose.position.x, carrot_pose.pose.position.y);
   double theta_dist = atan2(carrot_pose.pose.position.y, carrot_pose.pose.position.x);
   double angle_to_goal = tf2::getYaw(carrot_pose.pose.orientation);
@@ -426,6 +540,20 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
     if (fabs(angle_to_goal) > use_rotate_to_heading_treshold_) {
       lin_dist = 0.0;
       rotating_in_place = true;
+    }
+  }
+
+  if (!rotating_in_place && lin_dist < 0.05 && plan_points.size() >= 2) {
+    Point2D heading_pt = plan_points.back();
+    const size_t start_idx = std::min(carrot_res.segment_index, plan_points.size() - 1);
+    for (size_t i = start_idx; i < plan_points.size(); ++i) {
+      if (hypot(plan_points[i].x, plan_points[i].y) >= 0.05) {
+        heading_pt = plan_points[i];
+        break;
+      }
+    }
+    if (hypot(heading_pt.x, heading_pt.y) > 1e-4) {
+      theta_dist = atan2(heading_pt.y, heading_pt.x);
     }
   }
 
@@ -440,22 +568,39 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   }
 
   auto lin_vel = std::max(0.0, move_pid_->calculate(lin_dist, 0));
+  if (
+    !rotating_in_place && remaining_goal_dist > 0.25 &&
+    (carrot_res.clamped_by_chord || carrot_res.clamped_by_los || lin_dist < 0.20))
+  {
+    lin_vel = std::max(lin_vel, min_curvature_linear_velocity_);
+  }
   auto angular_vel = enable_rotation_ ? heading_pid_->calculate(angle_to_goal, 0) : 0.0;
 
   applyCurvatureLimitation(
-    plan_points, cumulative_arc_lengths, carrot_res.arc_length, transformed_plan.header, lin_vel);
+    plan_points, cumulative_arc_lengths, carrot_res.arc_length, transformed_plan.header,
+    current_speed, transformed_plan_reaches_goal_, lin_vel);
 
-  applyApproachVelocityScaling(transformed_plan, lin_vel);
+  if (!cumulative_arc_lengths.empty() && cumulative_arc_lengths.back() < approach_velocity_scaling_dist_) {
+    const double distance_to_last_pose = std::hypot(plan_points.back().x, plan_points.back().y);
+    const double velocity_scaling =
+      (approach_velocity_scaling_dist_ > 1e-6)
+        ? (distance_to_last_pose / approach_velocity_scaling_dist_)
+        : 1.0;
+    const double unbounded_vel = lin_vel * velocity_scaling;
+    const double approach_vel =
+      (unbounded_vel < min_approach_linear_velocity_) ? min_approach_linear_velocity_ : unbounded_vel;
+    lin_vel = std::min(lin_vel, approach_vel);
+  }
 
   // Check actual robot->carrot motion segment and forward path prefix against inscribed obstacles
-  const bool in_open_field = !tunnel_assist_ || !tunnel_assist_->isTunnelActive();
   double vx = lin_vel * cos(theta_dist);
   double vy = lin_vel * sin(theta_dist);
   bool using_detour = false;
 
-  if (isMotionCollisionDetected(plan_points, carrot_res.point, cost_query)) {
+  if (enable_collision_check_ && isMotionCollisionDetected(unshifted_plan_points, carrot_res.point, cost_query)) {
     if (
-      in_open_field && !rotating_in_place && enable_open_field_detour_ && lin_vel > 1e-4 &&
+      in_open_field && !rotating_in_place && enable_open_field_detour_ &&
+      (lin_vel > 1e-4 || remaining_goal_dist > 0.25) &&
       cost_query && detour_active_sec_ < detour_max_duration_sec_)
     {
       OpenFieldDetourParams dp;
@@ -465,8 +610,10 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
       dp.inscribed_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
       dp.max_detour_speed = detour_max_speed_;
       dp.max_evade_speed = detour_evade_speed_;
+      const double detour_desired_speed =
+        std::max(lin_vel, std::min(detour_evade_speed_, 0.45));
       const OpenFieldDetourResult detour = selectOpenFieldDetourVelocity(
-        theta_dist, lin_vel, prev_detour_side_sign_, cost_query, dp);
+        theta_dist, detour_desired_speed, prev_detour_side_sign_, cost_query, dp);
       if (detour.found) {
         detour_active_sec_ += control_duration_;
         if (detour.side_sign != 0) {
@@ -509,8 +656,6 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   // Open-field soft costmap repulsion: gently glide away from dynamic obstacles / inflated walls
   // (strictly disabled during tunnel approach/crossing, tapered smoothly to 0 near the final goal
   // to avoid GNRON lockups, and guarded against pushing into collision).
-  const double remaining_goal_dist =
-    cumulative_arc_lengths.empty() ? 0.0 : cumulative_arc_lengths.back();
   const double goal_repel_scale =
     computeGoalProximityRepulsionScale(remaining_goal_dist, 0.90, 0.25);
   const double base_speed = hypot(vx, vy);
@@ -550,6 +695,24 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
       vx *= scale;
       vy *= scale;
     }
+  }
+
+  // Active reverse counter-braking: runs AFTER speed_cap so low end-of-path target speeds
+  // never clip negative braking authority on finish-line stops or downhill ramps.
+  if (
+    !using_detour && !rotating_in_place && in_open_field &&
+    enable_active_reverse_braking_ && have_v_meas)
+  {
+    ActiveReverseBrakeParams bp;
+    bp.enabled = true;
+    bp.kp = active_reverse_brake_kp_;
+    bp.overspeed_deadband = active_reverse_brake_deadband_;
+    bp.min_meas_speed = active_reverse_brake_min_speed_;
+    bp.max_reverse_vel = active_reverse_brake_max_vel_;
+    bp.max_total_vel = v_linear_max_;
+    const Point2D braked = applyActiveReverseBraking(Point2D{vx, vy}, v_meas_base, bp);
+    vx = braked.x;
+    vy = braked.y;
   }
 
   geometry_msgs::msg::TwistStamped cmd_vel;
@@ -622,6 +785,7 @@ nav_msgs::msg::Path OmniPidPursuitController::transformGlobalPlan(
   auto transformation_end = std::find_if(
     transformation_begin, global_plan_.poses.end(),
     [&](const auto & pose) { return euclidean_distance(pose, robot_pose) > max_costmap_extent; });
+  transformed_plan_reaches_goal_ = (transformation_end == global_plan_.poses.end());
 
   // Look up global_plan -> robot base transform ONCE instead of repeating up to ~60 TF lookups
   // per control tick (eliminates redundant lookups, discarded errors, and multi-second stalls).
@@ -889,9 +1053,103 @@ void OmniPidPursuitController::applyApproachVelocityScaling(
   linear_vel = std::min(linear_vel, approach_vel);
 }
 
+bool OmniPidPursuitController::getMeasuredBaseVelocity(
+  const geometry_msgs::msg::PoseStamped & robot_pose_in_costmap, Point2D & v_meas_base,
+  bool * used_mcu_twist)
+{
+  if (used_mcu_twist) {
+    *used_mcu_twist = false;
+  }
+  const rclcpp::Time stamp(
+    robot_pose_in_costmap.header.stamp, clock_->get_clock_type());
+  const double px = robot_pose_in_costmap.pose.position.x;
+  const double py = robot_pose_in_costmap.pose.position.y;
+  if (has_prev_pose_vel_) {
+    const double dt = (stamp - prev_pose_stamp_).seconds();
+    if (dt > 0.005 && dt < 0.25) {
+      const double vx_w = (px - prev_pose_x_) / dt;
+      const double vy_w = (py - prev_pose_y_) / dt;
+      constexpr double kAlpha = 0.55;
+      if (has_pose_vel_) {
+        pose_vx_world_ = pose_vx_world_ * (1.0 - kAlpha) + vx_w * kAlpha;
+        pose_vy_world_ = pose_vy_world_ * (1.0 - kAlpha) + vy_w * kAlpha;
+      } else {
+        pose_vx_world_ = vx_w;
+        pose_vy_world_ = vy_w;
+        has_pose_vel_ = true;
+      }
+      prev_pose_x_ = px;
+      prev_pose_y_ = py;
+      prev_pose_stamp_ = stamp;
+    } else if (dt >= 0.25 || dt < -0.5) {
+      has_pose_vel_ = false;
+      pose_vx_world_ = 0.0;
+      pose_vy_world_ = 0.0;
+      prev_pose_x_ = px;
+      prev_pose_y_ = py;
+      prev_pose_stamp_ = stamp;
+    }
+  } else {
+    has_prev_pose_vel_ = true;
+    prev_pose_x_ = px;
+    prev_pose_y_ = py;
+    prev_pose_stamp_ = stamp;
+  }
+
+  // Primary: 100 Hz low-lag MCU wheel twist rotated into controller base frame
+  {
+    bool fresh = false;
+    double cvx = 0.0;
+    double cvy = 0.0;
+    std::string frame_id;
+    {
+      std::lock_guard<std::mutex> lock(chassis_twist_mtx_);
+      if (has_chassis_twist_) {
+        const double age = std::abs((clock_->now() - last_chassis_twist_recv_).seconds());
+        if (age <= chassis_twist_timeout_sec_) {
+          fresh = true;
+          cvx = chassis_vx_;
+          cvy = chassis_vy_;
+          frame_id = chassis_twist_frame_;
+        }
+      }
+    }
+    if (fresh) {
+      try {
+        const auto tf_msg = tf_->lookupTransform(
+          costmap_ros_->getBaseFrameID(), frame_id, tf2::TimePointZero);
+        const double yaw = tf2::getYaw(tf_msg.transform.rotation);
+        const double c = std::cos(yaw);
+        const double s = std::sin(yaw);
+        v_meas_base = Point2D{c * cvx - s * cvy, s * cvx + c * cvy};
+        if (used_mcu_twist) {
+          *used_mcu_twist = true;
+        }
+        return true;
+      } catch (const tf2::TransformException &) {
+        // Fall through to pose finite-difference velocity
+      }
+    }
+  }
+
+  // Fallback: rotate world-frame pose finite-diff velocity into base frame
+  if (has_pose_vel_) {
+    const double ryaw = tf2::getYaw(robot_pose_in_costmap.pose.orientation);
+    const double c = std::cos(ryaw);
+    const double s = std::sin(ryaw);
+    v_meas_base = Point2D{
+      c * pose_vx_world_ + s * pose_vy_world_,
+      -s * pose_vx_world_ + c * pose_vy_world_};
+    return true;
+  }
+
+  return false;
+}
+
 void OmniPidPursuitController::applyCurvatureLimitation(
   const std::vector<Point2D> & path_points, const std::vector<double> & cumulative_arc_lengths,
-  double carrot_arc_length, const std_msgs::msg::Header & header, double & linear_vel)
+  double carrot_arc_length, const std_msgs::msg::Header & header, double current_speed,
+  bool reaches_goal, double & linear_vel)
 {
   const auto curv_res = computeArcLengthCurvature(
     path_points, cumulative_arc_lengths, carrot_arc_length, curvature_backward_dist_,
@@ -915,7 +1173,11 @@ void OmniPidPursuitController::applyCurvatureLimitation(
   // v[i] = min(v[i], sqrt(v[i+1]^2 + 2*a_decel*ds))). This preserves full cruise speed on mild
   // bends while smoothly braking BEFORE sharp 90-deg turns instead of double-clamping.
   if (enable_lookahead_velocity_profile_) {
-    if (linear_vel > min_curvature_linear_velocity_) {
+    const bool enforce_goal_stop = enable_goal_braking_profile_ && reaches_goal;
+    const double profile_floor =
+      enforce_goal_stop ? std::min(min_curvature_linear_velocity_, min_approach_linear_velocity_)
+                        : min_curvature_linear_velocity_;
+    if (linear_vel > profile_floor) {
       LookaheadVelocityProfileParams vp;
       vp.max_vel = v_linear_max_;
       vp.min_vel = min_curvature_linear_velocity_;
@@ -925,6 +1187,13 @@ void OmniPidPursuitController::applyCurvatureLimitation(
       vp.horizon_m = profile_horizon_m_;
       vp.backward_dist = curvature_backward_dist_;
       vp.forward_dist = curvature_forward_dist_;
+      vp.brake_lead_dist_m = profile_brake_lead_dist_m_;
+      vp.brake_lead_time_sec = profile_brake_lead_time_sec_;
+      vp.current_speed = current_speed;
+      vp.enforce_end_stop = enforce_goal_stop;
+      vp.goal_max_decel = profile_goal_max_decel_;
+      vp.end_vel = min_approach_linear_velocity_;
+      vp.goal_stop_margin_m = profile_goal_stop_margin_m_;
       const double profile_cap =
         computeLookaheadVelocityLimit(path_points, cumulative_arc_lengths, vp);
       linear_vel = std::min(linear_vel, profile_cap);
@@ -1189,6 +1458,28 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         profile_max_decel_ = parameter.as_double();
       } else if (name == plugin_name_ + ".profile_horizon_m") {
         profile_horizon_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_brake_lead_dist_m") {
+        profile_brake_lead_dist_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_brake_lead_time_sec") {
+        profile_brake_lead_time_sec_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".pose_lead_time_sec") {
+        pose_lead_time_sec_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".max_pose_lead_dist_m") {
+        max_pose_lead_dist_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_goal_max_decel") {
+        profile_goal_max_decel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".profile_goal_stop_margin_m") {
+        profile_goal_stop_margin_m_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".active_reverse_brake_kp") {
+        active_reverse_brake_kp_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".active_reverse_brake_deadband") {
+        active_reverse_brake_deadband_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".active_reverse_brake_min_speed") {
+        active_reverse_brake_min_speed_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".active_reverse_brake_max_vel") {
+        active_reverse_brake_max_vel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".chassis_twist_timeout_sec") {
+        chassis_twist_timeout_sec_ = parameter.as_double();
       } else if (name == plugin_name_ + ".repulsion_sample_radius_m") {
         repulsion_sample_radius_m_ = parameter.as_double();
       } else if (name == plugin_name_ + ".repulsion_gain") {
@@ -1213,8 +1504,16 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
         use_costmap_los_clamp_ = parameter.as_bool();
       } else if (name == plugin_name_ + ".enable_lookahead_velocity_profile") {
         enable_lookahead_velocity_profile_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_goal_braking_profile") {
+        enable_goal_braking_profile_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_active_reverse_braking") {
+        enable_active_reverse_braking_ = parameter.as_bool();
       } else if (name == plugin_name_ + ".enable_soft_costmap_repulsion") {
         enable_soft_costmap_repulsion_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_collision_check") {
+        enable_collision_check_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".enable_open_field_detour") {
+        enable_open_field_detour_ = parameter.as_bool();
       }
     }
   }

@@ -897,6 +897,20 @@ void ClearanceGrid::classify(
     const double rx_dy = cy - robot_y_;
     const double dis_robot_2a_sq = rx_dx * rx_dx + rx_dy * rx_dy;
 
+    if (pose_initialized_ && params_.ceiling_ignore_rel_z > 0.0) {
+      const double ceil_floor_ref =
+        col->has_ground_memory ? std::max(base_z_, col->last_ground_z) : base_z_;
+      const bool same_elev_mem_ceil =
+        col->has_ground_memory &&
+        std::abs(col->surface_z - col->last_ground_z) <= params_.max_step_height;
+      if (!same_elev_mem_ceil &&
+          (col->cluster0_min_z - ceil_floor_ref) >= params_.ceiling_ignore_rel_z)
+      {
+        col->classification = CellClass::UNKNOWN;
+        continue;
+      }
+    }
+
     // Already-confirmed LOW_CLEARANCE beam with thin hits hovering above its own remembered lower
     // floor (e.g. viewed downhill from an elevated highland): route straight to Pass 2B so it
     // preserves LOW_CLEARANCE instead of falling through Pass 2A as flat ground.
@@ -1317,6 +1331,32 @@ void ClearanceGrid::classify(
           col->classification = (clearance < h_req_high)
             ? CellClass::LOW_CLEARANCE : CellClass::FREE;
           return true;
+        }
+      }
+
+      if (pose_initialized_ && params_.ceiling_ignore_rel_z > 0.0) {
+        const double ceil_floor_ref =
+          col->has_ground_memory ? std::max(base_z_, col->last_ground_z) : base_z_;
+        if ((col->cluster0_min_z - ceil_floor_ref) >= params_.ceiling_ignore_rel_z) {
+          bool grounded_on_high_terrain = false;
+          for (int dy = -2; dy <= 2 && !grounded_on_high_terrain; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+              if (dx == 0 && dy == 0) {
+                continue;
+              }
+              const Column * nb = findColumn(col->world_ix + dx, col->world_iy + dy);
+              if (nb && nb->is_traversable_ground &&
+                  (col->cluster0_min_z - nb->surface_z) < h_req_low_eff)
+              {
+                grounded_on_high_terrain = true;
+                break;
+              }
+            }
+          }
+          if (!grounded_on_high_terrain) {
+            col->classification = CellClass::UNKNOWN;
+            return true;
+          }
         }
       }
 
@@ -1965,8 +2005,8 @@ void ClearanceGrid::classify(
     if (col->classification == CellClass::HARD_OBSTACLE) {
       continue;
     }
-    if (!col->has_ground) {
-      // Latched blind-spot LOW_CLEARANCE column
+    if (!col->has_ground || !col->is_traversable_ground) {
+      // Latched blind-spot LOW_CLEARANCE column or ignored high-ceiling column (UNKNOWN)
       continue;
     }
 

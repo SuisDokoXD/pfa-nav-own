@@ -197,12 +197,40 @@ def load_pcd_xyz(pcd_path: Path, pose6=None) -> np.ndarray:
     return xyz
 
 
+def _world_to_grid(
+    xyz: np.ndarray,
+    h: int,
+    w: int,
+    origin_x: float,
+    origin_y: float,
+    res: float,
+    origin_yaw: float = 0.0,
+):
+    """Project 3D world XYZ points into 2D map image indices (ix, iy, in_bounds)."""
+    dx = xyz[:, 0] - np.float32(origin_x)
+    dy = xyz[:, 1] - np.float32(origin_y)
+    if abs(float(origin_yaw)) > 1e-9:
+        c = np.float32(np.cos(-float(origin_yaw)))
+        s = np.float32(np.sin(-float(origin_yaw)))
+        lx = dx * c - dy * s
+        ly = dx * s + dy * c
+    else:
+        lx = dx
+        ly = dy
+    ix = np.floor(lx / np.float32(res)).astype(np.int32)
+    gy = np.floor(ly / np.float32(res)).astype(np.int32)
+    iy = (h - 1) - gy
+    in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    return ix, iy, in_bounds
+
+
 def estimate_pcd_floor_z(
     xyz: np.ndarray,
     base_arr=None,
     origin_x: float = 0.0,
     origin_y: float = 0.0,
     res: float = 0.05,
+    origin_yaw: float = 0.0,
 ) -> float:
     """Estimate ground plane Z from a 2 cm histogram lowest prominent peak.
 
@@ -213,10 +241,9 @@ def estimate_pcd_floor_z(
         return 0.0
     if base_arr is not None and res > 1e-9 and base_arr.ndim == 2:
         h, w = base_arr.shape
-        ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
-        gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
-        iy = (h - 1) - gy
-        in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+        ix, iy, in_bounds = _world_to_grid(
+            xyz, h, w, origin_x, origin_y, res, origin_yaw=origin_yaw
+        )
         if np.any(in_bounds):
             ix_b = ix[in_bounds]
             iy_b = iy[in_bounds]
@@ -246,6 +273,109 @@ def estimate_pcd_floor_z(
         if hist[peak_idx] >= 20:
             return float(0.5 * (edges[peak_idx] + edges[peak_idx + 1]))
     return float(np.percentile(zs, 5))
+
+
+def estimate_local_floor_z_grid(
+    xyz_in: np.ndarray,
+    base_arr: np.ndarray,
+    ix: np.ndarray,
+    iy: np.ndarray,
+    res: float,
+    global_floor_z: float,
+    step_1cell_m: float = 0.085,
+    step_2cell_m: float = 0.11,
+    inpaint_radius_m: float = 1.2,
+):
+    """Estimate a continuous local ground height grid ``z_floor(y, x)``.
+
+    Starts from ``base_arr >= 230`` cells near ``global_floor_z`` and grows strictly
+    across smoothly connected floor/ramp/highland cells via BFS so walls and suspended
+    tunnel beams are never climbed. Unobserved interior holes (e.g. under tunnel beams)
+    are smoothly inpainted from surrounding reached ground cells.
+    """
+    h, w = base_arr.shape
+    cell_min_z = np.full((h, w), np.inf, dtype=np.float32)
+    zs = xyz_in[:, 2]
+    keep = (zs >= np.float32(global_floor_z - 0.60)) & (zs <= np.float32(global_floor_z + 2.00))
+    if np.any(keep):
+        np.minimum.at(cell_min_z, (iy[keep], ix[keep]), zs[keep])
+    has_pt = np.isfinite(cell_min_z)
+
+    seed_mask = has_pt & (base_arr >= 230) & (np.abs(cell_min_z - np.float32(global_floor_z)) <= 0.12)
+    if int(np.count_nonzero(seed_mask)) < 20:
+        seed_mask = has_pt & (np.abs(cell_min_z - np.float32(global_floor_z)) <= 0.12)
+
+    ground_z = np.full((h, w), np.nan, dtype=np.float32)
+    ground_known = np.zeros((h, w), dtype=bool)
+    q = deque()
+    for sy, sx in zip(*np.where(seed_mask)):
+        sy_i, sx_i = int(sy), int(sx)
+        ground_known[sy_i, sx_i] = True
+        ground_z[sy_i, sx_i] = cell_min_z[sy_i, sx_i]
+        q.append((sy_i, sx_i))
+
+    # 8-connected step-by-step growth along continuous ground/ramps, with safe 2-cell bridging
+    # across sparse LiDAR floor rings (never leaping across vertical walls or beam steps).
+    n1 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    n2 = [
+        (dy, dx)
+        for dy in range(-2, 3)
+        for dx in range(-2, 3)
+        if max(abs(dy), abs(dx)) == 2
+    ]
+    step1 = float(step_1cell_m)
+    step2 = float(step_2cell_m)
+    while q:
+        cy, cx = q.popleft()
+        gz = float(ground_z[cy, cx])
+        for dy, dx in n1:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and not ground_known[ny, nx] and has_pt[ny, nx]:
+                nz = float(cell_min_z[ny, nx])
+                if abs(nz - gz) <= step1:
+                    ground_known[ny, nx] = True
+                    ground_z[ny, nx] = nz
+                    q.append((ny, nx))
+        for dy, dx in n2:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and not ground_known[ny, nx] and has_pt[ny, nx]:
+                my = cy + (1 if dy > 0 else (-1 if dy < 0 else 0))
+                mx = cx + (1 if dx > 0 else (-1 if dx < 0 else 0))
+                if has_pt[my, mx] and abs(float(cell_min_z[my, mx]) - gz) > step2:
+                    continue
+                nz = float(cell_min_z[ny, nx])
+                if abs(nz - gz) <= step2:
+                    ground_known[ny, nx] = True
+                    ground_z[ny, nx] = nz
+                    q.append((ny, nx))
+
+    ground_reached = ground_known.copy()
+    filled_z = np.where(ground_known, ground_z, np.float32(0.0))
+    max_iters = max(12, int(np.ceil(float(inpaint_radius_m) / max(res, 1e-6))))
+    for _ in range(max_iters):
+        missing = ~ground_reached
+        if not np.any(missing):
+            break
+        val_pad = np.pad(filled_z, 1, mode="constant", constant_values=0.0)
+        cnt_pad = np.pad(ground_reached.astype(np.float32), 1, mode="constant", constant_values=0.0)
+        val_sum = (
+            val_pad[:-2, :-2] + val_pad[:-2, 1:-1] + val_pad[:-2, 2:]
+            + val_pad[1:-1, :-2] + val_pad[1:-1, 2:]
+            + val_pad[2:, :-2] + val_pad[2:, 1:-1] + val_pad[2:, 2:]
+        )
+        cnt_sum = (
+            cnt_pad[:-2, :-2] + cnt_pad[:-2, 1:-1] + cnt_pad[:-2, 2:]
+            + cnt_pad[1:-1, :-2] + cnt_pad[1:-1, 2:]
+            + cnt_pad[2:, :-2] + cnt_pad[2:, 1:-1] + cnt_pad[2:, 2:]
+        )
+        upd = missing & (cnt_sum > 0.0)
+        if not np.any(upd):
+            break
+        filled_z[upd] = val_sum[upd] / cnt_sum[upd]
+        ground_reached[upd] = True
+
+    local_floor_z = np.where(ground_reached, filled_z, np.float32(global_floor_z)).astype(np.float32)
+    return local_floor_z, ground_known, ground_reached
 
 
 def _binary_dilate(mask: np.ndarray, iters: int = 1) -> np.ndarray:
@@ -301,6 +431,77 @@ def _connected_components_8(mask: np.ndarray):
     return comps
 
 
+def _split_non_convex_component(ys: np.ndarray, xs: np.ndarray, h: int, w: int):
+    """Attempt to split L-shaped or neck-joined components into simpler sub-components."""
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    lh, lw = y1 - y0 + 1, x1 - x0 + 1
+    if lh < 4 or lw < 4:
+        return []
+    sub = np.zeros((lh, lw), dtype=bool)
+    sub[ys - y0, xs - x0] = True
+
+    # Method A: erode to break narrow necks, then assign all original cells to nearest core seed.
+    for erode_iters in (1, 2):
+        core = _binary_erode(sub, erode_iters)
+        core_comps = _connected_components_8(core)
+        core_comps = [c for c in core_comps if c[0].size >= 4]
+        if len(core_comps) >= 2:
+            labels = np.full((lh, lw), -1, dtype=np.int32)
+            q = deque()
+            for cid, (cys, cxs) in enumerate(core_comps):
+                labels[cys, cxs] = cid
+                for cy_i, cx_i in zip(cys, cxs):
+                    q.append((int(cy_i), int(cx_i), cid))
+            while q:
+                cy_i, cx_i, cid = q.popleft()
+                for ny in range(max(0, cy_i - 1), min(lh, cy_i + 2)):
+                    for nx in range(max(0, cx_i - 1), min(lw, cx_i + 2)):
+                        if sub[ny, nx] and labels[ny, nx] < 0:
+                            labels[ny, nx] = cid
+                            q.append((ny, nx, cid))
+            out = []
+            for cid in range(len(core_comps)):
+                pys, pxs = np.where(labels == cid)
+                if pys.size >= 4:
+                    out.append((pys.astype(np.int32) + y0, pxs.astype(np.int32) + x0))
+            if len(out) >= 2:
+                return [out]
+
+    # Method B: L-shape cut — return candidate decompositions from both the sharpest
+    # row-width and col-height step transitions so callers can test each orientation cleanly.
+    row_prof = sub.sum(axis=1).astype(np.float64)
+    col_prof = sub.sum(axis=0).astype(np.float64)
+    candidate_cuts = []
+    if lh >= 6 and row_prof.max() > 0:
+        r_diff = np.abs(np.diff(row_prof))
+        idx = int(np.argmax(r_diff))
+        rel = float(r_diff[idx]) / float(row_prof.max())
+        if 1 <= idx <= lh - 3 and rel >= 0.35:
+            candidate_cuts.append(("row", idx + 1))
+    if lw >= 6 and col_prof.max() > 0:
+        c_diff = np.abs(np.diff(col_prof))
+        idx = int(np.argmax(c_diff))
+        rel = float(c_diff[idx]) / float(col_prof.max())
+        if 1 <= idx <= lw - 3 and rel >= 0.35:
+            candidate_cuts.append(("col", idx + 1))
+
+    decompositions = []
+    for kind, cut_idx in candidate_cuts:
+        parts = []
+        if kind == "row":
+            slices = ((sub[:cut_idx, :], 0, 0), (sub[cut_idx:, :], cut_idx, 0))
+        else:
+            slices = ((sub[:, :cut_idx], 0, 0), (sub[:, cut_idx:], 0, cut_idx))
+        for mask_part, off_y, off_x in slices:
+            for cys, cxs in _connected_components_8(mask_part):
+                if cys.size >= 4:
+                    parts.append((cys + y0 + off_y, cxs + x0 + off_x))
+        if len(parts) >= 2:
+            decompositions.append(parts)
+    return decompositions
+
+
 def auto_generate_tunnel_mask(
     xyz: np.ndarray,
     base_arr: np.ndarray,
@@ -308,24 +509,28 @@ def auto_generate_tunnel_mask(
     origin_y: float,
     res: float,
     floor_z=None,
+    origin_yaw: float = 0.0,
     z_wall_min: float = 0.08,
     z_wall_max: float = 0.19,
-    z_beam_max: float = 0.44,
+    z_beam_max: float = 0.38,
     min_area_m2: float = 0.08,
     max_area_m2: float = 3.50,
     min_bilateral_ratio: float = 0.68,
     min_beam_dense_ratio: float = 0.42,
     min_mean_beam_pts: float = 1.45,
     min_minor_span_m: float = 0.25,
+    min_corridor_width_m: float = 0.45,
+    max_corridor_width_m: float = 1.35,
     min_portal_free_ratio: float = 0.65,
     min_interior_free_ratio: float = 0.70,
     dilate_cells: int = 0,
 ):
     """Automatically detect hollow low-beam tunnels from 3D PCD + 2D occupancy map.
 
-    Returns ``(mask_bool, stats_dict)`` where ``mask_bool`` is (H, W) bool aligned with
-    ``base_arr``. Only keeps 2D-free hollow passages with dense overhead low-beam points,
-    bilateral flanking walls, and open 2D-free portals on both ends.
+    Uses a continuous local ground height surface ``z_floor(y, x)`` (so walled ramps
+    are not mistaken for tunnels, while elevated/tilted tunnels remain detectable),
+    enforces vertical hollow clearance and bilateral corridor width bounds, and
+    splits L-shaped / neck-joined candidate components before PCA scoring.
     """
     h, w = base_arr.shape
     out_mask = np.zeros((h, w), dtype=bool)
@@ -340,15 +545,19 @@ def auto_generate_tunnel_mask(
 
     if floor_z is None:
         floor_z = estimate_pcd_floor_z(
-            xyz, base_arr=base_arr, origin_x=origin_x, origin_y=origin_y, res=res
+            xyz,
+            base_arr=base_arr,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            res=res,
+            origin_yaw=origin_yaw,
         )
     else:
         floor_z = float(floor_z)
 
-    ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
-    gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
-    iy = (h - 1) - gy
-    in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    ix, iy, in_bounds = _world_to_grid(
+        xyz, h, w, origin_x, origin_y, res, origin_yaw=origin_yaw
+    )
     if not np.any(in_bounds):
         return out_mask, {
             "floor_z": floor_z,
@@ -360,33 +569,51 @@ def auto_generate_tunnel_mask(
 
     ix = ix[in_bounds]
     iy = iy[in_bounds]
-    z_rel = xyz[in_bounds, 2] - np.float32(floor_z)
+    xyz_in = xyz[in_bounds]
+    local_floor_z, _ground_known, ground_reached = estimate_local_floor_z_grid(
+        xyz_in, base_arr, ix, iy, res, floor_z
+    )
+    z_rel = xyz_in[:, 2] - local_floor_z[iy, ix]
 
     floor_counts = np.zeros((h, w), dtype=np.int32)
     wall_counts = np.zeros((h, w), dtype=np.int32)
     beam_counts = np.zeros((h, w), dtype=np.int32)
+    floor_max_z_rel = np.full((h, w), -np.inf, dtype=np.float32)
+    beam_min_z_rel = np.full((h, w), np.inf, dtype=np.float32)
+
     is_floor = (z_rel >= np.float32(-0.08)) & (z_rel < np.float32(z_wall_min))
     is_wall = (z_rel >= np.float32(z_wall_min)) & (z_rel <= np.float32(z_wall_max))
     is_beam = (z_rel > np.float32(z_wall_max)) & (z_rel <= np.float32(z_beam_max))
     if np.any(is_floor):
         np.add.at(floor_counts, (iy[is_floor], ix[is_floor]), 1)
+        np.maximum.at(floor_max_z_rel, (iy[is_floor], ix[is_floor]), z_rel[is_floor])
     if np.any(is_wall):
         np.add.at(wall_counts, (iy[is_wall], ix[is_wall]), 1)
     if np.any(is_beam):
         np.add.at(beam_counts, (iy[is_beam], ix[is_beam]), 1)
+        np.minimum.at(beam_min_z_rel, (iy[is_beam], ix[is_beam]), z_rel[is_beam])
+
+    floor_top_rel = np.where(np.isfinite(floor_max_z_rel), floor_max_z_rel, np.float32(0.0))
+    hollow_gap_ok = (
+        (beam_counts >= 1)
+        & (wall_counts < 2)
+        & ((beam_min_z_rel - floor_top_rel) >= np.float32(z_wall_max))
+    )
 
     portal_free = (base_arr >= 230) & (wall_counts < 2)
     # Allow Match-1 maps where treat_low_clearance_as_obstacle=true marked hollow tunnels as
-    # occupied (0) or unknown (205), as long as no 3D lower-band wall exists and either 2D is
-    # free or nearby 3D floor points (<= 1 cell) confirm a passable floor beneath the beam.
+    # occupied (0) or unknown (205), as long as no 3D lower-band wall exists and either reached
+    # 2D free ground or nearby 3D floor points (<= 1 cell) confirm a passable floor beneath.
     has_floor = floor_counts >= 1
     non_wall_hollow = (wall_counts < 2) & (
-        (base_arr >= 230) | has_floor | (_binary_dilate(has_floor, 1) & (beam_counts >= 1))
+        ((base_arr >= 230) & ground_reached)
+        | has_floor
+        | (_binary_dilate(has_floor, 1) & (beam_counts >= 1))
     )
     wall_mask = (wall_counts >= 2) | ((base_arr < 100) & (beam_counts == 0))
 
     # Close 1-cell beam dropout gaps strictly within hollow non-wall cells.
-    beam_free = non_wall_hollow & (beam_counts >= 1)
+    beam_free = non_wall_hollow & hollow_gap_ok
     cand = _binary_erode(_binary_dilate(beam_free, 1), 1) & non_wall_hollow
 
     comps = _connected_components_8(cand)
@@ -399,17 +626,19 @@ def auto_generate_tunnel_mask(
 
     kept_tunnels = []
     candidates_checked = 0
-    for ys, xs in sorted(comps, key=lambda c: -int(c[0].size)):
+
+    def _eval_component(ys: np.ndarray, xs: np.ndarray):
+        nonlocal candidates_checked
         n = int(ys.size)
         area_m2 = float(n * res * res)
         if area_m2 < min_area_m2 or area_m2 > max_area_m2:
-            continue
+            return None, None
         candidates_checked += 1
 
         bs2 = float(np.mean(beam_counts[ys, xs] >= 2))
         mb = float(np.mean(beam_counts[ys, xs]))
         if bs2 < min_beam_dense_ratio or mb < min_mean_beam_pts:
-            continue
+            return None, None
 
         pts = np.column_stack([xs * res, (h - 1 - ys) * res]).astype(np.float64)
         ctr = pts.mean(axis=0)
@@ -423,23 +652,30 @@ def auto_generate_tunnel_mask(
         maj_span = float(pu.max() - pu.min() + res)
         min_span = float(pv.max() - pv.min() + res)
         if min_span < min_minor_span_m:
-            continue
+            return None, (area_m2, maj_span, min_span)
 
         best_score = -1.0
         best_bilat = 0.0
         best_portal = 0.0
         best_int_free = 0.0
+        best_width = 0.0
         if wall_pts.shape[0] > 0:
             wd = wall_pts - ctr
             for axis_vec, perp_vec, p_ax, p_perp in (
                 (u_vec, v_vec, pu, pv),
                 (v_vec, u_vec, pv, pu),
             ):
-                w_ax = wd @ axis_vec
-                w_perp = wd @ perp_vec
                 ax_lo, ax_hi = float(p_ax.min()), float(p_ax.max())
                 perp_lo, perp_hi = float(p_perp.min()), float(p_perp.max())
+                corridor_width_m = (ax_hi - ax_lo) + res
+                if (
+                    corridor_width_m < min_corridor_width_m
+                    or corridor_width_m > max_corridor_width_m
+                ):
+                    continue
 
+                w_ax = wd @ axis_vec
+                w_perp = wd @ perp_vec
                 n_s = max(3, int(np.ceil((perp_hi - perp_lo + res) / 0.10)))
                 edges_p = np.linspace(perp_lo - 0.5 * res, perp_hi + 0.5 * res, n_s + 1)
                 both = 0
@@ -494,6 +730,7 @@ def auto_generate_tunnel_mask(
                     best_bilat = bilat
                     best_portal = portal
                     best_int_free = int_free
+                    best_width = corridor_width_m
 
         if (
             best_bilat >= min_bilateral_ratio
@@ -504,8 +741,7 @@ def auto_generate_tunnel_mask(
             comp_mask[ys, xs] = True
             if dilate_cells > 0:
                 comp_mask = _binary_dilate(comp_mask, dilate_cells) & non_wall_hollow
-            out_mask |= comp_mask
-            kept_tunnels.append({
+            info = {
                 "cells": int(np.count_nonzero(comp_mask)),
                 "raw_cells": n,
                 "area_m2": round(area_m2, 3),
@@ -516,8 +752,46 @@ def auto_generate_tunnel_mask(
                 "mean_beam_pts": round(mb, 3),
                 "minor_span_m": round(min_span, 3),
                 "major_span_m": round(maj_span, 3),
+                "corridor_width_m": round(best_width, 3),
                 "bbox_yx": [int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())],
-            })
+            }
+            return (comp_mask, info), (area_m2, maj_span, min_span)
+        return None, (area_m2, maj_span, min_span)
+
+    work = deque((ys, xs, 0) for ys, xs in sorted(comps, key=lambda c: -int(c[0].size)))
+    while work:
+        ys, xs, depth = work.popleft()
+        accepted, geom = _eval_component(ys, xs)
+        if accepted is not None:
+            comp_mask, info = accepted
+            out_mask |= comp_mask
+            kept_tunnels.append(info)
+            continue
+        if depth >= 2:
+            continue
+        area_m2 = float(ys.size * res * res)
+        need_split = area_m2 > max_area_m2
+        if not need_split and geom is not None:
+            _, maj_span, min_span = geom
+            fill_ratio = area_m2 / max(1e-6, maj_span * min_span)
+            need_split = fill_ratio < 0.78
+        if need_split:
+            for decomp in _split_non_convex_component(ys, xs, h, w):
+                found_in_decomp = False
+                for pys, pxs in decomp:
+                    sub_acc, _ = _eval_component(pys, pxs)
+                    if sub_acc is not None:
+                        comp_mask, info = sub_acc
+                        out_mask |= comp_mask
+                        kept_tunnels.append(info)
+                        found_in_decomp = True
+                if found_in_decomp:
+                    break
+            else:
+                decomps = _split_non_convex_component(ys, xs, h, w)
+                if decomps:
+                    for pys, pxs in decomps[0]:
+                        work.append((pys, pxs, depth + 1))
 
     stats = {
         "floor_z": floor_z,
@@ -539,8 +813,10 @@ def build_pcd_projection_layers(
     z_floor: float,
     z_wall_min: float = 0.08,
     z_wall_max: float = 0.19,
-    z_beam_max: float = 0.44,
+    z_beam_max: float = 0.38,
     min_pts: int = 2,
+    base_arr=None,
+    origin_yaw: float = 0.0,
 ):
     """Project 3D XYZ points into (wall_mask, beam_mask) boolean (H, W) overlays."""
     wall_mask = np.zeros((h, w), dtype=bool)
@@ -548,16 +824,22 @@ def build_pcd_projection_layers(
     if xyz.size == 0 or res <= 1e-9:
         return wall_mask, beam_mask
 
-    ix = np.floor((xyz[:, 0] - origin_x) / res).astype(np.int32)
-    gy = np.floor((xyz[:, 1] - origin_y) / res).astype(np.int32)
-    iy = (h - 1) - gy
-    in_bounds = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    ix, iy, in_bounds = _world_to_grid(
+        xyz, h, w, origin_x, origin_y, res, origin_yaw=origin_yaw
+    )
     if not np.any(in_bounds):
         return wall_mask, beam_mask
 
     ix = ix[in_bounds]
     iy = iy[in_bounds]
-    z_rel = xyz[in_bounds, 2] - np.float32(z_floor)
+    xyz_in = xyz[in_bounds]
+    if base_arr is not None and base_arr.shape == (h, w):
+        local_floor_z, _, _ = estimate_local_floor_z_grid(
+            xyz_in, base_arr, ix, iy, res, float(z_floor)
+        )
+        z_rel = xyz_in[:, 2] - local_floor_z[iy, ix]
+    else:
+        z_rel = xyz_in[:, 2] - np.float32(z_floor)
 
     is_wall = (z_rel >= np.float32(z_wall_min)) & (z_rel <= np.float32(z_wall_max))
     if np.any(is_wall):
@@ -687,6 +969,7 @@ class TunnelMaskPainterApp:
         orig = self.base_meta.get("origin", [0.0, 0.0, 0.0])
         self.origin_x = float(orig[0])
         self.origin_y = float(orig[1])
+        self.origin_yaw = float(orig[2]) if len(orig) >= 3 else 0.0
 
         try:
             self.mask = load_existing_mask(self.mask_yaml_path, (self.h, self.w))
@@ -715,7 +998,7 @@ class TunnelMaskPainterApp:
         self.show_pcd = tk.BooleanVar(value=False)
         self.z_wall_min = tk.DoubleVar(value=0.08)
         self.z_wall_max = tk.DoubleVar(value=0.19)
-        self.z_beam_max = tk.DoubleVar(value=0.44)
+        self.z_beam_max = tk.DoubleVar(value=0.38)
 
         self._pan_start = None
         self._rect_start = None
@@ -738,7 +1021,12 @@ class TunnelMaskPainterApp:
             self.pcd_path = Path(pcd_path).resolve()
             self.pcd_xyz = xyz
             self.pcd_floor_z = estimate_pcd_floor_z(
-                xyz, base_arr=self.base_arr, origin_x=self.origin_x, origin_y=self.origin_y, res=self.res
+                xyz,
+                base_arr=self.base_arr,
+                origin_x=self.origin_x,
+                origin_y=self.origin_y,
+                res=self.res,
+                origin_yaw=self.origin_yaw,
             )
             self._recompute_pcd_layers(render=False)
             self.show_pcd.set(True)
@@ -778,6 +1066,8 @@ class TunnelMaskPainterApp:
                 z_wall_min=z_wmin,
                 z_wall_max=z_wmax,
                 z_beam_max=z_bmax,
+                base_arr=self.base_arr,
+                origin_yaw=self.origin_yaw,
             )
         if render:
             self._render()
@@ -1160,6 +1450,7 @@ class TunnelMaskPainterApp:
             self.origin_y,
             self.res,
             floor_z=self.pcd_floor_z,
+            origin_yaw=self.origin_yaw,
             z_wall_min=z_wmin,
             z_wall_max=z_wmax,
             z_beam_max=z_bmax,
@@ -1384,6 +1675,7 @@ def main():
         pcd_pose = parse_pose6_str(args.pcd_pose) if args.pcd_pose else default_pcd_pose(map_path)
         base_meta, base_img_path, base_arr = load_map_yaml(map_path)
         orig = base_meta.get("origin", [0.0, 0.0, 0.0])
+        origin_yaw = float(orig[2]) if len(orig) >= 3 else 0.0
         res = float(base_meta["resolution"])
         xyz = load_pcd_xyz(pcd_path, pose6=pcd_pose)
         auto_mask, stats = auto_generate_tunnel_mask(
@@ -1392,6 +1684,7 @@ def main():
             float(orig[0]),
             float(orig[1]),
             res,
+            origin_yaw=origin_yaw,
             dilate_cells=max(0, int(args.auto_dilate)),
         )
         final_mask = auto_mask

@@ -146,6 +146,9 @@ bool isSegmentSafeForLookahead(
   const uint8_t raw_origin_cost = origin_cost_opt.value_or(0);
   const uint8_t origin_cost = (raw_origin_cost == 255U) ? uint8_t{0} : raw_origin_cost;
 
+  bool left_inscribed = (origin_cost < inscribed_cost);
+  bool saw_strictly_lower = false;
+
   const int steps = std::max(1, static_cast<int>(std::ceil(length / step)));
   for (int i = 1; i <= steps; ++i) {
     const double t = static_cast<double>(i) / static_cast<double>(steps);
@@ -155,20 +158,34 @@ bool isSegmentSafeForLookahead(
       continue;
     }
     const uint8_t c = *cost_opt;
-    // Allow escaping a brief 1-2 step border overlap if strictly moving to lower cost.
-    const bool escaping_origin =
-      (origin_cost >= inscribed_cost) && (t * length <= 2.0 * step) && (c < origin_cost);
-    if (c >= inscribed_cost && !escaping_origin) {
-      return false;
-    }
-    if (origin_cost < los_cost_threshold) {
-      if (c >= los_cost_threshold) {
+    if (c < inscribed_cost) {
+      left_inscribed = true;
+      saw_strictly_lower = true;
+      if (origin_cost < los_cost_threshold && c >= los_cost_threshold) {
         return false;
       }
-    } else if (c > origin_cost) {
-      // Already in an inflated cell: do not allow cutting into even higher cost.
-      return false;
+      if (origin_cost >= los_cost_threshold && c > origin_cost) {
+        return false;
+      }
+    } else {
+      // Allow escaping a brief <= 3*step inscribed plateau toward strictly free space,
+      // but never enter, re-enter, deepen into wall, or slide along 253/254.
+      if (origin_cost < inscribed_cost || left_inscribed) {
+        return false;
+      }
+      if (c > origin_cost) {
+        return false;
+      }
+      if (origin_cost > inscribed_cost && c >= origin_cost) {
+        return false;
+      }
+      if (t * length > 3.0 * step) {
+        return false;
+      }
     }
+  }
+  if (origin_cost >= inscribed_cost && !saw_strictly_lower) {
+    return false;
   }
   return true;
 }
@@ -190,6 +207,9 @@ bool isSegmentInCollision(
     return c.has_value() && *c != 255U && *c >= inscribed_cost && !robot_is_at_a;
   }
 
+  bool left_inscribed = (!robot_is_at_a || start_cost < inscribed_cost);
+  bool saw_strictly_lower = false;
+
   const int steps = std::max(1, static_cast<int>(std::ceil(length / step)));
   const int start_i = robot_is_at_a ? 1 : 0;
   for (int i = start_i; i <= steps; ++i) {
@@ -200,14 +220,28 @@ bool isSegmentInCollision(
       continue;
     }
     const uint8_t c = *cost_opt;
-    if (c >= inscribed_cost) {
-      const bool escaping =
-        robot_is_at_a && (start_cost >= inscribed_cost) && (t * length <= 2.0 * step) &&
-        (c < start_cost);
-      if (!escaping) {
-        return true;
-      }
+    if (c < inscribed_cost) {
+      left_inscribed = true;
+      saw_strictly_lower = true;
+      continue;
     }
+    // Allow escaping a brief <= 3*step inscribed plateau toward strictly lower cost (< inscribed),
+    // but never enter, re-enter, deepen into wall, or slide along 253/254.
+    if (!robot_is_at_a || start_cost < inscribed_cost || left_inscribed) {
+      return true;
+    }
+    if (c > start_cost) {
+      return true;
+    }
+    if (start_cost > inscribed_cost && c >= start_cost) {
+      return true;
+    }
+    if (t * length > 3.0 * step) {
+      return true;
+    }
+  }
+  if (robot_is_at_a && start_cost >= inscribed_cost && !saw_strictly_lower) {
+    return true;
   }
   return false;
 }
@@ -438,41 +472,148 @@ double computeLookaheadVelocityLimit(
 {
   const double v_max = std::max(params.max_vel, 0.0);
   const double v_min = std::clamp(params.min_vel, 0.0, v_max);
+  const double end_vel = std::clamp(params.end_vel, 0.0, v_max);
+  const double return_floor = params.enforce_end_stop ? std::min(v_min, end_vel) : v_min;
+  const double lead_s =
+    std::max(0.0, params.brake_lead_dist_m) +
+    std::max(0.0, params.current_speed) * std::max(0.0, params.brake_lead_time_sec);
+
   if (
-    path.size() < 3 || cumulative_arc_lengths.size() != path.size() ||
+    path.size() < 2 || cumulative_arc_lengths.size() != path.size() ||
     params.max_lat_accel <= 1e-6 || params.max_decel <= 1e-6 || params.horizon_m <= 1e-6)
   {
-    return v_max;
+    return params.enforce_end_stop ? end_vel : v_max;
   }
 
   const double total_len = cumulative_arc_lengths.back();
   const double scan_len = std::min(total_len, params.horizon_m);
   const double ds = std::max(params.sample_step_m, 0.05);
   if (scan_len < ds) {
+    if (params.enforce_end_stop) {
+      const double goal_decel =
+        (params.goal_max_decel > 1e-6) ? params.goal_max_decel : params.max_decel;
+      const double eff_rem =
+        std::max(0.0, total_len - std::max(0.0, params.goal_stop_margin_m) - lead_s);
+      return std::clamp(
+        std::sqrt(end_vel * end_vel + 2.0 * goal_decel * eff_rem), return_floor, v_max);
+    }
     return v_max;
   }
 
-  const size_t n_samples = static_cast<size_t>(std::floor(scan_len / ds)) + 1U;
+  const size_t n_base = static_cast<size_t>(std::floor(scan_len / ds)) + 1U;
+  std::vector<double> s_samples;
+  s_samples.reserve(n_base + 1U);
+  for (size_t i = 0; i < n_base; ++i) {
+    s_samples.push_back(std::min(static_cast<double>(i) * ds, total_len));
+  }
+  if (s_samples.back() < scan_len - 1e-6) {
+    s_samples.push_back(scan_len);
+  }
+  const size_t n_samples = s_samples.size();
   std::vector<double> v_prof(n_samples, v_max);
 
-  for (size_t i = 0; i < n_samples; ++i) {
-    const double s = std::min(static_cast<double>(i) * ds, total_len);
-    const auto curv = computeArcLengthCurvature(
-      path, cumulative_arc_lengths, s, params.backward_dist, params.forward_dist);
-    if (curv.curvature > params.curvature_min) {
-      const double v_curve = std::sqrt(params.max_lat_accel / std::max(curv.curvature, 1e-6));
-      v_prof[i] = std::clamp(v_curve, v_min, v_max);
+  if (path.size() >= 3) {
+    for (size_t i = 0; i < n_samples; ++i) {
+      const auto curv = computeArcLengthCurvature(
+        path, cumulative_arc_lengths, s_samples[i], params.backward_dist, params.forward_dist);
+      if (curv.curvature > params.curvature_min) {
+        const double v_curve = std::sqrt(params.max_lat_accel / std::max(curv.curvature, 1e-6));
+        v_prof[i] = std::clamp(v_curve, v_min, v_max);
+      }
     }
   }
 
-  // Backward braking pass: v[i] <= sqrt(v[i+1]^2 + 2 * a_decel * ds)
+  // Backward braking pass: v[i-1] <= sqrt(v[i]^2 + 2 * a_decel * ds_seg)
   for (size_t i = n_samples - 1U; i > 0U; --i) {
+    const double ds_seg = std::max(0.0, s_samples[i] - s_samples[i - 1U]);
     const double v_next = v_prof[i];
-    const double v_brake = std::sqrt(v_next * v_next + 2.0 * params.max_decel * ds);
+    const double v_brake = std::sqrt(v_next * v_next + 2.0 * params.max_decel * ds_seg);
     v_prof[i - 1U] = std::min(v_prof[i - 1U], v_brake);
   }
 
-  return std::clamp(v_prof.front(), v_min, v_max);
+  if (params.enforce_end_stop && total_len <= params.horizon_m + 1e-6) {
+    const double goal_decel =
+      (params.goal_max_decel > 1e-6) ? params.goal_max_decel : params.max_decel;
+    const double margin = std::max(0.0, params.goal_stop_margin_m);
+    std::vector<double> v_goal(n_samples, v_max);
+    for (size_t i = 0; i < n_samples; ++i) {
+      if ((total_len - s_samples[i]) <= margin + 1e-9) {
+        v_goal[i] = end_vel;
+      }
+    }
+    v_goal.back() = std::min(v_goal.back(), end_vel);
+    for (size_t i = n_samples - 1U; i > 0U; --i) {
+      const double ds_seg = std::max(0.0, s_samples[i] - s_samples[i - 1U]);
+      const double v_next = v_goal[i];
+      const double v_brake = std::sqrt(v_next * v_next + 2.0 * goal_decel * ds_seg);
+      v_goal[i - 1U] = std::min(v_goal[i - 1U], v_brake);
+    }
+    for (size_t i = 0; i < n_samples; ++i) {
+      v_prof[i] = std::min(v_prof[i], v_goal[i]);
+    }
+  }
+
+  double cap = v_prof.front();
+  if (lead_s > 1e-6 && n_samples >= 2U) {
+    const double s_query = std::min(lead_s, s_samples.back());
+    auto it = std::lower_bound(s_samples.begin(), s_samples.end(), s_query);
+    if (it == s_samples.begin()) {
+      cap = std::min(cap, v_prof.front());
+    } else if (it == s_samples.end()) {
+      cap = std::min(cap, v_prof.back());
+    } else {
+      const size_t i1 = static_cast<size_t>(std::distance(s_samples.begin(), it));
+      const size_t i0 = i1 - 1U;
+      const double seg = s_samples[i1] - s_samples[i0];
+      const double frac = (seg > kEps) ? ((s_query - s_samples[i0]) / seg) : 0.0;
+      const double v_lead = v_prof[i0] + frac * (v_prof[i1] - v_prof[i0]);
+      cap = std::min(cap, v_lead);
+    }
+  }
+
+  return std::clamp(cap, return_floor, v_max);
+}
+
+Point2D applyActiveReverseBraking(
+  const Point2D & v_des, const Point2D & v_meas,
+  const ActiveReverseBrakeParams & params)
+{
+  if (
+    !params.enabled || params.kp <= 0.0 || params.max_reverse_vel <= 0.0 ||
+    !std::isfinite(v_des.x) || !std::isfinite(v_des.y) ||
+    !std::isfinite(v_meas.x) || !std::isfinite(v_meas.y))
+  {
+    return v_des;
+  }
+
+  const double v_meas_mag = std::hypot(v_meas.x, v_meas.y);
+  if (v_meas_mag < std::max(params.min_meas_speed, 1e-4)) {
+    return v_des;
+  }
+
+  const double ux = v_meas.x / v_meas_mag;
+  const double uy = v_meas.y / v_meas_mag;
+  const double v_along = v_des.x * ux + v_des.y * uy;
+  const double overspeed = v_meas_mag - std::max(0.0, v_along);
+  const double deadband = std::max(0.0, params.overspeed_deadband);
+  if (overspeed <= deadband) {
+    return v_des;
+  }
+
+  const double perp_x = v_des.x - v_along * ux;
+  const double perp_y = v_des.y - v_along * uy;
+  const double brake_effort = params.kp * (overspeed - deadband);
+  const double new_along = std::clamp(v_along - brake_effort, -params.max_reverse_vel, v_along);
+  Point2D out{perp_x + new_along * ux, perp_y + new_along * uy};
+  if (params.max_total_vel > 0.0) {
+    const double out_mag = std::hypot(out.x, out.y);
+    if (out_mag > params.max_total_vel && out_mag > kEps) {
+      const double scale = params.max_total_vel / out_mag;
+      out.x *= scale;
+      out.y *= scale;
+    }
+  }
+  return out;
 }
 
 Point2D computeSoftCostmapRepulsion(
@@ -550,7 +691,8 @@ OpenFieldDetourResult selectOpenFieldDetourVelocity(
   constexpr int kOffsetsDeg[] = {
     20, -20, 40, -40, 60, -60, 80, -80, 100, -100, 120, -120, 145, -145, 165, -165, 180};
   const double step = std::max(params.step_size_m, 0.02);
-  const double probes[2] = {params.probe_dist_m, params.short_probe_dist_m};
+  const double micro_probe = std::min(0.22, 0.65 * params.short_probe_dist_m);
+  const double probes[3] = {params.probe_dist_m, params.short_probe_dist_m, micro_probe};
 
   for (double probe_dist : probes) {
     if (probe_dist <= 1e-3) {
@@ -614,6 +756,56 @@ OpenFieldDetourResult selectOpenFieldDetourVelocity(
   }
 
   return res;
+}
+
+std::vector<Point2D> shiftAndPrunePathForPoseLead(
+  const std::vector<Point2D> & path, const Point2D & lead_offset,
+  double max_lead_dist_m)
+{
+  if (
+    path.size() < 2 || !std::isfinite(lead_offset.x) || !std::isfinite(lead_offset.y) ||
+    max_lead_dist_m <= 1e-6)
+  {
+    return path;
+  }
+
+  const double lead_mag = std::hypot(lead_offset.x, lead_offset.y);
+  if (lead_mag <= 1e-6) {
+    return path;
+  }
+
+  const double scale = (lead_mag > max_lead_dist_m) ? (max_lead_dist_m / lead_mag) : 1.0;
+  const double ox = lead_offset.x * scale;
+  const double oy = lead_offset.y * scale;
+  const double eff_lead = lead_mag * scale;
+
+  std::vector<Point2D> shifted;
+  shifted.reserve(path.size());
+  for (const auto & p : path) {
+    shifted.push_back(Point2D{p.x - ox, p.y - oy});
+  }
+
+  const double max_search_arc = eff_lead + 0.60;
+  size_t best_idx = 0;
+  double best_dist = std::hypot(shifted[0].x, shifted[0].y);
+  double cum_arc = 0.0;
+  for (size_t i = 1; i < path.size(); ++i) {
+    cum_arc += dist2D(path[i - 1], path[i]);
+    if (cum_arc > max_search_arc) {
+      break;
+    }
+    const double d = std::hypot(shifted[i].x, shifted[i].y);
+    if (d < best_dist) {
+      best_dist = d;
+      best_idx = i;
+    }
+  }
+
+  if (best_idx + 1 >= shifted.size()) {
+    best_idx = shifted.size() - 2;
+  }
+
+  return std::vector<Point2D>(shifted.begin() + static_cast<std::ptrdiff_t>(best_idx), shifted.end());
 }
 
 }  // namespace pb_omni_pid_pursuit_controller

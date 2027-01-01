@@ -19,6 +19,9 @@ voxel_clearance:
     extra_cloud_stamp_offset_sec: 0.05
     extra_cloud_min_rel_z: -0.30
     extra_cloud_max_range: 4.0
+    # Match Point-LIO mapping.extrinsic_T (Mid-360 internal IMU->LiDAR offset):
+    # lidar_odometry is in IMU frame while livox/lidar/pointcloud is in LiDAR optical frame.
+    extra_cloud_extrinsic_t: [-0.011, -0.02329, 0.04412]
     # Defense-in-depth Mid-360 tag filter (0x3F=63: drops spatial/intensity/near-drag bits [5:0],
     # keeps bit 6 tag=64 dark tunnel returns). Also cleans offline replays of older raw rosbags.
     extra_cloud_tag_filter_mask: 63
@@ -48,10 +51,12 @@ voxel_clearance:
     z_shift_stale_grace_sec: 0.25
     low_clearance_latch_time: 18.0
 
-    # Slope-aware vertical crop relative to chassis base_z
-    min_rel_z: -2.5
-    max_rel_z: 2.5
-    dis_ratio_z: 0.5
+    # Slope-aware vertical crop relative to chassis base_z (indoor corridor / RMUC arena:
+    # blocks 2.0-3.7 m ceilings while preserving walls, human legs/torsos & 0.4 m highland beams)
+    min_rel_z: -1.5
+    max_rel_z: 1.0
+    dis_ratio_z: 0.20
+    ceiling_ignore_rel_z: 1.15
 
     # Self-filter box centered on base_footprint (0.30 m clears upper gimbal/lifter body <=0.22 m
     # verified on real bags, leaving ~9.75 cm margin to 0.795 m tunnel walls; spinning legs

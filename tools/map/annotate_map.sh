@@ -10,6 +10,9 @@ USE_RVIZ=0
 BASE_FRAME="base_footprint"
 MAP_TOPIC="map"
 GOAL_DIR=""
+RVIZ_CONFIG="$ROOT/tools/map/annotate_map.rviz"
+RVIZ_CONFIG_CUSTOM=0
+TMP_RVIZ=""
 PIDS=()
 
 usage() {
@@ -19,7 +22,8 @@ usage() {
 
 选项：
   --map FILE          必填，map_server 的 yaml（同目录需有对应 .pgm/.png）
-  --rviz              同时打开 RViz
+  --rviz              同时打开 RViz（默认加载 tools/map/annotate_map.rviz）
+  --rviz-config FILE  指定自定义 RViz 配置，默认 tools/map/annotate_map.rviz
   --base-frame FRAME  静态 TF 的子坐标系，默认 base_footprint
   --topic NAME        map_server 发布的话题名，默认 map
   --goal-dir DIR      提示用的目标保存目录（仅打印命令，不影响本脚本）
@@ -42,14 +46,18 @@ cleanup() {
         kill "$pid" 2>/dev/null || true
     done
     wait 2>/dev/null || true
+    if [[ -n "$TMP_RVIZ" && -f "$TMP_RVIZ" ]]; then
+        rm -f -- "$TMP_RVIZ"
+    fi
 }
 trap cleanup EXIT INT TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --map)        MAP_YAML="${2:-}"; shift 2 ;;
-        --rviz)       USE_RVIZ=1; shift ;;
-        --base-frame) BASE_FRAME="${2:-}"; shift 2 ;;
+        --rviz)        USE_RVIZ=1; shift ;;
+        --rviz-config) RVIZ_CONFIG="${2:-}"; RVIZ_CONFIG_CUSTOM=1; shift 2 ;;
+        --base-frame)  BASE_FRAME="${2:-}"; shift 2 ;;
         --topic)      MAP_TOPIC="${2:-}"; shift 2 ;;
         --goal-dir)   GOAL_DIR="${2:-}"; shift 2 ;;
         -h|--help)    usage; exit 0 ;;
@@ -66,6 +74,14 @@ MAP_YAML="$(readlink -f -- "$MAP_YAML" 2>/dev/null || true)"
 if [[ ! -f "$MAP_YAML" ]]; then
     echo "错误：找不到地图文件 $MAP_YAML" >&2
     exit 2
+fi
+if [[ "$USE_RVIZ" -eq 1 && "$RVIZ_CONFIG_CUSTOM" -eq 1 ]]; then
+    RVIZ_CONFIG_RAW="$RVIZ_CONFIG"
+    RVIZ_CONFIG="$(readlink -f -- "$RVIZ_CONFIG" 2>/dev/null || true)"
+    if [[ -z "$RVIZ_CONFIG" || ! -f "$RVIZ_CONFIG" ]]; then
+        echo "错误：找不到 RViz 配置文件 $RVIZ_CONFIG_RAW" >&2
+        exit 2
+    fi
 fi
 
 # 注意：ROS 的 setup.bash 不能在 set -u 下 source（存在未绑定变量）。
@@ -147,19 +163,39 @@ if [[ -f "$MASK_YAML" ]]; then
     fi
 fi
 
+MAP_TOPIC_ABS="/${MAP_TOPIC#/}"
+MASK_TOPIC_ABS="/${MASK_TOPIC#/}"
+
 cat <<EOF
 
 ==================== 现在可以标点了 ====================
+EOF
+if [[ "$USE_RVIZ" -eq 1 && -f "$RVIZ_CONFIG" ]]; then
+    cat <<EOF
+1) RViz 已自动加载预设配置: $RVIZ_CONFIG
+   - Fixed Frame=map、地图=$MAP_TOPIC_ABS、隧道掩码=$MASK_TOPIC_ABS、点击反馈=/clicked_point 与 Publish Point 工具已就绪，无需手动添加 Display。
+   - 若切换了别的 Fixed Frame，录点会被 GUI 拒绝（online_slam_goal.py 会校验 header.frame_id）。
+EOF
+else
+    cat <<EOF
 1) RViz 的 Fixed Frame 必须设为 map（否则 Publish Point 发出的是别的帧，
-   录点会被 GUI 拒绝：online_slam_goal.py:333 会校验 header.frame_id）。
-2) 用 RViz 的 "Publish Point" 点选目标位置。
+   录点会被 GUI 拒绝：online_slam_goal.py 会校验 header.frame_id），
+   并添加 Map Display（话题 $MAP_TOPIC_ABS，Durability=Transient Local）。
+EOF
+fi
+cat <<EOF
+2) 用 RViz 顶部的 "Publish Point" 点选目标位置。
 3) 另开终端运行录点界面（map 帧）：
      source /opt/ros/humble/setup.bash && source $ROOT/install/setup.bash
      python3 auto_nav/online_slam_goal_gui.py --record-frame map${GOAL_DIR:+ --goal-dir $GOAL_DIR}
 4) 点保存后，JSON 会带 map_id；先验导航时若地图不是这张，GUI 会拒绝加载。
 EOF
 if [[ "$MASK_ACTIVE" -eq 1 ]]; then
-    echo "5) 隧道掩码预览已发布到 $MASK_TOPIC：在 RViz 添加 Map (Durability=Transient Local) 即可叠加查看。"
+    if [[ "$USE_RVIZ" -eq 1 && -f "$RVIZ_CONFIG" ]]; then
+        echo "5) 隧道掩码预览已发布到 $MASK_TOPIC_ABS，并已在 RViz 的 TunnelMask 图层自动叠加。"
+    else
+        echo "5) 隧道掩码预览已发布到 $MASK_TOPIC_ABS：在 RViz 添加 Map (Durability=Transient Local) 即可叠加查看。"
+    fi
 fi
 cat <<EOF
 Ctrl-C 结束本脚本（会一并关闭 map_server、静态 TF 与掩码发布节点）。
@@ -167,7 +203,28 @@ Ctrl-C 结束本脚本（会一并关闭 map_server、静态 TF 与掩码发布�
 EOF
 
 if [[ "$USE_RVIZ" -eq 1 ]]; then
-    rviz2 &
+    if [[ -f "$RVIZ_CONFIG" ]]; then
+        if [[ "$RVIZ_CONFIG_CUSTOM" -eq 0 && "$MAP_TOPIC_ABS" != "/map" ]]; then
+            TMP_RVIZ="$(mktemp --tmpdir annotate_map_XXXXXX.rviz)"
+            awk -v mt="$MAP_TOPIC_ABS" -v mkt="$MASK_TOPIC_ABS" '
+                /^[[:space:]]*Value: \/map$/ {
+                    print substr($0, 1, length($0) - 4) mt
+                    next
+                }
+                /^[[:space:]]*Value: \/tunnel_mask_map$/ {
+                    print substr($0, 1, length($0) - 16) mkt
+                    next
+                }
+                { print }
+            ' "$RVIZ_CONFIG" > "$TMP_RVIZ"
+            rviz2 -d "$TMP_RVIZ" &
+        else
+            rviz2 -d "$RVIZ_CONFIG" &
+        fi
+    else
+        echo "[annotate] 警告：未找到 RViz 配置 $RVIZ_CONFIG，回退为默认空白窗口。" >&2
+        rviz2 &
+    fi
     PIDS+=("$!")
 fi
 

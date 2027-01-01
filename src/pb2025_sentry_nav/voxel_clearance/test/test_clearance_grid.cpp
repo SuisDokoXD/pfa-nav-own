@@ -3152,3 +3152,91 @@ TEST(ClearanceGridTest, SameScanExtraCloudOffsetExpiresUnderSingleHitDecay)
   grid.classify(1.40);
   EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::UNKNOWN);
 }
+
+TEST(ClearanceGridTest, HighIndoorCeilingFloorlessBecomesUnknownNotHardObstacle)
+{
+  ClearanceParams p;
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 10.0;
+  p.decay_time = 2.0;
+  p.max_rel_z = 3.5;
+  p.ceiling_ignore_rel_z = 1.15;
+  p.max_suspended_overhead_range = 3.8;
+  p.allow_floorless_header_guess = false;
+  p.min_obstacle_confirm_frames = 1;
+  p.min_low_clearance_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+  p.robot_height_high = 0.330;
+  p.robot_height_low = 0.205;
+  p.clearance_margin_high = 0.030;
+  p.clearance_margin_low = 0.005;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, 0.2434);
+
+  // First scan: build ground memory around (2.0, -0.5) at z = 0.0
+  {
+    std::vector<Point3D> init_pts;
+    appendFlatSurface(init_pts, 1.5, 2.5, -1.0, 0.0, 0.0);
+    grid.insertPoints(init_pts, 0.0);
+    grid.classify(0.0);
+  }
+
+  // Later scan (after floor decayed in (2.0, -0.5) so only ground memory remains):
+  // - open floor around robot and beneath a low tunnel beam at x in [1.0, 1.3], y in [-0.3, 0.3]
+  // - real floor-standing wall at x = 3.05, y in [-0.4, 0.4], z in [0.0, 1.0]
+  // - floor-less flat & thick ceiling patches at r = 2.0 m (with and without ground memory)
+  // - floor-less flat & thick ceiling patches at r = 5.0 m (> max_suspended_overhead_range)
+  std::vector<Point3D> pts;
+  appendFlatSurface(pts, 0.5, 3.2, -0.4, 0.4, 0.0);
+  // Real low tunnel beam at z = 0.26 m above floor z = 0.0
+  appendFlatSurface(pts, 1.0, 1.3, -0.3, 0.3, 0.26);
+  // Real floor-standing wall
+  appendVerticalWallY(pts, 3.05, -0.4, 0.4, 0.0, 1.0);
+  // Ceiling patch WITH ground memory (r ~= 2.0 m): flat + thick
+  appendFlatSurface(pts, 1.8, 2.2, -0.8, -0.5, 3.02);
+  appendVerticalWallY(pts, 2.05, -0.8, -0.5, 2.90, 3.15);
+  // Ceiling patch WITHOUT ground memory (r ~= 2.0 m): flat + thick
+  appendFlatSurface(pts, 1.8, 2.2, 0.8, 1.2, 3.02);
+  appendVerticalWallY(pts, 2.05, 0.8, 1.2, 2.90, 3.15);
+  // Far ceiling patch (> max_suspended_overhead_range = 3.8 m): flat + thick
+  appendFlatSurface(pts, 4.8, 5.2, -0.3, 0.3, 3.02);
+  appendVerticalWallY(pts, 5.05, -0.3, 0.3, 2.90, 3.15);
+
+  grid.insertPoints(pts, 3.0);
+  grid.classify(3.0);
+
+  EXPECT_EQ(grid.queryCell(3.05, 0.05), CellClass::HARD_OBSTACLE);
+  EXPECT_EQ(grid.queryCell(1.15, 0.05), CellClass::LOW_CLEARANCE);
+  EXPECT_EQ(grid.queryCell(1.85, -0.65), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(2.05, -0.65), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(1.85, 0.95), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(2.05, 0.95), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(4.85, 0.05), CellClass::UNKNOWN);
+  EXPECT_EQ(grid.queryCell(5.05, 0.05), CellClass::UNKNOWN);
+}
+
+TEST(ClearanceGridTest, HighIndoorCeilingGuardDisabledByDefaultKeepsLegacyBehavior)
+{
+  ClearanceParams p;
+  EXPECT_DOUBLE_EQ(p.ceiling_ignore_rel_z, 0.0);
+  p.xy_resolution = 0.10;
+  p.z_resolution = 0.02;
+  p.grid_radius = 10.0;
+  p.max_rel_z = 3.5;
+  p.max_suspended_overhead_range = 3.8;
+  p.allow_floorless_header_guess = false;
+  p.min_obstacle_confirm_frames = 1;
+  p.despeckle_isolated_obstacles = false;
+
+  ClearanceGrid grid(p);
+  grid.updateRobotPose(0.0, 0.0, 0.0, p.lidar_z_offset_high);
+
+  std::vector<Point3D> pts;
+  appendVerticalWallY(pts, 2.05, -0.4, 0.4, 1.50, 2.00);
+  grid.insertPoints(pts, 1.0);
+  grid.classify(1.0);
+
+  EXPECT_EQ(grid.queryCell(2.05, 0.05), CellClass::HARD_OBSTACLE);
+}

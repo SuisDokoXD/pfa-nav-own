@@ -17,13 +17,17 @@
 #define PB_NAV2_PLUGINS__BEHAVIORS__BACK_UP_FREE_SPACE_HPP_
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
+#include "geometry_msgs/msg/vector3.hpp"
+#include "geometry_msgs/msg/vector3_stamped.hpp"
 #include "nav2_behaviors/plugins/drive_on_heading.hpp"
 #include "nav2_msgs/action/back_up.hpp"
 #include "nav2_msgs/srv/get_costmap.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/int32_multi_array.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 
 using BackUpAction = nav2_msgs::action::BackUp;
@@ -90,6 +94,7 @@ protected:
   };
 
   bool isOmniPathCollisionFree(double distance_traveled, const geometry_msgs::msg::Pose2D & pose);
+  bool isUnsafePostureOrTunnel(std::string & reason);
 
   DirectionResult findBestDirectionDetailed(
     const nav2_msgs::msg::Costmap & costmap, geometry_msgs::msg::Pose2D pose, float start_angle,
@@ -103,17 +108,42 @@ protected:
     geometry_msgs::msg::Pose2D pose, float radius, float first_safe_angle, float last_unsafe_angle);
 
   rclcpp::Client<nav2_msgs::srv::GetCostmap>::SharedPtr costmap_client_;
+  rclcpp::Subscription<std_msgs::msg::Int32MultiArray>::SharedPtr lifter_state_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr tunnel_align_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr tunnel_ahead_hint_sub_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>>
     marker_pub_;
   double twist_x_{0.0}, twist_y_{0.0};
   double best_world_angle_{0.0};
   double backup_speed_{0.0};
   double escape_distance_{0.0};
+  rclcpp::Time run_start_time_{0, 0, RCL_ROS_TIME};
+
+  std::mutex state_mutex_;
+  bool has_lifter_state_{false};
+  int lifter_pos_{0};
+  int lifter_is_transformable_{1};
+  rclcpp::Time last_lifter_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_tunnel_align_{false};
+  bool tunnel_align_active_{false};
+  rclcpp::Time last_tunnel_align_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_tunnel_hint_{false};
+  bool tunnel_hint_active_{false};
+  rclcpp::Time last_tunnel_hint_stamp_{0, 0, RCL_ROS_TIME};
 
   // parameters
   std::string service_name_;
-  double max_radius_;
-  bool visualize_;
+  std::string lifter_state_topic_{"lifter_state"};
+  std::string tunnel_align_topic_{"tunnel_align"};
+  std::string tunnel_ahead_hint_topic_{"tunnel_ahead_hint"};
+  bool require_top_posture_{false};
+  bool skip_when_already_clear_{false};
+  int clear_cost_threshold_{180};
+  double max_radius_{1.0};
+  double min_clearance_radius_{0.35};
+  double max_escape_blind_distance_{0.35};
+  double stall_timeout_sec_{0.65};
+  bool visualize_{false};
 };
 
 }  // namespace pb_nav2_behaviors

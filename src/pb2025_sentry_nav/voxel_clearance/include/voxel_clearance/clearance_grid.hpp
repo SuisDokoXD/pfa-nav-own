@@ -71,6 +71,10 @@ struct ClearanceParams
   double min_rel_z = -2.5;
   double max_rel_z = 2.5;
   double dis_ratio_z = 0.5;
+  // Ignore floor-less columns whose lowest point sits >= ceiling_ignore_rel_z above the local
+  // floor reference (prevents indoor 2..4 m ceilings / high overhangs from becoming phantom
+  // HARD_OBSTACLE walls when floor rays are occluded). <= 0 disables (legacy).
+  double ceiling_ignore_rel_z = 0.0;
 
   // Robot self-filter box around (robot_x, robot_y, base_z)
   double self_filter_half_x = 0.30;

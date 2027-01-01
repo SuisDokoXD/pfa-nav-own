@@ -29,14 +29,25 @@ local_costmap:
 global_costmap:
   global_costmap:
     ros__parameters:
-      # On slam_toolbox's 0.05 m grid, a 0.795 m real RMUC 2027 tunnel spans ~16 cells;
-      # robot_radius=0.20 + steep cost_scaling_factor=10.0 keeps the tunnel centerline low-cost
-      # so SmacPlanner2D plans straight through real tunnels instead of detouring up highland ramps!
-      robot_radius: 0.20
+      # Match local_costmap (0.31 m) in open field; TunnelCorridorLayer relaxes inflation to
+      # tunnel_inscribed_radius (0.20 m) strictly inside verified tunnel corridors.
+      robot_radius: 0.31
       footprint_padding: 0.0
+      plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer", "tunnel_corridor_layer"]
       inflation_layer:
         cost_scaling_factor: 10.0
         inflation_radius: 0.38
+      tunnel_corridor_layer:
+        plugin: pb_nav2_costmap_2d::TunnelCorridorLayer
+        enabled: true
+        tunnel_mask_topic: "tunnel_mask_map"
+        low_clearance_topic: "low_clearance_map"
+        use_live_low_clearance: true
+        live_low_clearance_fallback_only: true
+        mask_dilate_cells: 4
+        tunnel_inscribed_radius: 0.20
+        inflation_radius: 0.38
+        cost_scaling_factor: 10.0
 
 planner_server:
   ros__parameters:

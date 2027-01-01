@@ -325,8 +325,10 @@
           <iyy>0.046088</iyy><iyz>0.001433</iyz><izz>0.100248</izz>
         </inertia>
       </inertial>
-      <!-- Opaque turret mechanical structure (visible to gpu_lidar for realistic self-occlusion) -->
+      <!-- Opaque turret mechanical structure (visible to gpu_lidar for realistic self-occlusion);
+           +0.3062 rad (+17.542 deg) visual-only yaw compensation for SolidWorks STL export zero offset -->
       <visual name="gimbal_yaw_body_visual">
+        <pose>0 0 0 0 0 0.3062</pose>
         <cast_shadows>false</cast_shadows>
         <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link_body.stl</uri></mesh></geometry>
         <material>
@@ -337,6 +339,7 @@
       </visual>
       <!-- Dual Mid-360 360-deg optical & protective glass domes ONLY (visibility_flags=1 -> transparent to gpu_lidar) -->
       <visual name="gimbal_yaw_lidar_domes_visual">
+        <pose>0 0 0 0 0 0.3062</pose>
         <cast_shadows>false</cast_shadows>
         <visibility_flags>1</visibility_flags>
         <geometry><mesh><uri>model://new_sentry/meshes/dongbu/visual/yaw_link_lidar_domes.stl</uri></mesh></geometry>
@@ -346,9 +349,9 @@
           <specular>0.65 0.85 0.92 0.45</specular>
         </material>
       </visual>
-      <!-- Gimbal turret barrel front heading strip (GUI-only, invisible to gpu_lidar; aligned to yaw_link.stl -17.542 deg barrel) -->
+      <!-- Gimbal turret barrel front heading strip (GUI-only, invisible to gpu_lidar; rotated +17.542 deg to +X) -->
       <visual name="gimbal_front_marker_visual">
-        <pose>0.2212 -0.0699 0.070 0 0 -0.3062</pose>
+        <pose>0.2320 0 0.070 0 0 0</pose>
         <cast_shadows>false</cast_shadows>
         <visibility_flags>1</visibility_flags>
         <geometry><box><size>0.012 0.100 0.018</size></box></geometry>

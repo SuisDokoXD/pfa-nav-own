@@ -15,19 +15,34 @@ voxel_clearance:
 local_costmap:
   local_costmap:
     ros__parameters:
-      robot_radius: 0.31
+      robot_radius: 0.28
+      footprint_padding: 0.0
       inflation_layer:
-        cost_scaling_factor: 6.0
-        inflation_radius: 0.42
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.34
 
 global_costmap:
   global_costmap:
     ros__parameters:
-      robot_radius: 0.20
+      # Match local_costmap (0.28 m) in open field; TunnelCorridorLayer relaxes inflation to
+      # tunnel_inscribed_radius (0.20 m) strictly inside verified tunnel corridors.
+      robot_radius: 0.28
       footprint_padding: 0.0
+      plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer", "tunnel_corridor_layer"]
       inflation_layer:
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.65
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.40
+      tunnel_corridor_layer:
+        plugin: pb_nav2_costmap_2d::TunnelCorridorLayer
+        enabled: true
+        tunnel_mask_topic: "tunnel_mask_map"
+        low_clearance_topic: "low_clearance_map"
+        use_live_low_clearance: true
+        live_low_clearance_fallback_only: true
+        mask_dilate_cells: 4
+        tunnel_inscribed_radius: 0.20
+        inflation_radius: 0.40
+        cost_scaling_factor: 6.0
 
 planner_server:
   ros__parameters:
@@ -224,5 +239,6 @@ bt_navigator:
       - nav2_assisted_teleop_cancel_bt_node
       - nav2_drive_on_heading_cancel_bt_node
       - nav2_is_battery_charging_condition_bt_node
+      - tunnel_align_is_tunnel_ahead_bt_node
       - tunnel_align_trim_unsafe_goal_path_bt_node
       - tunnel_align_clamp_goal_to_costmap_bt_node

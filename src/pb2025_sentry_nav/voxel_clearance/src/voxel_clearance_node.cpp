@@ -217,10 +217,14 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "voxel_clearance started: xy_res=%.2fm z_res=%.2fm max_slope=%.1fdeg "
-      "max_step=%.2fm project_output_z=%s extra_tag_mask=0x%02X",
+      "max_step=%.2fm project_output_z=%s extra_tag_mask=0x%02X extra_ext=(%.4f,%.4f,%.4f) max_rel_z=%.2f ceil_ign=%.2f",
       params_.xy_resolution, params_.z_resolution, params_.max_traversable_slope_deg,
       params_.max_step_height, project_output_z_ ? "true" : "false",
-      static_cast<unsigned>(extra_cloud_tag_filter_mask_));
+      static_cast<unsigned>(extra_cloud_tag_filter_mask_),
+      extra_cloud_extrinsic_tf_.getOrigin().x(),
+      extra_cloud_extrinsic_tf_.getOrigin().y(),
+      extra_cloud_extrinsic_tf_.getOrigin().z(),
+      params_.max_rel_z, params_.ceiling_ignore_rel_z);
   }
 
 private:
@@ -241,6 +245,18 @@ private:
     extra_cloud_sync_to_odom_ = declare_parameter<bool>("extra_cloud_sync_to_odom", true);
     extra_cloud_max_wait_sec_ = declare_parameter<double>("extra_cloud_max_wait_sec", 0.35);
     extra_cloud_stamp_offset_sec_ = declare_parameter<double>("extra_cloud_stamp_offset_sec", 0.0);
+    extra_cloud_extrinsic_t_ = declare_parameter<std::vector<double>>(
+      "extra_cloud_extrinsic_t", std::vector<double>{0.0, 0.0, 0.0});
+    if (extra_cloud_extrinsic_t_.size() >= 3U) {
+      extra_cloud_extrinsic_tf_ = tf2::Transform(
+        tf2::Quaternion::getIdentity(),
+        tf2::Vector3(
+          extra_cloud_extrinsic_t_[0],
+          extra_cloud_extrinsic_t_[1],
+          extra_cloud_extrinsic_t_[2]));
+    } else {
+      extra_cloud_extrinsic_tf_.setIdentity();
+    }
     const int64_t extra_tag_mask = std::clamp<int64_t>(
       declare_parameter<int>("extra_cloud_tag_filter_mask", 0), 0, 255);
     extra_cloud_tag_filter_mask_ = static_cast<uint8_t>(extra_tag_mask);
@@ -290,6 +306,8 @@ private:
     params_.min_rel_z = declare_parameter<double>("min_rel_z", params_.min_rel_z);
     params_.max_rel_z = declare_parameter<double>("max_rel_z", params_.max_rel_z);
     params_.dis_ratio_z = declare_parameter<double>("dis_ratio_z", params_.dis_ratio_z);
+    params_.ceiling_ignore_rel_z =
+      declare_parameter<double>("ceiling_ignore_rel_z", params_.ceiling_ignore_rel_z);
     params_.self_filter_half_x =
       declare_parameter<double>("self_filter_half_x", params_.self_filter_half_x);
     params_.self_filter_half_y =
@@ -474,6 +492,8 @@ private:
         params_.max_ground_thickness = p.as_double();
       } else if (name == "max_step_height") {
         params_.max_step_height = p.as_double();
+      } else if (name == "ceiling_ignore_rel_z") {
+        params_.ceiling_ignore_rel_z = p.as_double();
       } else if (name == "cluster_z_gap") {
         params_.cluster_z_gap = p.as_double();
       } else if (name == "decay_time") {
@@ -1080,11 +1100,13 @@ private:
       return;
     }
     if (!lidar_frame_.empty() && msg->header.frame_id == lidar_frame_) {
-      // Transform directly with timestamp-interpolated 3D Point-LIO lidar_odometry (matches
-      // registered_scan to 0.000 m, avoiding 2D-flattened TF offset and async motion lag!).
+      // Transform directly with timestamp-interpolated 3D Point-LIO lidar_odometry composed with
+      // IMU->LiDAR extrinsic_T so extra_cloud aligns identically with registered_scan (0.000 m),
+      // while leaving latest_lidar_odom_tf_ / base_z calibration untouched.
+      const tf2::Transform cloud_pose_tf = pose_tf * extra_cloud_extrinsic_tf_;
       extractPointsLocked(
-        *msg, &pose_tf, min_world_z, max_r2, 0.0, 0.0, true, extra_cloud_tag_filter_mask_);
-      resolveSensorOriginsLocked(pose_tf, sensor_origins_buf_);
+        *msg, &cloud_pose_tf, min_world_z, max_r2, 0.0, 0.0, true, extra_cloud_tag_filter_mask_);
+      resolveSensorOriginsLocked(cloud_pose_tf, sensor_origins_buf_);
       grid_.insertPoints(pts_buf_, stamp_sec, &sensor_origins_buf_);
       if (!has_cloud_) {
         last_cloud_stamp_ = msg->header.stamp;
@@ -1759,6 +1781,8 @@ private:
   bool extra_cloud_sync_to_odom_ = true;
   double extra_cloud_max_wait_sec_ = 0.35;
   double extra_cloud_stamp_offset_sec_ = 0.0;
+  std::vector<double> extra_cloud_extrinsic_t_{0.0, 0.0, 0.0};
+  tf2::Transform extra_cloud_extrinsic_tf_{tf2::Transform::getIdentity()};
   uint8_t extra_cloud_tag_filter_mask_ = 0U;
   double latest_lidar_odom_z_ = 0.0;
   double latest_base_z_ = 0.0;

@@ -153,6 +153,144 @@ class TestPaintTunnelMaskAuto(unittest.TestCase):
             updated = np.array(Image.open(img_path).convert("L"), dtype=np.uint8)
             self.assertTrue(np.all(updated[mask] == 254))
 
+    def _add_box_tunnel(self, base, pts, x0, x1, y0, y1, floor_z, beam_h=0.28, res=0.05):
+        """Helper to add a hollow tunnel aligned with X or Y at local floor height floor_z."""
+        h, _ = base.shape
+        # Flanking walls along y=y0-0.08 and y=y1+0.08
+        for wy in (y0 - 0.10, y0 - 0.06, y1 + 0.06, y1 + 0.10):
+            pts.append(self._make_grid_points(np.arange(x0 - 0.05, x1 + 0.05, 0.03), [wy], floor_z + 0.14))
+            pts.append(self._make_grid_points(np.arange(x0 - 0.05, x1 + 0.05, 0.03), [wy], floor_z + 0.15))
+        gy_lo = int(np.floor((y0 - 0.08) / res))
+        gy_hi = int(np.floor((y1 + 0.08) / res))
+        gx_lo = int(np.floor((x0 - 0.05) / res))
+        gx_hi = int(np.floor((x1 + 0.05) / res))
+        base[(h - 1) - gy_lo, gx_lo:gx_hi + 1] = 0
+        base[(h - 1) - gy_hi, gx_lo:gx_hi + 1] = 0
+        # Overhead beam
+        pts.append(self._make_grid_points(np.arange(x0 + 0.02, x1 - 0.02, 0.035), np.arange(y0 + 0.02, y1 - 0.02, 0.035), floor_z + beam_h))
+        pts.append(self._make_grid_points(np.arange(x0 + 0.02, x1 - 0.02, 0.035), np.arange(y0 + 0.02, y1 - 0.02, 0.035), floor_z + beam_h + 0.02))
+
+    def test_rejects_walled_ramp_and_low_plateau(self):
+        h, w, res = 100, 100, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 4.9, 0.08), np.arange(0.1, 4.9, 0.08), 0.0)]
+
+        # Walled ramp x in [1.0, 2.8], y in [1.2, 2.0] rising from 0.0 m to 0.30 m
+        xs = np.arange(1.0, 2.8, 0.04)
+        ys = np.arange(1.2, 2.0, 0.04)
+        xx, yy = np.meshgrid(xs, ys)
+        zz = np.clip((xx - 1.0) / 1.8 * 0.30, 0.0, 0.30).astype(np.float32).ravel()
+        pts.append(np.column_stack([xx.ravel(), yy.ravel(), zz]))
+        pts.append(np.column_stack([xx.ravel(), yy.ravel(), zz + np.float32(0.01)]))
+        # Low plateau x in [2.8, 3.8], y in [1.2, 2.0] at z=0.30 m
+        pts.append(self._make_grid_points(np.arange(2.8, 3.8, 0.04), np.arange(1.2, 2.0, 0.04), 0.30))
+        pts.append(self._make_grid_points(np.arange(2.8, 3.8, 0.04), np.arange(1.2, 2.0, 0.04), 0.31))
+        # Flanking curbs along ramp & plateau
+        for wy in (1.12, 2.08):
+            gy = (h - 1) - int(np.floor(wy / res))
+            base[gy, int(1.0 / res):int(3.8 / res) + 1] = 0
+            pts.append(self._make_grid_points(np.arange(1.0, 3.8, 0.05), [wy], 0.14))
+
+        xyz = np.vstack(pts)
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 0, f"ramp falsely flagged as tunnel: {stats}")
+        self.assertFalse(np.any(mask))
+
+    def test_detects_elevated_highland_tunnel_via_ramp(self):
+        h, w, res = 120, 120, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 2.0, 0.08), np.arange(0.1, 5.9, 0.08), 0.0)]
+        # Smooth ramp from x=1.5 to x=3.0 rising 0.0 -> 0.32 m across y in [1.0, 4.0]
+        xs = np.arange(1.5, 3.0, 0.045)
+        ys = np.arange(1.0, 4.0, 0.045)
+        xx, yy = np.meshgrid(xs, ys)
+        zz = ((xx - 1.5) / 1.5 * 0.32).astype(np.float32).ravel()
+        pts.append(np.column_stack([xx.ravel(), yy.ravel(), zz]))
+        # Highland floor x in [3.0, 5.5], y in [1.0, 4.0] at z=0.32 m
+        pts.append(self._make_grid_points(np.arange(3.0, 5.5, 0.05), np.arange(1.0, 4.0, 0.05), 0.32))
+        self._add_box_tunnel(base, pts, x0=3.8, x1=4.4, y0=2.0, y1=2.8, floor_z=0.32, beam_h=0.28, res=res)
+
+        xyz = np.vstack(pts)
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 1, f"elevated tunnel missed: {stats}")
+        self.assertGreater(stats["num_cells"], 60)
+
+    def test_detects_tunnel_in_tilted_slam_pcd(self):
+        h, w, res = 120, 120, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 5.9, 0.08), np.arange(0.1, 5.9, 0.08), 0.0)]
+        self._add_box_tunnel(base, pts, x0=3.6, x1=4.2, y0=2.2, y1=3.0, floor_z=0.0, beam_h=0.28, res=res)
+        xyz = np.vstack(pts)
+        # Apply 1.5 deg pitch tilt (shifts Z by ~0.10 m at x=4 m, even more across full arena)
+        theta = np.deg2rad(1.5)
+        xyz[:, 2] = xyz[:, 2] + np.sin(theta) * xyz[:, 0]
+
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 1, f"tilted tunnel missed: {stats}")
+        self.assertGreater(stats["num_cells"], 60)
+
+    def test_rejects_wide_walled_overpass(self):
+        h, w, res = 100, 100, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 4.9, 0.08), np.arange(0.1, 4.9, 0.08), 0.0)]
+        # 2.0 m wide walled overpass (y in [1.2, 3.2], x in [1.5, 2.2]) -> width > 1.35 m
+        self._add_box_tunnel(base, pts, x0=1.5, x1=2.2, y0=1.2, y1=3.2, floor_z=0.0, beam_h=0.28, res=res)
+        xyz = np.vstack(pts)
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 0, f"wide overpass falsely accepted: {stats}")
+
+    def test_rejects_tall_passable_arch_with_default_z_beam_max(self):
+        h, w, res = 80, 80, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 3.9, 0.08), np.arange(0.1, 3.9, 0.08), 0.0)]
+        # Beam clearance = 0.42 m (> default z_beam_max=0.38 m)
+        self._add_box_tunnel(base, pts, x0=1.2, x1=1.8, y0=1.2, y1=2.0, floor_z=0.0, beam_h=0.42, res=res)
+        xyz = np.vstack(pts)
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 0, f"0.42m passable arch falsely flagged: {stats}")
+
+    def test_splits_l_shaped_tunnel_and_overhang(self):
+        h, w, res = 100, 100, 0.05
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 4.9, 0.08), np.arange(0.1, 4.9, 0.08), 0.0)]
+        # Real tunnel: x in [1.0, 1.6], y in [1.0, 1.8]
+        self._add_box_tunnel(base, pts, x0=1.0, x1=1.6, y0=1.0, y1=1.8, floor_z=0.0, beam_h=0.28, res=res)
+        # Connected wall-less overhang forming an L-shape: x in [1.55, 2.75], y in [1.0, 1.40]
+        pts.append(self._make_grid_points(np.arange(1.55, 2.75, 0.035), np.arange(1.02, 1.40, 0.035), 0.28))
+        pts.append(self._make_grid_points(np.arange(1.55, 2.75, 0.035), np.arange(1.02, 1.40, 0.035), 0.30))
+
+        xyz = np.vstack(pts)
+        mask, stats = ptm.auto_generate_tunnel_mask(xyz, base, origin_x=0.0, origin_y=0.0, res=res)
+        self.assertEqual(stats["num_tunnels"], 1, f"L-shaped tunnel not isolated: {stats}")
+        # Overhang region (x >= 1.9 m) should NOT be painted
+        overhang_ix0 = int(np.floor(1.9 / res))
+        self.assertFalse(np.any(mask[:, overhang_ix0:]))
+
+    def test_detects_tunnel_on_rotated_origin_yaw_map(self):
+        h, w, res = 100, 100, 0.05
+        origin_x, origin_y, origin_yaw = -1.0, -0.5, 0.5
+        base = np.full((h, w), 254, dtype=np.uint8)
+        pts = [self._make_grid_points(np.arange(0.1, 4.9, 0.08), np.arange(0.1, 4.9, 0.08), 0.0)]
+        self._add_box_tunnel(base, pts, x0=1.2, x1=1.8, y0=1.4, y1=2.2, floor_z=0.0, beam_h=0.28, res=res)
+        local_xyz = np.vstack(pts)
+
+        # Rotate local map points into world frame using origin_yaw
+        c, s = np.cos(origin_yaw), np.sin(origin_yaw)
+        world_xyz = local_xyz.copy()
+        world_xyz[:, 0] = origin_x + local_xyz[:, 0] * c - local_xyz[:, 1] * s
+        world_xyz[:, 1] = origin_y + local_xyz[:, 0] * s + local_xyz[:, 1] * c
+
+        mask, stats = ptm.auto_generate_tunnel_mask(
+            world_xyz,
+            base,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            res=res,
+            origin_yaw=origin_yaw,
+        )
+        self.assertEqual(stats["num_tunnels"], 1, f"rotated map tunnel missed: {stats}")
+        self.assertGreater(stats["num_cells"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

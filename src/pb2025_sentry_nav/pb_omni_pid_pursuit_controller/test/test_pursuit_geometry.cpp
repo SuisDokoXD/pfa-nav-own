@@ -424,3 +424,170 @@ TEST(PursuitGeometryTest, OpenFieldDetourReturnsFalseWhenBoxedIn)
   const auto res = selectOpenFieldDetourVelocity(0.0, 1.0, 0, all_lethal, dp);
   EXPECT_FALSE(res.found);
 }
+
+TEST(PursuitGeometryTest, RobotTwoCellsInside253BorderCanEscapeToFreeButCannotMoveDeeper)
+{
+  auto border_q = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x < 0.0) {
+      return uint8_t{254};
+    }
+    if (p.x < 0.08) {
+      return uint8_t{253};
+    }
+    return uint8_t{0};
+  };
+
+  // Escaping out of a 2-cell (0.08 m <= 3 * 0.05 m) 253 plateau into free space is allowed.
+  EXPECT_FALSE(isSegmentInCollision({0.0, 0.0}, {0.30, 0.0}, border_q, 253, 0.05, true));
+  EXPECT_TRUE(isSegmentSafeForLookahead({0.30, 0.0}, border_q, 253, 253, 0.05));
+
+  // Moving deeper into lethal (254) is rejected.
+  EXPECT_TRUE(isSegmentInCollision({0.0, 0.0}, {-0.10, 0.0}, border_q, 253, 0.05, true));
+  EXPECT_FALSE(isSegmentSafeForLookahead({-0.10, 0.0}, border_q, 253, 253, 0.05));
+
+  // Sliding along 253 without ever exiting to <253 is rejected.
+  EXPECT_TRUE(isSegmentInCollision({0.0, 0.0}, {0.0, 0.20}, border_q, 253, 0.05, true));
+  EXPECT_FALSE(isSegmentSafeForLookahead({0.0, 0.20}, border_q, 253, 253, 0.05));
+
+  // Leaving 253 and then re-entering 253 is rejected.
+  auto reentry_q = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x < 0.08 || p.x >= 0.22) {
+      return uint8_t{253};
+    }
+    return uint8_t{0};
+  };
+  EXPECT_TRUE(isSegmentInCollision({0.0, 0.0}, {0.30, 0.0}, reentry_q, 253, 0.05, true));
+}
+
+TEST(PursuitGeometryTest, OpenFieldDetourFindsNarrowCorridorShortProbeEscape)
+{
+  OpenFieldDetourParams dp;
+  // Block forward +X >= 0.12 and outer walls at |Y| >= 0.26 (0.52 m gap):
+  // 0.60 m and 0.35 m lateral probes hit 254, while the 0.22 m micro probe is clear.
+  auto tight_corridor = [](const Point2D & p) -> std::optional<uint8_t> {
+    if (p.x >= 0.12 || std::abs(p.y) >= 0.26) {
+      return uint8_t{254};
+    }
+    return uint8_t{0};
+  };
+  const auto res = selectOpenFieldDetourVelocity(0.0, 1.0, 0, tight_corridor, dp);
+  ASSERT_TRUE(res.found);
+  EXPECT_FALSE(isSegmentInCollision({0.0, 0.0}, {0.20 * res.vel.x / std::hypot(res.vel.x, res.vel.y), 0.20 * res.vel.y / std::hypot(res.vel.x, res.vel.y)}, tight_corridor, 253, 0.05, true));
+}
+
+TEST(PursuitGeometryTest, LookaheadVelocityProfileBrakesEarlierWithLeadTimeWithoutCuttingStraightTopSpeed)
+{
+  // Straightaway far from any turn keeps full 6.0 m/s even with brake_lead_time_sec active.
+  const auto straight = makeStraightPath(0.0, 0.0, 8.0, 0.0, 0.1);
+  const auto s_cum = computeCumulativeArcLengths(straight);
+  LookaheadVelocityProfileParams vp;
+  vp.max_vel = 6.0;
+  vp.min_vel = 1.1;
+  vp.curvature_min = 0.50;
+  vp.max_lat_accel = 3.15;
+  vp.max_decel = 2.75;
+  vp.horizon_m = 5.6;
+  vp.brake_lead_dist_m = 0.20;
+  vp.brake_lead_time_sec = 0.30;
+  vp.current_speed = 4.0;
+  EXPECT_NEAR(computeLookaheadVelocityLimit(straight, s_cum, vp), 6.0, 1e-6);
+
+  // Approaching a 90-deg turn 2.5 m ahead: lead time yields strictly lower cap than lead=0.
+  const auto corner = makeRightAnglePath(2.5, 2.5, 0.05);
+  const auto c_cum = computeCumulativeArcLengths(corner);
+  LookaheadVelocityProfileParams vp_no_lead = vp;
+  vp_no_lead.brake_lead_dist_m = 0.0;
+  vp_no_lead.brake_lead_time_sec = 0.0;
+  const double v_no_lead = computeLookaheadVelocityLimit(corner, c_cum, vp_no_lead);
+  const double v_with_lead = computeLookaheadVelocityLimit(corner, c_cum, vp);
+  EXPECT_LT(v_with_lead, v_no_lead - 0.15);
+  EXPECT_GE(v_with_lead, vp.min_vel);
+}
+
+TEST(PursuitGeometryTest, LookaheadVelocityProfileGoalStopEnforcesSmoothBrakingToEndVel)
+{
+  LookaheadVelocityProfileParams vp;
+  vp.max_vel = 6.0;
+  vp.min_vel = 1.1;
+  vp.max_lat_accel = 3.15;
+  vp.max_decel = 2.75;
+  vp.horizon_m = 5.6;
+  vp.enforce_end_stop = true;
+  vp.goal_max_decel = 1.90;
+  vp.end_vel = 0.35;
+  vp.goal_stop_margin_m = 0.35;
+
+  double prev_cap = 1e9;
+  for (double len : {5.0, 3.0, 1.5, 0.6, 0.3}) {
+    const auto path = makeStraightPath(0.0, 0.0, len, 0.0, 0.05);
+    const auto cum = computeCumulativeArcLengths(path);
+    const double cap = computeLookaheadVelocityLimit(path, cum, vp);
+    EXPECT_LE(cap, prev_cap + 1e-6);
+    prev_cap = cap;
+  }
+  EXPECT_NEAR(prev_cap, 0.35, 1e-6);
+
+  // Even a 2-point final straight segment brakes cleanly to end_vel.
+  const std::vector<Point2D> short_seg{{0.0, 0.0}, {0.20, 0.0}};
+  const auto short_cum = computeCumulativeArcLengths(short_seg);
+  EXPECT_NEAR(computeLookaheadVelocityLimit(short_seg, short_cum, vp), 0.35, 1e-6);
+}
+
+TEST(PursuitGeometryTest, ActiveReverseBrakingFiresOppositeMotionOnOverspeedAndIsSilentDuringAccelOrStop)
+{
+  ActiveReverseBrakeParams bp;
+  bp.enabled = true;
+  bp.kp = 3.0;
+  bp.overspeed_deadband = 0.18;
+  bp.min_meas_speed = 0.25;
+  bp.max_reverse_vel = 4.5;
+  bp.max_total_vel = 6.0;
+
+  // (a) Forward acceleration: unchanged
+  const auto accel = applyActiveReverseBraking({6.0, 0.0}, {2.0, 0.0}, bp);
+  EXPECT_NEAR(accel.x, 6.0, 1e-6);
+  EXPECT_NEAR(accel.y, 0.0, 1e-6);
+
+  // (b) Finish / ramp overspeed: commands strong negative braking clamped at -max_reverse_vel
+  const auto stop_brake = applyActiveReverseBraking({0.4, 0.0}, {4.0, 0.0}, bp);
+  EXPECT_NEAR(stop_brake.x, -4.5, 1e-6);
+  EXPECT_NEAR(stop_brake.y, 0.0, 1e-6);
+
+  // (c) Hot 90-deg turn entry: preserves lateral velocity while reversing longitudinal overspeed
+  const auto turn_brake = applyActiveReverseBraking({0.0, 1.2}, {3.0, 0.0}, bp);
+  EXPECT_LT(turn_brake.x, -3.0);
+  EXPECT_NEAR(turn_brake.y, 1.2, 1e-6);
+
+  // (d) Near-stop: silent, never pushes backward from rest
+  const auto near_stop = applyActiveReverseBraking({0.35, 0.0}, {0.15, 0.0}, bp);
+  EXPECT_NEAR(near_stop.x, 0.35, 1e-6);
+  EXPECT_NEAR(near_stop.y, 0.0, 1e-6);
+}
+
+TEST(PursuitGeometryTest, ShiftAndPrunePathForPoseLeadAdvancesStraightPathAndRespectsClampAndHairpinBound)
+{
+  // Straight path: 0.50 m forward lead shifts origin to x=0.50 -> remaining length ~4.50 m
+  const auto straight = makeStraightPath(0.0, 0.0, 5.0, 0.0, 0.05);
+  const auto shifted = shiftAndPrunePathForPoseLead(straight, {0.50, 0.0}, 0.70);
+  ASSERT_GE(shifted.size(), 2u);
+  EXPECT_NEAR(shifted.front().x, 0.0, 0.03);
+  EXPECT_NEAR(shifted.front().y, 0.0, 1e-6);
+  EXPECT_NEAR(computeCumulativeArcLengths(shifted).back(), 4.50, 0.05);
+
+  // Huge lead offset clamps cleanly to max_lead_dist_m=0.70 -> remaining length ~4.30 m
+  const auto clamped = shiftAndPrunePathForPoseLead(straight, {5.0, 0.0}, 0.70);
+  ASSERT_GE(clamped.size(), 2u);
+  EXPECT_NEAR(clamped.front().x, 0.0, 0.03);
+  EXPECT_NEAR(computeCumulativeArcLengths(clamped).back(), 4.30, 0.05);
+
+  // Tight U-turn hairpin (lane 1 at y=0, parallel return lane at y=0.30): bounded search never skips lane 1
+  auto hairpin = makeStraightPath(0.0, 0.0, 1.5, 0.0, 0.05);
+  auto leg_up = makeStraightPath(1.5, 0.0, 1.5, 0.30, 0.05);
+  auto leg_back = makeStraightPath(1.5, 0.30, 0.0, 0.30, 0.05);
+  hairpin.insert(hairpin.end(), leg_up.begin() + 1, leg_up.end());
+  hairpin.insert(hairpin.end(), leg_back.begin() + 1, leg_back.end());
+  const auto hp_shifted = shiftAndPrunePathForPoseLead(hairpin, {0.40, 0.0}, 0.70);
+  ASSERT_GE(hp_shifted.size(), 2u);
+  EXPECT_NEAR(hp_shifted.front().x, 0.0, 0.03);
+  EXPECT_NEAR(hp_shifted.front().y, 0.0, 1e-6);
+}

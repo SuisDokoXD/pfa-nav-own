@@ -29,6 +29,12 @@ from rclpy.time import Time
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from mission_supervisor import (
+    MissionWatchdog,
+    advance_index_skipping_attached_waits,
+    parse_standoff_radii,
+    sample_standoff_goals,
+)
 from route_contract import (
     ROUTE_FORMAT,
     ROUTE_FORMAT_V1,
@@ -188,6 +194,13 @@ class OnlineSlamGoal(Node):
         record_only=False,
         auto_aim_topic="/auto_aim_enable",
         auto_aim_gate=True,
+        waypoint_timeout_sec=45.0,
+        stuck_window_sec=12.0,
+        stuck_min_progress_m=0.35,
+        max_waypoint_retries=2,
+        retry_backoff_sec=2.0,
+        standoff_radii=(0.45, 0.75, 1.0),
+        on_waypoint_failure="skip",
     ):
         super().__init__("online_slam_goal")
         self.goal_x = None if x is None else float(x)
@@ -217,6 +230,7 @@ class OnlineSlamGoal(Node):
         self.map_frame = map_frame
         self.base_frame = base_frame
         self.latest_map = None
+        self.latest_costmap = None
         self.current_map_id = None
         self.goal_sent = False
         self.finished = False
@@ -226,6 +240,27 @@ class OnlineSlamGoal(Node):
         self.active_goal_terminal_handled = False
         self.active_goal_sent_at = None
         self.active_goal_wait_warning_sent = False
+        self.waypoint_timeout_sec = float(waypoint_timeout_sec)
+        self.stuck_window_sec = float(stuck_window_sec)
+        self.stuck_min_progress_m = float(stuck_min_progress_m)
+        self.max_waypoint_retries = max(0, int(max_waypoint_retries))
+        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self.standoff_radii = tuple(float(r) for r in standoff_radii)
+        self.on_waypoint_failure = (
+            on_waypoint_failure if self.route_steps else "abort"
+        )
+        self.waypoint_attempt_index = 0
+        self.standoff_candidates = []
+        self.active_send_goal = None
+        self.retry_after_time = None
+        self.failed_waypoints = []
+        self.succeeded_waypoints = 0
+        self.watchdog = MissionWatchdog(
+            accept_timeout_sec=20.0,
+            stuck_window_sec=self.stuck_window_sec,
+            stuck_min_progress_m=self.stuck_min_progress_m,
+            waypoint_timeout_sec=self.waypoint_timeout_sec,
+        )
         self.start_time = self.get_clock().now()
 
         # /map 是 latched(transient_local) 话题：用默认 volatile 订阅会漏掉
@@ -235,6 +270,12 @@ class OnlineSlamGoal(Node):
         map_qos.reliability = QoSReliabilityPolicy.RELIABLE
         self.map_sub = self.create_subscription(
             OccupancyGrid, "map", self.map_callback, map_qos
+        )
+        costmap_qos = QoSProfile(depth=1)
+        costmap_qos.durability = QoSDurabilityPolicy.VOLATILE
+        costmap_qos.reliability = QoSReliabilityPolicy.RELIABLE
+        self.costmap_sub = self.create_subscription(
+            OccupancyGrid, "global_costmap/costmap", self.costmap_callback, costmap_qos
         )
         self.game_status_sub = None
         self.game_status_type = None
@@ -326,6 +367,49 @@ class OnlineSlamGoal(Node):
         except (TypeError, ValueError) as exc:
             self.current_map_id = None
             self.get_logger().warn(f"无法计算 /map 身份: {exc}")
+
+    def costmap_callback(self, msg):
+        self.latest_costmap = msg
+
+    def _now_sec(self):
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def _get_watchdog(self):
+        wd = getattr(self, "watchdog", None)
+        if wd is None:
+            wd = MissionWatchdog(
+                accept_timeout_sec=20.0,
+                stuck_window_sec=float(getattr(self, "stuck_window_sec", 12.0)),
+                stuck_min_progress_m=float(getattr(self, "stuck_min_progress_m", 0.35)),
+                waypoint_timeout_sec=float(getattr(self, "waypoint_timeout_sec", 45.0)),
+            )
+            self.watchdog = wd
+        return wd
+
+    def _lookup_robot_xy_in_map(self):
+        tf_buffer = getattr(self, "tf_buffer", None)
+        if tf_buffer is None:
+            return None
+        try:
+            tf_msg = tf_buffer.lookup_transform(
+                self.map_frame,
+                self.base_frame,
+                Time(),
+                timeout=Duration(seconds=0.05),
+            )
+            tr = tf_msg.transform.translation
+            return float(tr.x), float(tr.y)
+        except TransformException:
+            return None
+
+    def _cancel_active_goal_async(self):
+        handle = getattr(self, "active_goal_handle", None)
+        if handle is None:
+            return
+        try:
+            handle.cancel_goal_async()
+        except Exception as exc:  # noqa: BLE001 - best-effort cancel
+            self.get_logger().warn(f"取消卡死目标失败: {exc}")
 
     def game_status_callback(self, msg):
         if self.start_allowed:
@@ -534,6 +618,11 @@ class OnlineSlamGoal(Node):
         self.goal_yaw = step["yaw"]
         self.current_goal_name = step["name"]
         self.goal_sent = False
+        self.waypoint_attempt_index = 0
+        self.standoff_candidates = []
+        self.active_send_goal = None
+        self.retry_after_time = None
+        self._get_watchdog().stop()
         self.start_time = self.get_clock().now()
         self.set_auto_aim(False)
         self.get_logger().info(
@@ -601,6 +690,9 @@ class OnlineSlamGoal(Node):
             return
         if self.goal_x is None or self.goal_y is None:
             return
+        retry_after = getattr(self, "retry_after_time", None)
+        if retry_after is not None and self.get_clock().now() < retry_after:
+            return
         elapsed = (self.get_clock().now() - self.start_time).nanoseconds / 1e9
         if self.latest_map is None:
             if int(elapsed) % 5 == 0:
@@ -630,6 +722,9 @@ class OnlineSlamGoal(Node):
                 )
             return
         goal_x, goal_y, goal_yaw = goal
+        active_override = getattr(self, "active_send_goal", None)
+        if active_override is not None:
+            goal_x, goal_y, goal_yaw = active_override
         if not self.map_contains_goal(goal_x, goal_y):
             if self.route_map_id is not None:
                 if int(elapsed) % 5 == 0:
@@ -687,6 +782,7 @@ class OnlineSlamGoal(Node):
         self.active_goal_terminal_handled = False
         self.active_goal_sent_at = self.get_clock().now()
         self.active_goal_wait_warning_sent = False
+        self._get_watchdog().start(self._now_sec())
         future = self.nav_client.send_goal_async(
             goal,
             feedback_callback=self.feedback_callback,
@@ -698,6 +794,7 @@ class OnlineSlamGoal(Node):
 
     def feedback_callback(self, feedback_msg):
         distance = feedback_msg.feedback.distance_remaining
+        self._get_watchdog().on_feedback(self._now_sec(), distance)
         prefix = ""
         if self.route_steps:
             prefix = f"路线点 {self.route_index + 1}/{len(self.route_steps)} "
@@ -716,13 +813,14 @@ class OnlineSlamGoal(Node):
                 )
             else:
                 self.get_logger().error(f"发送目标失败: {exc}")
-                self.finish_route(success=False)
+                self.handle_goal_failure(f"发送目标失败: {exc}")
             return
         if not goal_handle.accepted:
             self.get_logger().error("Nav2 拒绝了目标")
-            self.finish_route(success=False)
+            self.handle_goal_failure("Nav2 拒绝目标")
             return
         self.active_goal_handle = goal_handle
+        self._get_watchdog().mark_accepted(self._now_sec())
         self.get_logger().info("Nav2 已接受目标，等待结果")
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
@@ -747,6 +845,7 @@ class OnlineSlamGoal(Node):
             ):
                 if not self.active_goal_status_seen:
                     self.active_goal_status_seen = True
+                    self._get_watchdog().mark_accepted(self._now_sec())
                     self.get_logger().warn(
                         "已从 Nav2 action status 确认目标正在执行；"
                         "若 goal response 丢失，将依据状态话题推进路线"
@@ -763,27 +862,35 @@ class OnlineSlamGoal(Node):
     def check_action_progress(self):
         if self.active_goal_uuid is None or self.active_goal_terminal_handled:
             return
+        wd = self._get_watchdog()
+        if not wd.active and getattr(self, "active_goal_sent_at", None) is not None:
+            wd.start(self.active_goal_sent_at.nanoseconds / 1e9)
+            if self.active_goal_status_seen or getattr(self, "active_goal_handle", None) is not None:
+                wd.mark_accepted(self._now_sec())
+        fault_code, reason = wd.check(self._now_sec())
+        if fault_code is not None:
+            self.get_logger().error(f"任务看门狗触发 [{fault_code}]: {reason}；取消当前目标并恢复")
+            self.active_goal_terminal_handled = True
+            self._cancel_active_goal_async()
+            self.active_goal_uuid = None
+            self.active_goal_handle = None
+            wd.stop()
+            self.handle_goal_failure(reason)
+            return
         if (
-            self.active_goal_status_seen
-            or getattr(self, "active_goal_handle", None) is not None
+            not self.active_goal_status_seen
+            and getattr(self, "active_goal_handle", None) is None
+            and getattr(self, "active_goal_sent_at", None) is not None
         ):
-            return
-        elapsed = (
-            self.get_clock().now() - self.active_goal_sent_at
-        ).nanoseconds / 1e9
-        if elapsed >= 20.0:
-            self.get_logger().error(
-                f"已等待 {elapsed:.1f}s 仍未收到该目标的 response/status；"
-                "判定发送超时并结束当前路线"
-            )
-            self.finish_route(success=False)
-            return
-        if not self.active_goal_wait_warning_sent and elapsed >= 5.0:
-            self.active_goal_wait_warning_sent = True
-            self.get_logger().warn(
-                f"已等待 {elapsed:.1f}s，尚未收到该目标的 response/status；"
-                "不会重复发送目标，继续监听 Nav2 状态"
-            )
+            elapsed = (
+                self.get_clock().now() - self.active_goal_sent_at
+            ).nanoseconds / 1e9
+            if not self.active_goal_wait_warning_sent and elapsed >= 5.0:
+                self.active_goal_wait_warning_sent = True
+                self.get_logger().warn(
+                    f"已等待 {elapsed:.1f}s，尚未收到该目标的 response/status；"
+                    "不会重复发送目标，继续监听 Nav2 状态"
+                )
 
     def result_callback(self, future, goal_uuid_key):
         if goal_uuid_key != self.active_goal_uuid:
@@ -799,10 +906,80 @@ class OnlineSlamGoal(Node):
                 )
             else:
                 self.get_logger().error(f"读取导航结果失败: {exc}")
-                self.finish_route(success=False)
+                self.handle_goal_failure(f"读取导航结果失败: {exc}")
             return
 
         self.complete_active_goal(status, "result")
+
+    def handle_goal_failure(self, reason):
+        self.set_auto_aim(False)
+        self._get_watchdog().stop()
+        self.active_goal_uuid = None
+        self.active_goal_handle = None
+        self.active_goal_status_seen = False
+
+        max_retries = int(getattr(self, "max_waypoint_retries", 0))
+        attempt_idx = int(getattr(self, "waypoint_attempt_index", 0))
+        policy = getattr(self, "on_waypoint_failure", "abort")
+
+        if attempt_idx < max_retries:
+            self.waypoint_attempt_index = attempt_idx + 1
+            if not getattr(self, "standoff_candidates", None):
+                base_goal = self.goal_in_map()
+                if base_goal is not None:
+                    self.standoff_candidates = sample_standoff_goals(
+                        base_goal[0],
+                        base_goal[1],
+                        base_goal[2],
+                        robot_xy=self._lookup_robot_xy_in_map(),
+                        static_map=getattr(self, "latest_map", None),
+                        costmap=getattr(self, "latest_costmap", None),
+                        radii=getattr(self, "standoff_radii", (0.45, 0.75, 1.0)),
+                    )
+            if self.standoff_candidates:
+                self.active_send_goal = self.standoff_candidates.pop(0)
+                gx, gy, _ = self.active_send_goal
+                target_desc = f"径向让位点 ({gx:.2f}, {gy:.2f})"
+            else:
+                self.active_send_goal = None
+                target_desc = "原始目标点"
+            backoff = float(getattr(self, "retry_backoff_sec", 2.0))
+            self.retry_after_time = self.get_clock().now() + Duration(seconds=backoff)
+            self.goal_sent = False
+            self.active_goal_terminal_handled = False
+            self.get_logger().warn(
+                f"目标失败（{reason}），将在 {backoff:.1f}s 后进行第 "
+                f"{self.waypoint_attempt_index}/{max_retries} 次重试 -> {target_desc}"
+            )
+            return
+
+        if self.route_steps and policy == "skip":
+            failed_idx = self.route_index
+            if not hasattr(self, "failed_waypoints"):
+                self.failed_waypoints = []
+            self.failed_waypoints.append(
+                {"route_index": failed_idx, "name": self.current_goal_name, "reason": reason}
+            )
+            next_idx = advance_index_skipping_attached_waits(self.route_steps, failed_idx)
+            skipped_waits = max(0, next_idx - (failed_idx + 1))
+            wait_note = f"（并跳过紧随其后的 {skipped_waits} 个等待/自瞄块）" if skipped_waits else ""
+            self.get_logger().error(
+                f"路线步骤 {failed_idx + 1}/{len(self.route_steps)} ({self.current_goal_name}) "
+                f"重试耗尽（{reason}），跳过该点{wait_note}"
+            )
+            if next_idx < len(self.route_steps):
+                self.route_index = next_idx
+                self.load_waypoint(self.route_steps[next_idx])
+                return
+            succeeded = int(getattr(self, "succeeded_waypoints", 0))
+            self.finish_route(success=(succeeded > 0))
+            return
+
+        if self.route_steps:
+            self.get_logger().error(
+                f"路线在第 {self.route_index + 1} 个步骤停止，不会跳过失败点"
+            )
+        self.finish_route(success=False)
 
     def complete_active_goal(self, status, source):
         # A terminal status can arrive through both the result future and the
@@ -813,16 +990,20 @@ class OnlineSlamGoal(Node):
         self.get_logger().info(f"导航结束，状态码: {status}（来源: {source}）")
         self.active_goal_uuid = None
         self.active_goal_handle = None
+        self._get_watchdog().stop()
 
-        if status == GoalStatus.STATUS_SUCCEEDED and self.route_steps:
-            self.advance_route()
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.succeeded_waypoints = int(getattr(self, "succeeded_waypoints", 0)) + 1
+            self.active_send_goal = None
+            self.standoff_candidates = []
+            self.retry_after_time = None
+            if self.route_steps:
+                self.advance_route()
+                return
+            self.finish_route(success=True)
             return
 
-        if self.route_steps:
-            self.get_logger().error(
-                f"路线在第 {self.route_index + 1} 个步骤停止，不会跳过失败点"
-            )
-        self.finish_route(success=(status == GoalStatus.STATUS_SUCCEEDED))
+        self.handle_goal_failure(f"Nav2 终态={status} ({source})")
 
 
 def main():
@@ -906,7 +1087,52 @@ def main():
         action="store_true",
         help="即使路线含 auto_aim 等待块也不发布自瞄门控",
     )
+    parser.add_argument(
+        "--waypoint-timeout-sec",
+        type=float,
+        default=45.0,
+        help="单点导航执行硬超时秒数（<=0 关闭）",
+    )
+    parser.add_argument(
+        "--stuck-window-sec",
+        type=float,
+        default=12.0,
+        help="滑动窗口停滞/震荡检测时间（<=0 关闭）",
+    )
+    parser.add_argument(
+        "--stuck-min-progress-m",
+        type=float,
+        default=0.35,
+        help="停滞检测要求的最短净剩余距离缩减量（米）",
+    )
+    parser.add_argument(
+        "--max-waypoint-retries",
+        type=int,
+        default=2,
+        help="单点失败/卡死最大重试次数（默认 2，0 为不重试）",
+    )
+    parser.add_argument(
+        "--retry-backoff-sec",
+        type=float,
+        default=2.0,
+        help="重试前退避等待秒数",
+    )
+    parser.add_argument(
+        "--standoff-radii",
+        default="0.45,0.75,1.0",
+        help="目标被占时径向让位采样半径列表（逗号分隔，单位米）",
+    )
+    parser.add_argument(
+        "--on-waypoint-failure",
+        choices=("skip", "abort"),
+        default="skip",
+        help="路线模式重试耗尽后策略：skip 跳过失败点及紧跟等待块 / abort 终止路线",
+    )
     args, ros_args = parser.parse_known_args()
+    try:
+        standoff_radii = parse_standoff_radii(args.standoff_radii)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.use_saved_goal and args.use_saved_route:
         parser.error("--use-saved-goal 和 --use-saved-route 不能同时使用")
 
@@ -1007,6 +1233,13 @@ def main():
         record_only=args.record_only,
         auto_aim_topic=args.auto_aim_topic,
         auto_aim_gate=not args.no_auto_aim_gate,
+        waypoint_timeout_sec=args.waypoint_timeout_sec,
+        stuck_window_sec=args.stuck_window_sec,
+        stuck_min_progress_m=args.stuck_min_progress_m,
+        max_waypoint_retries=args.max_waypoint_retries,
+        retry_backoff_sec=args.retry_backoff_sec,
+        standoff_radii=standoff_radii,
+        on_waypoint_failure=args.on_waypoint_failure,
     )
     # 接管 SIGINT/SIGTERM：rclpy 默认处理会先关闭 context，导致收尾的
     # 那批 false 发不出去。这里改成置标志、由主循环正常退出。

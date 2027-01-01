@@ -3,7 +3,7 @@
 # 自动循环导航 - 从文件读取目标点并自动循环导航
 import rclpy
 from rclpy.node import Node
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from collections import deque
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Path
@@ -12,17 +12,19 @@ from nav2_msgs.action import NavigateToPose, NavigateThroughPoses
 from rcl_interfaces.msg import Log
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, QoSReliabilityPolicy
 from rclpy.time import Time
 from std_msgs.msg import Float32, UInt8
 from tf2_ros import Buffer, TransformException, TransformListener
 from tf2_msgs.msg import TFMessage
+from mission_supervisor import MissionWatchdog, sample_standoff_goals
 from route_contract import (
     map_id_matches,
     map_metadata_from_occupancy,
     parse_yaml_map_header,
 )
 from route_session import is_session_route
+import uuid
 import yaml
 import argparse
 import time
@@ -210,8 +212,9 @@ class AutoNavNode(Node):
             required_ids = {
                 self.judge_home_id,
                 self.judge_remote_id,
-                *STRAIGHT_WAYPOINT_IDS,
             }
+            if enable_straight:
+                required_ids.update(STRAIGHT_WAYPOINT_IDS)
             for waypoint_id in sorted(required_ids):
                 if waypoint_id < 1 or waypoint_id > len(self.waypoints):
                     raise ValueError(
@@ -306,8 +309,25 @@ class AutoNavNode(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             history=HistoryPolicy.KEEP_LAST,
         )
+        self.latest_map = None
+        self.latest_costmap = None
         self.map_sub = self.create_subscription(
             OccupancyGrid, 'map', self.map_callback, map_qos
+        )
+        costmap_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.VOLATILE,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+        self.costmap_sub = self.create_subscription(
+            OccupancyGrid, 'global_costmap/costmap', self.costmap_callback, costmap_qos
+        )
+        self.action_status_sub = self.create_subscription(
+            GoalStatusArray,
+            'navigate_to_pose/_action/status',
+            self.action_status_callback,
+            10,
         )
 
         path_qos = QoSProfile(
@@ -332,9 +352,10 @@ class AutoNavNode(Node):
         )
 
         # 固定使用 YAML 中的 Waypoint_2 和 Waypoint_3 做直行校准段。
+        # /judge 模式默认走 Nav2 + TunnelAssistController，不再强制开启开环直行接管。
         self.calibration_transitions = set(STRAIGHT_TRANSITIONS)
         self.straight_enabled = (
-            (bool(enable_straight) or self.judge_enabled) and
+            bool(enable_straight) and
             abs(straight_distance) > 0.0
         )
         self.straight_speed = abs(straight_speed)
@@ -405,8 +426,23 @@ class AutoNavNode(Node):
         self.current_goal_handle = None
         self.goal_sequence = 0
         self.active_goal_sequence = None
+        self.active_goal_uuid = None
+        self.active_goal_terminal_handled = False
+        self.pending_judge_command = None
         self.ignored_goal_sequences = set()
         self.judge_ignored_goal_sequences = set()
+        self.retry_after_monotonic = 0.0
+        self.retry_backoff_sec = 2.0
+        self.terminal_retry_backoff_sec = 5.0
+        self.standoff_radii = (0.45, 0.75, 1.0)
+        self.standoff_candidates = []
+        self.active_send_goal = None
+        self.watchdog = MissionWatchdog(
+            accept_timeout_sec=20.0,
+            stuck_window_sec=12.0,
+            stuck_min_progress_m=0.35,
+            waypoint_timeout_sec=45.0,
+        )
         self.pending_straight_handoff_next_idx = None
         self.straight_handoff_cancel_requested = False
         self.straight_path_indices = None
@@ -458,6 +494,7 @@ class AutoNavNode(Node):
 
         # 启动导航循环定时器
         self.timer = self.create_timer(1.0, self.navigation_loop)
+        self.action_watchdog_timer = self.create_timer(1.0, self.action_watchdog_loop)
         self.straight_handoff_timer = self.create_timer(0.2, self.straight_handoff_loop)
         self.calibration_timer = self.create_timer(0.05, self.calibration_loop)
         self.base_wait_timer = self.create_timer(0.1, self.base_wait_loop)
@@ -530,13 +567,9 @@ class AutoNavNode(Node):
             self.get_logger().warn(f"  [{level_name}] [{node_name}]: {text}")
 
     def judge_callback(self, msg):
-        """接收裁判指令：0 回 home_id，1 去 remote_id。直行校准及等待期忽略新指令。"""
+        """接收裁判指令：0 回 home_id，1 去 remote_id。忙碌期间锁存最新指令，绝不丢失。"""
         command = int(msg.data)
-        if command == 0:
-            target_id = self.judge_home_id
-        elif command == 1:
-            target_id = self.judge_remote_id
-        else:
+        if command not in (0, 1):
             self.get_logger().warn(f"忽略 /judge 未知值: {command}")
             return
 
@@ -544,17 +577,32 @@ class AutoNavNode(Node):
             self.get_logger().warn("整条路线模式下忽略 /judge 指令")
             return
         if self.calibrating or self.base_waiting or self.extra_straight_waiting:
+            self.pending_judge_command = command
             self.get_logger().warn(
-                f"直线校准或静止等待中忽略 /judge={command}，当前段完成后继续响应"
+                f"直线校准或静止等待中锁存最新 /judge={command}，当前段完成后立即执行"
             )
             return
 
+        self.dispatch_judge_command(command)
+
+    def dispatch_judge_command(self, command):
+        target_id = self.judge_home_id if command == 0 else self.judge_remote_id
         current_id = self.current_route_start_id()
         route_ids = self.build_judge_route(current_id, target_id)
         if not route_ids:
             return
-
         self.activate_judge_route(route_ids, command)
+
+    def flush_pending_judge_command(self):
+        pending = getattr(self, 'pending_judge_command', None)
+        if pending is None:
+            return False
+        if self.calibrating or self.base_waiting or self.extra_straight_waiting:
+            return False
+        self.pending_judge_command = None
+        self.get_logger().info(f"派发忙碌期间锁存的 /judge={pending} 指令")
+        self.dispatch_judge_command(pending)
+        return True
 
     def current_route_start_id(self):
         if self.last_passed_waypoint_id is not None:
@@ -591,16 +639,33 @@ class AutoNavNode(Node):
         self.targets = [waypoint_id - 1 for waypoint_id in route_ids]
         self.judge_control_active = True
         self.retry_count = 0
+        self.standoff_candidates = []
+        self.active_send_goal = None
+        self.retry_after_monotonic = 0.0
         self.last_passed_waypoint_id = route_ids[0]
         self.previous_idx_for_navigation = None
 
         if len(route_ids) == 1:
             self.current_idx = 0
-            self.judge_idle = False
             self.sending = False
-            self.get_logger().info(
-                f"/judge={command}: 已在目标航点 {route_ids[0]}，继续发布该目标"
-            )
+            wp = self.waypoints[self.targets[0]]
+            wx, wy = float(wp['Pos_x']), float(wp['Pos_y'])
+            already_there = False
+            try:
+                rx, ry, _ = self.lookup_frame_pose(self.position_frame)
+                already_there = math.hypot(rx - wx, ry - wy) <= 0.30
+            except Exception:
+                already_there = False
+            if already_there:
+                self.judge_idle = True
+                self.get_logger().info(
+                    f"/judge={command}: 已在目标航点 {route_ids[0]} 附近 (<=0.30m)，保持待命"
+                )
+            else:
+                self.judge_idle = False
+                self.get_logger().info(
+                    f"/judge={command}: 偏离目标航点 {route_ids[0]} (>0.30m)，补发一次纠偏"
+                )
             return
 
         self.current_idx = 1
@@ -616,6 +681,11 @@ class AutoNavNode(Node):
         if old_sequence is not None:
             self.judge_ignored_goal_sequences.add(old_sequence)
             self.active_goal_sequence = None
+        self.active_goal_uuid = None
+        self.active_goal_terminal_handled = False
+        wd = getattr(self, 'watchdog', None)
+        if wd is not None:
+            wd.stop()
 
         goal_handle = self.current_goal_handle
         self.current_goal_handle = None
@@ -851,9 +921,166 @@ class AutoNavNode(Node):
         
         return targets
 
+    def _get_watchdog(self):
+        wd = getattr(self, 'watchdog', None)
+        if wd is None:
+            wd = MissionWatchdog(
+                accept_timeout_sec=20.0,
+                stuck_window_sec=12.0,
+                stuck_min_progress_m=0.35,
+                waypoint_timeout_sec=45.0,
+            )
+            self.watchdog = wd
+        return wd
+
+    def _clear_active_goal_state(self):
+        self.current_goal_handle = None
+        self.active_goal_sequence = None
+        self.active_goal_uuid = None
+        self._get_watchdog().stop()
+
+    def _advance_after_skip(self):
+        self.retry_count = 0
+        self.standoff_candidates = []
+        self.active_send_goal = None
+        self.retry_after_monotonic = 0.0
+        self.previous_idx_for_navigation = None
+        if self.judge_control_active:
+            self.current_idx = min(self.current_idx + 1, len(self.targets) - 1)
+        else:
+            self.current_idx = (self.current_idx + 1) % len(self.targets)
+        self.sending = False
+
+    def handle_waypoint_failure(self, reason):
+        """Bounded retry with backoff & radial standoff sampling, then skip stuck points."""
+        self._clear_active_goal_state()
+        self.retry_count = int(getattr(self, 'retry_count', 0)) + 1
+        max_retry = int(getattr(self, 'max_retry', 3))
+        wp = self.waypoints[self.targets[self.current_idx]]
+        wp_name = wp.get('Name', f'Waypoint_{self.targets[self.current_idx]+1}')
+        is_terminal_judge = (
+            getattr(self, 'judge_control_active', False)
+            and self.current_idx >= len(self.targets) - 1
+        )
+        can_skip = (
+            (not getattr(self, 'judge_control_active', False) and len(self.targets) > 1)
+            or (getattr(self, 'judge_control_active', False) and not is_terminal_judge)
+        )
+
+        if self.retry_count >= max_retry:
+            if can_skip:
+                self.get_logger().error(
+                    f"航点 {wp_name} 连续 {self.retry_count} 次失败（{reason}），跳过并前往下一航点"
+                )
+                self._advance_after_skip()
+                return
+            backoff = float(getattr(self, 'terminal_retry_backoff_sec', 5.0))
+            self.retry_count = 0
+            self.standoff_candidates = []
+            self.active_send_goal = None
+            self.retry_after_monotonic = time.monotonic() + backoff
+            self.sending = False
+            self.get_logger().error(
+                f"终点航点 {wp_name} 连续 {max_retry} 次失败（{reason}），"
+                f"退避 {backoff:.1f}s 后轮换让位点重试"
+            )
+            return
+
+        if not getattr(self, 'standoff_candidates', None):
+            gx, gy = float(wp['Pos_x']), float(wp['Pos_y'])
+            gyaw = self.quaternion_values_to_yaw(
+                float(wp.get('Ori_x', 0.0)),
+                float(wp.get('Ori_y', 0.0)),
+                float(wp.get('Ori_z', 0.0)),
+                float(wp.get('Ori_w', 1.0)),
+            )
+            robot_xy = None
+            try:
+                rx, ry, _ = self.lookup_frame_pose(self.position_frame)
+                robot_xy = (rx, ry)
+            except Exception:
+                robot_xy = None
+            self.standoff_candidates = sample_standoff_goals(
+                gx,
+                gy,
+                gyaw,
+                robot_xy=robot_xy,
+                static_map=getattr(self, 'latest_map', None),
+                costmap=getattr(self, 'latest_costmap', None),
+                radii=getattr(self, 'standoff_radii', (0.45, 0.75, 1.0)),
+            )
+        if self.standoff_candidates:
+            self.active_send_goal = self.standoff_candidates.pop(0)
+            sx, sy, _ = self.active_send_goal
+            desc = f"让位点 ({sx:.2f}, {sy:.2f})"
+        else:
+            self.active_send_goal = None
+            desc = "原始航点"
+        backoff = float(getattr(self, 'retry_backoff_sec', 2.0))
+        self.retry_after_monotonic = time.monotonic() + backoff
+        self.sending = False
+        self.get_logger().warn(
+            f"航点 {wp_name} 失败（{reason}），{backoff:.1f}s 后第 "
+            f"{self.retry_count}/{max_retry} 次重试 -> {desc}"
+        )
+
+    def feedback_callback(self, feedback_msg, goal_sequence):
+        if goal_sequence != self.active_goal_sequence:
+            return
+        self._get_watchdog().on_feedback(
+            time.monotonic(), feedback_msg.feedback.distance_remaining
+        )
+
+    def action_status_callback(self, msg):
+        uuid_key = getattr(self, 'active_goal_uuid', None)
+        seq = self.active_goal_sequence
+        if uuid_key is None or seq is None or getattr(self, 'active_goal_terminal_handled', False):
+            return
+        for item in msg.status_list:
+            if bytes(item.goal_info.goal_id.uuid) != uuid_key:
+                continue
+            status = item.status
+            if status in (
+                GoalStatus.STATUS_ACCEPTED,
+                GoalStatus.STATUS_EXECUTING,
+                GoalStatus.STATUS_CANCELING,
+            ):
+                self._get_watchdog().mark_accepted(time.monotonic())
+                return
+            if status in (
+                GoalStatus.STATUS_SUCCEEDED,
+                GoalStatus.STATUS_CANCELED,
+                GoalStatus.STATUS_ABORTED,
+            ):
+                self.complete_goal_status(status, seq, 'action status')
+                return
+
+    def action_watchdog_loop(self):
+        if not self.sending or self.active_goal_sequence is None:
+            return
+        if getattr(self, 'active_goal_terminal_handled', False):
+            return
+        fault_code, reason = self._get_watchdog().check(time.monotonic())
+        if fault_code is None:
+            return
+        self.get_logger().error(
+            f"auto_nav_su 看门狗触发 [{fault_code}]: {reason}；取消当前目标并恢复"
+        )
+        self.active_goal_terminal_handled = True
+        handle = self.current_goal_handle
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception as exc:
+                self.get_logger().warn(f"取消卡死目标失败: {exc}")
+        self.handle_waypoint_failure(reason)
+
     def send_goal(self, waypoint_idx):
         """发送导航目标点"""
         if self.sending:
+            return
+        if not self.nav_ac.server_is_ready():
+            self.get_logger().warn("navigate_to_pose action server 尚未就绪，稍后重试")
             return
         self.current_goal_handle = None
         self.pending_straight_handoff_next_idx = None
@@ -861,20 +1088,36 @@ class AutoNavNode(Node):
         self.goal_sequence += 1
         goal_sequence = self.goal_sequence
         self.active_goal_sequence = goal_sequence
-        
+        self.active_goal_terminal_handled = False
+
+        goal_uuid = NavigateToPose.Impl.SendGoalService.Request().goal_id
+        goal_uuid.uuid = list(uuid.uuid4().bytes)
+        self.active_goal_uuid = bytes(goal_uuid.uuid)
+
         goal = NavigateToPose.Goal()
         goal.pose = self.build_pose_stamped(waypoint_idx)
-        
-        if not self.nav_ac.server_is_ready():
-            self.get_logger().warn("navigate_to_pose action server 尚未就绪，稍后重试")
-            return
+        override = getattr(self, 'active_send_goal', None)
+        if override is not None:
+            ox, oy, oyaw = override
+            goal.pose.pose.position.x = ox
+            goal.pose.pose.position.y = oy
+            goal.pose.pose.orientation.x = 0.0
+            goal.pose.pose.orientation.y = 0.0
+            goal.pose.pose.orientation.z = math.sin(oyaw * 0.5)
+            goal.pose.pose.orientation.w = math.cos(oyaw * 0.5)
+
         wp = self.waypoints[waypoint_idx]
         wp_name = wp.get('Name', f'Waypoint_{waypoint_idx+1}')
         self.get_logger().info(
             f"发送目标点 [{self.current_idx + 1}/{len(self.targets)}]: {wp_name}"
         )
-        
-        self._send_goal_future = self.nav_ac.send_goal_async(goal)
+
+        self._get_watchdog().start(time.monotonic())
+        self._send_goal_future = self.nav_ac.send_goal_async(
+            goal,
+            feedback_callback=lambda fb, seq=goal_sequence: self.feedback_callback(fb, seq),
+            goal_uuid=goal_uuid,
+        )
         self._send_goal_future.add_done_callback(
             lambda future, seq=goal_sequence: self.goal_response_callback(future, seq)
         )
@@ -1044,26 +1287,16 @@ class AutoNavNode(Node):
             return
 
         if not goal_handle.accepted:
-            self.retry_count += 1
-            self.active_goal_sequence = None
             if self.pending_straight_handoff_next_idx is not None:
+                self._clear_active_goal_state()
                 self.get_logger().warn("当前 Nav2 goal 被拒绝，直接进入直线校准交接")
                 self.complete_straight_handoff("Nav2 goal 被拒绝，无需取消")
                 return
-            if self.retry_count < self.max_retry:
-                self.get_logger().warn(
-                    f"目标被拒绝，第 {self.retry_count} 次将在下一周期重试..."
-                )
-            else:
-                self.get_logger().error(
-                    f"目标连续 {self.max_retry} 次被拒绝，重置计数后继续重试..."
-                )
-                self.retry_count = 0
-            self.sending = False
+            self.handle_waypoint_failure("Nav2 拒绝目标")
             return
 
-        self.retry_count = 0
         self.current_goal_handle = goal_handle
+        self._get_watchdog().mark_accepted(time.monotonic())
         self.get_logger().info('目标已被接受，等待到达...')
         self._get_result_future = goal_handle.get_result_async()
         self._get_result_future.add_done_callback(
@@ -1103,11 +1336,11 @@ class AutoNavNode(Node):
         except Exception as exc:
             self.get_logger().error(f"读取导航结果异常: {exc}")
             if goal_sequence is None or goal_sequence == self.active_goal_sequence:
-                self.current_goal_handle = None
-                self.active_goal_sequence = None
-                self.sending = False
+                self.handle_waypoint_failure(f"读取结果异常: {exc}")
             return
-        status = result.status
+        self.complete_goal_status(result.status, goal_sequence, 'result')
+
+    def complete_goal_status(self, status, goal_sequence=None, source='result'):
         status_name = self.goal_status_name(status)
 
         if goal_sequence in self.judge_ignored_goal_sequences:
@@ -1131,20 +1364,25 @@ class AutoNavNode(Node):
             self.get_logger().info(f"忽略过期的 Nav2 结果: {status_name}")
             return
 
-        self.current_goal_handle = None
-        self.active_goal_sequence = None
-        
+        if getattr(self, 'active_goal_terminal_handled', False):
+            return
+        self.active_goal_terminal_handled = True
+        self._clear_active_goal_state()
+
         if status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info('✓ 成功到达目标点')
+            self.get_logger().info(f'✓ 成功到达目标点（来源: {source}）')
+            self.standoff_candidates = []
+            self.active_send_goal = None
+            self.retry_after_monotonic = 0.0
             reached_id = self.targets[self.current_idx] + 1
             self.last_passed_waypoint_id = reached_id
             if self.judge_control_active and self.current_idx >= len(self.targets) - 1:
                 self.get_logger().info(
-                    f"/judge 路线已到达航点 {reached_id}，继续发布该目标"
+                    f"/judge 路线已到达最终航点 {reached_id}，进入待命（不再每秒重发）"
                 )
                 self.sending = False
                 self.retry_count = 0
-                self.judge_idle = False
+                self.judge_idle = True
                 return
             # 单目标点模式：到达后结束
             if not self.judge_control_active and len(self.targets) == 1:
@@ -1153,14 +1391,11 @@ class AutoNavNode(Node):
                 rclpy.shutdown()
                 return
         else:
-            self.get_logger().warn(f'✗ 导航失败，状态码: {status} ({status_name})')
-            self.log_recent_nav_errors()
-            self.sending = False
-            self.retry_count = 0
-            current_wp_name = self.waypoints[self.targets[self.current_idx]].get(
-                'Name', f'Waypoint_{self.targets[self.current_idx]+1}'
+            self.get_logger().warn(
+                f'✗ 导航失败，状态码: {status} ({status_name}, 来源: {source})'
             )
-            self.get_logger().info(f"继续重试当前目标点: {current_wp_name}")
+            self.log_recent_nav_errors()
+            self.handle_waypoint_failure(f"Nav2 终态={status_name} ({source})")
             return
 
         self.retry_count = 0
@@ -1639,12 +1874,13 @@ class AutoNavNode(Node):
             )
             if self.judge_control_active and passed_idx >= len(self.targets) - 1:
                 self.current_idx = passed_idx
-                self.judge_idle = False
+                self.judge_idle = True
                 self.get_logger().info(
-                    f"{pair[0]}->{pair[1]} 直线校准完成，已到达 /judge 目标 "
-                    f"{passed_wp_name}，实际前进 {traveled:.2f}m，继续发布该目标"
+                    f"{pair[0]}->{pair[1]} 直线校准完成，已到达 /judge 最终目标 "
+                    f"{passed_wp_name}，实际前进 {traveled:.2f}m，进入待命"
                 )
                 self.sending = False
+                self.flush_pending_judge_command()
                 return
 
             self.current_idx = (
@@ -1663,6 +1899,7 @@ class AutoNavNode(Node):
                 f"实际前进 {traveled:.2f}m，{continue_text}: {next_wp_name}"
             )
         self.sending = False
+        self.flush_pending_judge_command()
 
     def start_base_wait(self, next_idx, traveled):
         """base 高速前进完成后，在 base_end 附近静止等待。"""
@@ -1690,6 +1927,8 @@ class AutoNavNode(Node):
         self.base_waiting = False
         self.base_wait_until = None
         self.base_wait_next_idx = None
+        if self.flush_pending_judge_command():
+            return
         if next_idx is None:
             self.sending = False
             return
@@ -1753,6 +1992,8 @@ class AutoNavNode(Node):
         self.extra_straight_waiting = False
         self.extra_straight_wait_until = None
         self.extra_straight_wait_next_idx = None
+        if self.flush_pending_judge_command():
+            return
         if next_idx is None:
             self.sending = False
             return
@@ -1849,6 +2090,7 @@ class AutoNavNode(Node):
                 f"实际前进 {traveled:.2f}m，继续循环导航到: {next_wp_name}"
             )
         self.sending = False
+        self.flush_pending_judge_command()
 
     def maybe_start_straight_before_nav(self):
         """发 Nav2 goal 前检查上一段是否应直接走 2<->3 直线校准。"""
@@ -1892,8 +2134,13 @@ class AutoNavNode(Node):
         self.retry_count = 0
         self.get_logger().info('准备在下一周期重新发送整条路线')
 
+    def costmap_callback(self, msg):
+        """缓存最新 global_costmap，用于敌车占点时径向让位采样。"""
+        self.latest_costmap = msg
+
     def map_callback(self, msg):
-        """缓存当前 /map 的身份，用于拒绝跨地图路线。"""
+        """缓存当前 /map 的身份及栅格，用于校验地图身份与墙体无遮挡让位采样。"""
+        self.latest_map = msg
         try:
             self.current_map_id = map_metadata_from_occupancy(
                 msg.info, msg.data
@@ -1932,6 +2179,10 @@ class AutoNavNode(Node):
     def navigation_loop(self):
         """循环导航定时器回调"""
         if not self.map_identity_ready():
+            return
+        if self.flush_pending_judge_command():
+            return
+        if time.monotonic() < float(getattr(self, 'retry_after_monotonic', 0.0)):
             return
         if not self.sending and not self.calibrating and not self.base_waiting and not self.extra_straight_waiting:
             if self.judge_control_active:

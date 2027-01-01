@@ -126,15 +126,15 @@ bool evaluateOverheadBlockedForRaise(
   // honoring live 3D even after lifter reaches TOP (pos == 0) until either the robot exits
   // the mask rim (!mask_overhead) or live 3D detects a real overhead beam again.
   if (state.live_3d_cleared_mask_rim) {
+    if (!live_3d_base_ready || in.live_3d_overhead) {
+      state.live_3d_cleared_mask_rim = false;
+      state.live_clear_timer_active = false;
+      return in.mask_overhead || (live_3d_base_ready && in.live_3d_overhead);
+    }
     if (!in.mask_overhead) {
       state.live_3d_cleared_mask_rim = false;
       state.live_clear_timer_active = false;
       return false;
-    }
-    if (!live_3d_base_ready || in.live_3d_overhead) {
-      state.live_3d_cleared_mask_rim = false;
-      state.live_clear_timer_active = false;
-      return true;
     }
     return false;
   }

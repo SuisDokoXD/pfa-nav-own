@@ -3,7 +3,7 @@
       main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <RecoveryNode name="NavigateRecovery"
-                  number_of_retries="10">
+                  number_of_retries="100000">
       <PipelineSequence name="NavigateWithReplanning">
         <RateController hz="5.0">
           <RecoveryNode name="ComputePathThroughPoses"
@@ -37,8 +37,16 @@
             <ClearEntireCostmap name="ClearGlobalCostmap-Subtree"
                                 service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
-          <BackUp backup_dist="1.0"
-                  backup_speed="1.0"/>
+          <BackUp backup_dist="0.25"
+                  backup_speed="0.45"
+                  time_allowance="2.0"/>
+          <Sequence name="WaitAndClear">
+            <Wait wait_duration="1"/>
+            <ClearEntireCostmap name="ClearLocalCostmap-PostWait"
+                                service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-PostWait"
+                                service_name="global_costmap/clear_entirely_global_costmap"/>
+          </Sequence>
         </RoundRobin>
       </ReactiveFallback>
     </RecoveryNode>

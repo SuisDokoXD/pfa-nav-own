@@ -18,7 +18,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <vector>
+
+#include "pb_nav2_plugins/layers/tunnel_corridor_math.hpp"
 
 namespace pb_nav2_behaviors
 {
@@ -54,14 +57,89 @@ void BackUpFreeSpace::onConfigure()
   nav2_util::declare_parameter_if_not_declared(node, "max_radius", rclcpp::ParameterValue(1.0));
   nav2_util::declare_parameter_if_not_declared(
     node, "service_name", rclcpp::ParameterValue("local_costmap/get_costmap"));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "lifter_state_topic", rclcpp::ParameterValue(std::string("lifter_state")));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "tunnel_align_topic", rclcpp::ParameterValue(std::string("tunnel_align")));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "tunnel_ahead_hint_topic", rclcpp::ParameterValue(std::string("tunnel_ahead_hint")));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "require_top_posture", rclcpp::ParameterValue(false));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "skip_when_already_clear", rclcpp::ParameterValue(false));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "clear_cost_threshold", rclcpp::ParameterValue(180));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "min_clearance_radius", rclcpp::ParameterValue(0.35));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "max_escape_blind_distance", rclcpp::ParameterValue(0.35));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "stall_timeout_sec", rclcpp::ParameterValue(0.65));
   nav2_util::declare_parameter_if_not_declared(node, "visualize", rclcpp::ParameterValue(false));
 
   node->get_parameter("global_frame", global_frame_);
   node->get_parameter("max_radius", max_radius_);
   node->get_parameter("service_name", service_name_);
+  node->get_parameter("lifter_state_topic", lifter_state_topic_);
+  node->get_parameter("tunnel_align_topic", tunnel_align_topic_);
+  node->get_parameter("tunnel_ahead_hint_topic", tunnel_ahead_hint_topic_);
+  node->get_parameter("require_top_posture", require_top_posture_);
+  node->get_parameter("skip_when_already_clear", skip_when_already_clear_);
+  node->get_parameter("clear_cost_threshold", clear_cost_threshold_);
+  node->get_parameter("min_clearance_radius", min_clearance_radius_);
+  node->get_parameter("max_escape_blind_distance", max_escape_blind_distance_);
+  node->get_parameter("stall_timeout_sec", stall_timeout_sec_);
   node->get_parameter("visualize", visualize_);
 
+  clear_cost_threshold_ = std::clamp(clear_cost_threshold_, 1, 253);
+  min_clearance_radius_ = std::max(0.0, min_clearance_radius_);
+  max_escape_blind_distance_ = std::max(0.0, max_escape_blind_distance_);
+  stall_timeout_sec_ = std::max(0.0, stall_timeout_sec_);
+
   costmap_client_ = node->create_client<nav2_msgs::srv::GetCostmap>(service_name_);
+
+  if (!lifter_state_topic_.empty()) {
+    lifter_state_sub_ = node->create_subscription<std_msgs::msg::Int32MultiArray>(
+      lifter_state_topic_, 10,
+      [this](const std_msgs::msg::Int32MultiArray::SharedPtr msg) {
+        if (!msg || msg->data.empty()) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        lifter_pos_ = msg->data[0];
+        lifter_is_transformable_ = (msg->data.size() >= 2) ? msg->data[1] : 1;
+        last_lifter_stamp_ = clock_->now();
+        has_lifter_state_ = true;
+      });
+  }
+
+  if (!tunnel_align_topic_.empty()) {
+    tunnel_align_sub_ = node->create_subscription<geometry_msgs::msg::Vector3>(
+      tunnel_align_topic_, 10,
+      [this](const geometry_msgs::msg::Vector3::SharedPtr msg) {
+        if (!msg) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        tunnel_align_active_ = std::isfinite(msg->y) && (msg->y > 0.5);
+        last_tunnel_align_stamp_ = clock_->now();
+        has_tunnel_align_ = true;
+      });
+  }
+
+  if (!tunnel_ahead_hint_topic_.empty()) {
+    tunnel_ahead_hint_sub_ = node->create_subscription<geometry_msgs::msg::Vector3Stamped>(
+      tunnel_ahead_hint_topic_, 10,
+      [this](const geometry_msgs::msg::Vector3Stamped::SharedPtr msg) {
+        if (!msg) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        tunnel_hint_active_ = std::isfinite(msg->vector.z) && (msg->vector.z >= 0.5);
+        last_tunnel_hint_stamp_ = clock_->now();
+        has_tunnel_hint_ = true;
+      });
+  }
 
   if (visualize_) {
     marker_pub_ = node->template create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -73,12 +151,55 @@ void BackUpFreeSpace::onConfigure()
 void BackUpFreeSpace::onCleanup()
 {
   costmap_client_.reset();
+  lifter_state_sub_.reset();
+  tunnel_align_sub_.reset();
+  tunnel_ahead_hint_sub_.reset();
   marker_pub_.reset();
+}
+
+bool BackUpFreeSpace::isUnsafePostureOrTunnel(std::string & reason)
+{
+  const rclcpp::Time now = clock_->now();
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (has_tunnel_align_) {
+    const double age = (now - last_tunnel_align_stamp_).seconds();
+    if (age >= -0.05 && age <= 1.0 && tunnel_align_active_) {
+      reason = "tunnel_align is active";
+      return true;
+    }
+  }
+  if (has_tunnel_hint_) {
+    const double age = (now - last_tunnel_hint_stamp_).seconds();
+    if (age >= -0.05 && age <= 1.5 && tunnel_hint_active_) {
+      reason = "tunnel_ahead_hint is active";
+      return true;
+    }
+  }
+  if (has_lifter_state_) {
+    const double age = (now - last_lifter_stamp_).seconds();
+    if (age >= -0.05 && age <= 2.0) {
+      if (lifter_is_transformable_ == 0) {
+        reason = "lifter is mid-transition";
+        return true;
+      }
+      if (require_top_posture_ && lifter_pos_ != 0) {
+        reason = "lifter posture is not TOP (pos=" + std::to_string(lifter_pos_) + ")";
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 nav2_behaviors::Status BackUpFreeSpace::onRun(
   const std::shared_ptr<const BackUpAction::Goal> command)
 {
+  std::string unsafe_reason;
+  if (isUnsafePostureOrTunnel(unsafe_reason)) {
+    RCLCPP_WARN(
+      logger_, "Refusing blind BackUpFreeSpace because %s.", unsafe_reason.c_str());
+    return nav2_behaviors::Status::FAILED;
+  }
   int wait_attempts = 0;
   while (!costmap_client_->wait_for_service(std::chrono::seconds(1))) {
     if (!rclcpp::ok()) {
@@ -114,6 +235,50 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   pose.y = initial_pose_.pose.position.y;
   pose.theta = tf2::getYaw(initial_pose_.pose.orientation);
 
+  if (skip_when_already_clear_) {
+    const float resolution = std::max(costmap.metadata.resolution, 0.01f);
+    const float origin_x = costmap.metadata.origin.position.x;
+    const float origin_y = costmap.metadata.origin.position.y;
+    const int size_x = static_cast<int>(costmap.metadata.size_x);
+    const int size_y = static_cast<int>(costmap.metadata.size_y);
+    const int ci = static_cast<int>(std::floor((pose.x - origin_x) / resolution));
+    const int cj = static_cast<int>(std::floor((pose.y - origin_y) / resolution));
+    if (
+      size_x > 0 && size_y > 0 &&
+      costmap.data.size() >= static_cast<size_t>(size_x * size_y) &&
+      ci >= 0 && ci < size_x && cj >= 0 && cj < size_y)
+    {
+      const uint8_t start_cost = costmap.data[static_cast<size_t>(ci + cj * size_x)];
+      bool lethal_in_disk = false;
+      if (min_clearance_radius_ > 0.0) {
+        const auto offsets =
+          pb_nav2_costmap_2d::buildSortedDiskOffsets(min_clearance_radius_, resolution);
+        for (const auto & off : offsets) {
+          const int nx = ci + off.di;
+          const int ny = cj + off.dj;
+          if (nx < 0 || nx >= size_x || ny < 0 || ny >= size_y) {
+            continue;
+          }
+          if (costmap.data[static_cast<size_t>(nx + ny * size_x)] == kLethalCost) {
+            lethal_in_disk = true;
+            break;
+          }
+        }
+      }
+      if (
+        start_cost != kNoInfoCost &&
+        start_cost < static_cast<uint8_t>(clear_cost_threshold_) &&
+        !lethal_in_disk)
+      {
+        RCLCPP_INFO(
+          logger_,
+          "Robot is already in free space (start_cost=%u < %d); skipping backup to wait for blocked path.",
+          start_cost, clear_cost_threshold_);
+        return nav2_behaviors::Status::FAILED;
+      }
+    }
+  }
+
   // Find the best direction to back up (escape inscribed/lethal space toward open corridor)
   const DirectionResult dir =
     findBestDirectionDetailed(costmap, pose, -M_PI, M_PI, max_radius_, M_PI / 32.0);
@@ -146,7 +311,8 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   }
   command_time_allowance_ = command->time_allowance;
 
-  end_time_ = clock_->now() + command_time_allowance_;
+  run_start_time_ = clock_->now();
+  end_time_ = run_start_time_ + command_time_allowance_;
 
   RCLCPP_WARN(
     logger_, "backing up %.2f meters (safe %.2f m) towards free space at world angle %.2f rad",
@@ -157,6 +323,14 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
 
 nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
 {
+  std::string unsafe_reason;
+  if (isUnsafePostureOrTunnel(unsafe_reason)) {
+    stopRobot();
+    RCLCPP_WARN(
+      logger_, "Aborting BackUpFreeSpace because %s.", unsafe_reason.c_str());
+    return nav2_behaviors::Status::FAILED;
+  }
+
   rclcpp::Duration time_remaining = end_time_ - clock_->now();
   if (time_remaining.seconds() < 0.0 && command_time_allowance_.seconds() > 0.0) {
     stopRobot();
@@ -184,6 +358,18 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
   if (distance >= std::fabs(command_x_)) {
     stopRobot();
     return nav2_behaviors::Status::SUCCEEDED;
+  }
+
+  if (stall_timeout_sec_ > 0.0) {
+    const double elapsed = (clock_->now() - run_start_time_).seconds();
+    if (elapsed >= stall_timeout_sec_ && distance < 0.03f) {
+      stopRobot();
+      RCLCPP_WARN(
+        logger_,
+        "BackUpFreeSpace stalled (elapsed=%.2fs, distance=%.3fm < 0.03m); aborting early.",
+        elapsed, distance);
+      return nav2_behaviors::Status::FAILED;
+    }
   }
 
   geometry_msgs::msg::Pose2D pose;
@@ -215,7 +401,8 @@ bool BackUpFreeSpace::isOmniPathCollisionFree(
     return true;
   }
 
-  const double remaining_escape = std::max(0.0, escape_distance_ - distance_traveled) + 0.05;
+  const double remaining_escape = std::min(
+    max_escape_blind_distance_, std::max(0.0, escape_distance_ - distance_traveled) + 0.05);
   const double dt = 1.0 / std::max(this->cycle_frequency_, 1.0);
   const int max_steps = std::max(1, static_cast<int>(std::ceil(simulate_ahead_time_ / dt)));
   const double dir_x = std::cos(best_world_angle_);
@@ -279,10 +466,61 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
   uint8_t start_cost = kInscribedCost;
   queryCost(pose.x, pose.y, start_cost);
 
+  auto queryCellCost = [&](int i, int j, uint8_t & out_cost) -> bool {
+    if (i < 0 || i >= size_x || j < 0 || j >= size_y) {
+      return false;
+    }
+    out_cost = costmap.data[static_cast<size_t>(i + j * size_x)];
+    return true;
+  };
+
+  const std::vector<pb_nav2_costmap_2d::OffsetEntry> clearance_offsets =
+    (min_clearance_radius_ > 0.0)
+    ? pb_nav2_costmap_2d::buildSortedDiskOffsets(min_clearance_radius_, resolution)
+    : std::vector<pb_nav2_costmap_2d::OffsetEntry>{};
+  const double inner_radius = std::min(min_clearance_radius_, 0.27);
+  const std::vector<pb_nav2_costmap_2d::OffsetEntry> body_inner_offsets =
+    (inner_radius > 0.0)
+    ? pb_nav2_costmap_2d::buildSortedDiskOffsets(inner_radius, resolution)
+    : std::vector<pb_nav2_costmap_2d::OffsetEntry>{};
+
+  auto nearestLethalInDisk = [&](
+    float wx, float wy,
+    const std::vector<pb_nav2_costmap_2d::OffsetEntry> & offsets) -> double
+  {
+    const int ci = static_cast<int>(std::floor((wx - origin_x) / resolution));
+    const int cj = static_cast<int>(std::floor((wy - origin_y) / resolution));
+    for (const auto & off : offsets) {
+      uint8_t cc = kNoInfoCost;
+      if (!queryCellCost(ci + off.di, cj + off.dj, cc)) {
+        continue;
+      }
+      if (cc == kLethalCost) {
+        return off.dist_m;
+      }
+    }
+    return std::numeric_limits<double>::infinity();
+  };
+
+  auto hasLethalInDisk = [&](
+    float wx, float wy,
+    const std::vector<pb_nav2_costmap_2d::OffsetEntry> & offsets) -> bool
+  {
+    if (offsets.empty()) {
+      return false;
+    }
+    return std::isfinite(nearestLethalInDisk(wx, wy, offsets));
+  };
+
+  const double start_inner_lethal_dist =
+    body_inner_offsets.empty()
+    ? std::numeric_limits<double>::infinity()
+    : nearestLethalInDisk(pose.x, pose.y, body_inner_offsets);
+
   const float span = std::max(end_angle - start_angle, angle_increment);
   const int num_rays = std::max(8, static_cast<int>(std::round(span / angle_increment)));
   const float step = span / static_cast<float>(num_rays);
-  const float escape_limit = std::min(radius, 0.8f);
+  const float escape_limit = std::min(radius, 0.55f);
 
   struct RayEval
   {
@@ -304,24 +542,36 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
 
     // Match Nav2 Humble CostmapTopicCollisionChecker (which treats NO_INFORMATION 255 as blocked):
     // allow escaping OUT of 255/253/254 into known free space, but never aim into unknown cells.
-    bool escaped = (start_cost < kInscribedCost);
+    bool escaped = (start_cost < kInscribedCost) &&
+      !hasLethalInDisk(pose.x, pose.y, clearance_offsets);
     float escape_dist = 0.0f;
     float clear_dist = 0.0f;
     float cost_sum = 0.0f;
     int clear_steps = 0;
 
     for (float r = resolution; r <= radius + 1e-4f; r += resolution) {
+      const float wx = pose.x + r * ca;
+      const float wy = pose.y + r * sa;
       uint8_t c = kNoInfoCost;
-      if (!queryCost(pose.x + r * ca, pose.y + r * sa, c)) {
+      if (!queryCost(wx, wy, c)) {
         break;
       }
+      const bool full_disk_blocked = hasLethalInDisk(wx, wy, clearance_offsets);
 
       if (!escaped) {
         // Never tunnel through a real lethal wall to reach free space on the other side.
         if (c == kLethalCost && (start_cost != kLethalCost || r > resolution * 1.5f)) {
           break;
         }
-        if (c < kInscribedCost) {
+        // When escaping a wall pin, allow moving strictly away from lethal obstacles while
+        // aborting any ray that closes in further inside the body_inner_offsets disk.
+        if (r > resolution * 1.5f && !body_inner_offsets.empty()) {
+          const double cur_inner_dist = nearestLethalInDisk(wx, wy, body_inner_offsets);
+          if (std::isfinite(cur_inner_dist) && cur_inner_dist + 1e-4 < start_inner_lethal_dist) {
+            break;
+          }
+        }
+        if (c < kInscribedCost && !full_disk_blocked) {
           escaped = true;
           escape_dist = r;
           clear_dist = resolution;
@@ -331,7 +581,7 @@ BackUpFreeSpace::DirectionResult BackUpFreeSpace::findBestDirectionDetailed(
           break;
         }
       } else {
-        if (c >= kInscribedCost) {
+        if (c >= kInscribedCost || full_disk_blocked) {
           break;
         }
         clear_dist = r - escape_dist;
